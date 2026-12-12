@@ -360,6 +360,36 @@ impl CastorMcpServer {
         resolve_worker_bin_with(&exe, &cwd)
     }
 
+    /// Sync-window disk-flush grace: resolve a task record right after the
+    /// worker exited. A non-terminal (or absent) record can be a flush lag —
+    /// the worker's terminal transition writes the disk mirror just before
+    /// exit — so `read_disk` is retried briefly (5 x 50 ms) before the caller
+    /// concludes the worker died without recording an outcome.
+    async fn resolve_sync_window_record(
+        registry: &crate::task::registry::TaskRegistry,
+        task_id: &str,
+    ) -> Option<crate::task::registry::TaskRecord> {
+        let mut rec = registry.get(task_id).await.or_else(|| {
+            match registry.read_disk(task_id) {
+                crate::task::registry::DiskRead::Ok(r) => Some(*r),
+                _ => None,
+            }
+        });
+        if rec.as_ref().is_none_or(|r| !r.status.is_terminal()) {
+            for _ in 0..5 {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                if let crate::task::registry::DiskRead::Ok(r) = registry.read_disk(task_id) {
+                    let terminal = r.status.is_terminal();
+                    rec = Some(*r);
+                    if terminal {
+                        break;
+                    }
+                }
+            }
+        }
+        rec
+    }
+
     async fn handle_coworker(&self, args: Option<Value>) -> CallToolResult {
         let params = match Self::parse_coworker_args(args) {
             Ok(p) => p,
@@ -485,12 +515,7 @@ impl CastorMcpServer {
                 if sync_timeout_secs > 0 {
                     let sync_dur = std::time::Duration::from_secs(sync_timeout_secs);
                     if let Ok(Ok(_)) = tokio::time::timeout(sync_dur, child.wait()).await {
-                        let rec = registry.get(&task_id).await.or_else(|| {
-                            match registry.read_disk(&task_id) {
-                                crate::task::registry::DiskRead::Ok(r) => Some(*r),
-                                _ => None,
-                            }
-                        });
+                        let rec = Self::resolve_sync_window_record(&registry, &task_id).await;
 
                         // The child exited inside the sync window: never fall
                         // through to the background ack below — that would
@@ -2149,5 +2174,56 @@ mod tests {
             .await;
         let rec = reg.get("task_foreign_data_1").await.unwrap();
         assert_eq!(rec.status, crate::task::registry::TaskStatus::Cancelled);
+    }
+
+    /// The sync-window record resolution must retry `read_disk` while the
+    /// record is still non-terminal: a worker whose terminal transition
+    /// landed on disk after the `child.wait()` return (flush lag) must be
+    /// observed as `completed`, never misreported as a no-record failure.
+    #[tokio::test]
+    async fn sync_window_retries_disk_until_terminal() {
+        let guard = crate::platform::TempDirGuard::new("castor-mcp-sync-flush");
+        let state = crate::state::StateDir::new(guard.path().to_path_buf());
+        state.ensure().unwrap();
+        let registry = crate::task::registry::TaskRegistry::new(&state);
+        let task_id = registry.create("p", "/tmp", "sess_sync").await.unwrap();
+
+        // Simulate the flush race: the disk mirror still reads non-terminal
+        // (`queued`) when the sync window first looks, then turns terminal a
+        // moment later — inside the 5x50ms retry budget.
+        let path = registry.task_path(&task_id);
+        let writer = {
+            let path = path.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                let rec = crate::task::registry::TaskRecord {
+                    id: "t".into(),
+                    status: crate::task::registry::TaskStatus::Completed,
+                    reason: Some("done".into()),
+                    output: None,
+                    prompt: "p".into(),
+                    cwd: "/tmp".into(),
+                    session_id: "sess_sync".into(),
+                    pid: None,
+                    pid_scope: None,
+                    heartbeat: crate::platform::now_epoch_ms(),
+                    created_at: 0,
+                    started_at: None,
+                    ended_at: Some(crate::platform::now_epoch_ms()),
+                };
+                std::fs::write(&path, serde_json::to_string_pretty(&rec).unwrap()).unwrap();
+            })
+        };
+
+        let rec = CastorMcpServer::resolve_sync_window_record(&registry, &task_id)
+            .await
+            .expect("a record must be resolved");
+        writer.await.unwrap();
+
+        assert_eq!(
+            rec.status,
+            crate::task::registry::TaskStatus::Completed,
+            "the retry must catch the late terminal flush instead of reporting a no-record failure"
+        );
     }
 }

@@ -409,6 +409,24 @@ fn verification_nudge_text(test_command: Option<&str>) -> String {
 /// is left untouched). When a match exists the *new tail* message carries
 /// only a compact pointer; the earlier message is never mutated, so the KV
 /// prefix cache stays 100% intact.
+/// Strip one trailing model-visible budget footer (`\n[context: ~USED/MAX
+/// tokens (PCT% remaining)]`) from a persisted tool message before a dedup
+/// comparison: the footer is stamped by the session, not produced by the
+/// tool, so identical tool bytes across turns (with different footers) must
+/// still deduplicate.
+fn strip_budget_footer(content: &str) -> &str {
+    let Some(nl) = content.rfind('\n') else {
+        return content;
+    };
+    let (head, footer) = content.split_at(nl);
+    let footer = &footer[1..]; // skip the '\n'
+    if footer.starts_with("[context: ~") && footer.ends_with(']') && footer.contains(" tokens (") {
+        head
+    } else {
+        content
+    }
+}
+
 fn dedup_tool_content(messages: &[Message], tc: &ToolCall, sanitized: &str) -> String {
     let is_read = tc.name == "read_file";
     if !is_idempotent_read(&tc.name) {
@@ -426,9 +444,13 @@ fn dedup_tool_content(messages: &[Message], tc: &ToolCall, sanitized: &str) -> S
         if m.role != "tool" {
             continue;
         }
+        // Compare against the prior message with any trailing budget footer
+        // stripped, so a re-read whose earlier copy carried a footer still
+        // deduplicates.
+        let prior_content = strip_budget_footer(&m.content);
         // Length pre-filter: a full string compare per tool message is the
         // hot cost of this scan; unequal lengths can never be byte-identical.
-        if m.content.len() != sanitized.len() || m.content != sanitized {
+        if prior_content.len() != sanitized.len() || prior_content != sanitized {
             continue;
         }
         let prior_id = m.tool_call_id.as_deref();
@@ -744,8 +766,12 @@ pub async fn run_session(
                 last_mask_turn.is_none_or(|prev| turns.saturating_sub(prev) >= MASK_COOLDOWN_TURNS);
             if current_tokens >= mask_tokens && mask_cooldown_ok {
                 let mask_res = mask_old_observations(&mut messages, 4);
+                // Advance the cooldown anchor even when the pass masked
+                // nothing (every eligible observation already masked or
+                // within the keep-window): otherwise an above-watermark
+                // session re-runs the (no-op) mask pass every turn forever.
+                last_mask_turn = Some(turns);
                 if mask_res.masked_count > 0 {
-                    last_mask_turn = Some(turns);
                     accounted_msgs = 0;
                     last_prompt_tokens = None;
                     if let Some(exact) = engine.count_tokens(&messages, tools).await {
@@ -1248,6 +1274,12 @@ pub async fn run_session(
 
         let has_bash = completion.tool_calls.iter().any(|tc| tc.name == "bash");
         let mut pending_image_attachments: Vec<String> = Vec::new();
+        // Index of the newest tool message appended this turn: the context
+        // budget note is stamped ONCE, after the whole turn's results are
+        // pushed, onto this final tool message only (stamping inside the loop
+        // would append a second note to the same message on every iteration
+        // and pollute every intermediate result).
+        let mut turn_last_tool_idx: Option<usize> = None;
         for (_idx, tc, outcome) in all_results {
             tool_activity = true;
             record_verification_state(
@@ -1295,28 +1327,17 @@ pub async fn run_session(
             let sanitized_tool_content =
                 sanitize_tool_delimiters(&tool_content, &open_tag, &close_tag);
             let tool_message_content = dedup_tool_content(&messages, tc, &sanitized_tool_content);
+            let tool_msg_idx = messages.len();
             messages.push(Message {
                 role: "tool".into(),
                 content: tool_message_content,
                 tool_call_id: Some(tc.id.clone()),
                 tool_calls: Vec::new(),
             });
+            turn_last_tool_idx = Some(tool_msg_idx);
 
             if let Some(data_url) = image_attachment {
                 pending_image_attachments.push(data_url);
-            }
-
-            // Model-visible remaining-context budget: appended to the newest
-            // tool result of this turn only. Prior messages are never touched,
-            // so the conversation KV prefix stays byte-stable and cache-hot.
-            if max_context > 0 {
-                let used = in_flight_context_tokens(&messages, accounted_msgs, last_prompt_tokens);
-                if let Some(note) = context_budget_note(used, max_context)
-                    && let Some(last) = messages.last_mut()
-                {
-                    last.content.push('\n');
-                    last.content.push_str(&note);
-                }
             }
 
             logger
@@ -1350,6 +1371,22 @@ impasse, state your findings and ask for alignment rather than continuing to re-
                     });
                 }
             }
+        }
+
+        // Model-visible remaining-context budget: stamped ONCE per turn onto
+        // the final tool result of this turn (after every tool result is
+        // pushed). Prior messages are never touched, so the conversation KV
+        // prefix stays byte-stable and cache-hot.
+        if max_context > 0
+            && let Some(note) = context_budget_note(
+                in_flight_context_tokens(&messages, accounted_msgs, last_prompt_tokens),
+                max_context,
+            )
+            && let Some(idx) = turn_last_tool_idx
+            && let Some(last) = messages.get_mut(idx)
+        {
+            last.content.push('\n');
+            last.content.push_str(&note);
         }
 
         // Phase 4: the explicit `finish` control-flow tool. The Phases 1→2→3
@@ -1823,6 +1860,205 @@ mod tests {
         assert_eq!(context_budget_note(100, 0), None);
         let note = context_budget_note(2_500, 10_000).unwrap();
         assert_eq!(note, "[context: ~2500/10000 tokens (75% remaining)]");
+    }
+
+    // One turn with TWO tool calls: the budget note is stamped exactly ONCE,
+    // on the FINAL tool message of the turn — never once per call.
+    #[tokio::test]
+    async fn budget_note_stamped_once_on_final_tool_result_of_multi_call_turn() {
+        let (state, _guard) = tmp_state();
+        let logger = EventLogger::new(&state, "sess_budget_multi");
+        let engine = RecordingEngine::new(vec![
+            comp(
+                "",
+                vec![
+                    tc("m1", "read_file", "{\"path\":\"a.txt\"}"),
+                    tc("m2", "read_file", "{\"path\":\"b.txt\"}"),
+                ],
+                None,
+            ),
+            comp("Done.", Vec::new(), None),
+        ]);
+        let executor = MockExecutor {
+            results: tokio::sync::Mutex::new(vec!["first".to_string(), "second".to_string()].into()),
+        };
+        let mut options = SessionOptions::with_state(state.clone());
+        options.max_context = 10_000;
+
+        let res = run_session(
+            &engine,
+            &executor,
+            &logger,
+            "sys",
+            "work",
+            &[tool_schema("read_file")],
+            Some(&options),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status, "completed");
+
+        let calls = engine.calls.lock().await;
+        // The second engine call observes the whole turn-1 tail.
+        let tail: Vec<_> = calls[1]
+            .messages
+            .iter()
+            .filter(|m| m.role == "tool")
+            .cloned()
+            .collect();
+        assert_eq!(tail.len(), 2);
+        assert!(
+            !tail[0].content.contains("[context:"),
+            "only the final tool message of the turn carries the note, got: {}",
+            tail[0].content
+        );
+        assert!(
+            tail[1].content.starts_with("second\n[context: ~")
+                && tail[1].content.contains("/10000 tokens"),
+            "the final tool message must carry exactly one budget note, got: {}",
+            tail[1].content
+        );
+        assert_eq!(
+            tail[1].content.matches("[context:").count(),
+            1,
+            "exactly one note per turn: {}",
+            tail[1].content
+        );
+
+        let _ = std::fs::remove_dir_all(state.root());
+    }
+
+    // Cross-turn dedup with `max_context > 0`: the first read carries the
+    // budget note; the identical re-read on a later turn must still
+    // deduplicate (the note is stripped before comparison), not silently
+    // defeat dedup because the stored bytes differ.
+    #[tokio::test]
+    async fn identical_reread_dedups_across_turns_despite_budget_note() {
+        let (state, _guard) = tmp_state();
+        let logger = EventLogger::new(&state, "sess_budget_dedup");
+        let big = "x".repeat(300); // > 256 bytes, dedup-eligible
+        let args = r#"{"path":"f.txt"}"#;
+        let engine = RecordingEngine::new(vec![
+            comp("", vec![tc("d1", "read_file", args)], None),
+            comp("", vec![tc("d2", "read_file", args)], None),
+            comp("Done.", Vec::new(), None),
+        ]);
+        let executor = MockExecutor {
+            results: tokio::sync::Mutex::new(vec![big.clone(), big.clone()].into()),
+        };
+        let mut options = SessionOptions::with_state(state.clone());
+        options.max_context = 10_000;
+
+        let res = run_session(
+            &engine,
+            &executor,
+            &logger,
+            "sys",
+            "work",
+            &[tool_schema("read_file")],
+            Some(&options),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status, "completed");
+
+        let calls = engine.calls.lock().await;
+        // Turn 1's stored result keeps its note (append-only bytes).
+        let first = calls[1]
+            .messages
+            .iter()
+            .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("d1"))
+            .expect("first tool result");
+        assert!(first.content.starts_with(&big));
+        assert!(
+            first.content.contains("[context: ~"),
+            "first read carries the budget note: {}",
+            first.content
+        );
+        // Turn 2's identical re-read must compress despite the first copy's
+        // trailing note: dedup strips the footer before comparing.
+        let second = calls[2]
+            .messages
+            .iter()
+            .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("d2"))
+            .expect("second tool result");
+        assert!(
+            second
+                .content
+                .contains("[Unchanged: byte-identical to prior `read_file`"),
+            "identical re-read must dedup across turns with a budget note, got: {}",
+            second.content
+        );
+
+        let _ = std::fs::remove_dir_all(state.root());
+    }
+
+    // The footer strip is a precise structural match: unrelated trailing
+    // bracket lines are never eaten, and a footerless message round-trips.
+    #[test]
+    fn strip_budget_footer_only_matches_exact_footer_shape() {
+        let stamped = "body\n[context: ~532/10000 tokens (94% remaining)]";
+        assert_eq!(strip_budget_footer(stamped), "body");
+        assert_eq!(strip_budget_footer("body"), "body");
+        // A near-miss footer (no `~` usage marker) is preserved verbatim.
+        assert_eq!(
+            strip_budget_footer("body\n[context: 532/10000]"),
+            "body\n[context: 532/10000]"
+        );
+        // A trailing bracket line that is not a context footer survives.
+        assert_eq!(strip_budget_footer("body\n[done]"), "body\n[done]");
+    }
+
+    // Tier-1 mask cooldown: once a mask pass runs (even one that masks
+    // nothing — every eligible observation already masked), the anchor
+    // advances, so the pass is not re-run every turn while the watermark is
+    // exceeded. A session whose prompt tokens already sit above the 85%
+    // mask watermark but below the 90% ceiling must keep looping cleanly:
+    // the no-op mask pass advances the cooldown instead of spinning.
+    #[tokio::test]
+    async fn mask_cooldown_advances_without_maskable_observations() {
+        let (state, _guard) = tmp_state();
+        let logger = EventLogger::new(&state, "sess_mask_cd");
+        // Budget 10_000: mask watermark 8_500, ceiling 9_000. The scripted
+        // engine reports 8_600 prompt tokens — above the mask watermark (the
+        // Tier-1 pass fires and finds nothing maskable in the tiny history)
+        // but below the ceiling, so the session runs normally.
+        let engine = RecordingEngine::new(vec![
+            comp(
+                "",
+                vec![tc("k1", "read_file", "{\"path\":\"a.txt\"}")],
+                Some(8_600),
+            ),
+            comp("Done.", Vec::new(), None),
+        ]);
+        let executor = MockExecutor {
+            results: tokio::sync::Mutex::new(vec!["tiny".to_string()].into()),
+        };
+        let mut options = SessionOptions::with_state(state.clone());
+        options.max_context = 10_000;
+
+        let res = run_session(
+            &engine,
+            &executor,
+            &logger,
+            "sys",
+            "work",
+            &[tool_schema("read_file")],
+            Some(&options),
+        )
+        .await
+        .unwrap();
+        // No `observation_mask` events: nothing was maskable, and the empty
+        // pass must not have wedged the loop.
+        let events = logger.read_all();
+        assert!(
+            !events.iter().any(|e| e["type"] == "observation_mask"),
+            "an empty mask pass must not emit an observation_mask event: {events:?}"
+        );
+        assert_eq!(res.status, "completed");
+        assert_eq!(res.final_text, "Done.");
+
+        let _ = std::fs::remove_dir_all(state.root());
     }
 
     // Pure gate: only a *successful* source-code mutation by the three file

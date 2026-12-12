@@ -362,13 +362,19 @@ fn discrete_verdict_from_content(
         .chars()
         .take(4)
         .collect();
+    // A prefix match is authoritative ONLY when the full content does not
+    // carry the opposite verdict as a standalone word: prose like
+    // "Admittedly this is OVERLOADED" starts with an ADMIT-prefix fragment
+    // but clearly asserts the OVERLOADED verdict, so the opposite word wins.
     if head.len() >= 2 && head.starts_with(&VERDICT_ADMIT[..2]) && VERDICT_ADMIT.starts_with(&head)
+        && !contains_standalone_word(&upper, VERDICT_OVERLOADED)
     {
         return Ok((DgiVerdict::Admit, "probe"));
     }
     if head.len() >= 2
         && head.starts_with(&VERDICT_OVERLOADED[..2])
         && VERDICT_OVERLOADED.starts_with(&head)
+        && !contains_standalone_word(&upper, VERDICT_ADMIT)
     {
         return Ok((
             DgiVerdict::Reject(vec![
@@ -549,13 +555,22 @@ pub async fn warm_session_bypass(
     let Ok(raw) = tokio::fs::read_to_string(&path).await else {
         return false;
     };
-    // Warmth test without parsing: the persisted shape is a JSON array of
-    // objects whose `role` values are `"user"`, `"assistant"`, or `"tool"`.
-    // The quoted token `"assistant"` appears in the file only as a recorded
-    // role value (message content is escaped JSON text, never a bare quoted
-    // role token at the structural level), so the scan is a sound warm-check
-    // that costs one substring search instead of a full deserialization.
-    if !raw.contains("\"assistant\"") {
+    // Warmth test: the persisted shape is a JSON array of objects whose
+    // `role` values are `"user"`, `"assistant"`, or `"tool"`. Deserialize
+    // only the `role` slots (a `Vec<MinimalRole>` scan): a raw substring
+    // match for `"assistant"` is NOT sound because message content is
+    // serialized JSON text and may itself contain the quoted token (e.g. a
+    // user prompt discussing `"assistant"`), which would wrongly mark a
+    // user-only history warm and bypass the DGI gate.
+    #[derive(serde::Deserialize)]
+    struct MinimalRole {
+        role: String,
+    }
+    let roles: Vec<MinimalRole> = match serde_json::from_str::<Vec<MinimalRole>>(&raw) {
+        Ok(roles) => roles,
+        Err(_) => return false,
+    };
+    if !roles.iter().any(|m| m.role == "assistant") {
         return false;
     }
     // High-watermark cap: refuse the bypass when the carryover's corrected
@@ -752,6 +767,50 @@ mod tests {
         // Enabled, file absent -> no bypass.
         let _ = std::fs::remove_file(sess_dir.join("messages.json"));
         assert!(!warm_session_bypass(&config, &state, sid).await);
+    }
+
+    /// A user prompt whose *content* mentions the quoted token `"assistant"`
+    /// must NOT read as a warm session: warmth is decided by the structural
+    /// `role` field (a `Vec<MinimalRole>` parse), not a raw substring scan.
+    #[tokio::test]
+    async fn warm_session_bypass_ignores_assistant_token_inside_content() {
+        let _dgi_guard = crate::platform::TempDirGuard::new("castor_dgi_warm_content");
+        let dir = _dgi_guard.path().to_path_buf();
+        let state = crate::state::StateDir::new(&dir);
+        let _ = state.ensure();
+        let loaded =
+            crate::config::load_isolated_defaults().expect("builtin default config must load");
+        crate::config::remove_isolated_cfg_dir(&loaded.config.state_dir);
+        let mut config = loaded.config;
+        config.state_dir = dir.clone();
+        config.dgi_bypass_warm_session = true;
+
+        let sid = "sess_warm_content";
+        let sess_dir = state.sessions().join(sid);
+        std::fs::create_dir_all(&sess_dir).unwrap();
+
+        // User-only history whose content embeds the quoted token `"assistant"`:
+        // a substring scan would wrongly call this warm; the structural role
+        // scan must not.
+        std::fs::write(
+            sess_dir.join("messages.json"),
+            r#"[{"role":"user","content":"why does the \"assistant\" role bypass DGI?"}]"#,
+        )
+        .unwrap();
+        assert!(
+            !warm_session_bypass(&config, &state, sid).await,
+            "content mentioning \"assistant\" must not warm the session"
+        );
+
+        // A genuine assistant turn still warms the session.
+        std::fs::write(
+            sess_dir.join("messages.json"),
+            r#"[{"role":"user","content":"hi"},{"role":"assistant","content":"ok"}]"#,
+        )
+        .unwrap();
+        assert!(warm_session_bypass(&config, &state, sid).await);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// High-watermark cap: a warm carryover whose corrected `history_tokens`
@@ -1303,6 +1362,40 @@ mod tests {
         });
         let eval = decode_probe_response_with_margin(&prose_over, 0.75, true).unwrap();
         assert!(eval.verdict.is_reject());
+    }
+
+    #[test]
+    fn discrete_verdict_rejects_prefix_when_opposite_word_present() {
+        // A leading ADMIT-prefix fragment (`Admittedly`) must not win when the
+        // full content plainly carries the opposite standalone verdict word:
+        // the prefix lead is vetoed, and the fail-open bare-word scan decodes
+        // the unambiguous OVERLOADED assertion.
+        let (verdict, source) =
+            discrete_verdict_from_content("Admittedly this is OVERLOADED", true).unwrap();
+        assert!(verdict.is_reject(), "opposite verdict word must win");
+        assert_eq!(source, "prose_fallback");
+
+        // Symmetric case: an OVER-prefix prose lead with a standalone ADMIT
+        // decodes via the same scan.
+        let (verdict, source) =
+            discrete_verdict_from_content("Overall I would ADMIT this dispatch", true).unwrap();
+        assert_eq!(verdict, DgiVerdict::Admit);
+        assert_eq!(source, "prose_fallback");
+
+        // Fail-closed: the vetoed prefix without the fail-open scan is a hard
+        // error rather than a wrong admit.
+        assert!(discrete_verdict_from_content("Admittedly this is OVERLOADED", false).is_err());
+
+        // A clean 1-token decode is unaffected by the guard.
+        let (verdict, _) = discrete_verdict_from_content("AD", false).unwrap();
+        assert_eq!(verdict, DgiVerdict::Admit);
+        let (verdict, _) = discrete_verdict_from_content("OVERLOADED", false).unwrap();
+        assert!(verdict.is_reject());
+
+        // An ADMIT-prefix lead with NO opposite word still decodes as admit.
+        let (verdict, _) = discrete_verdict_from_content("Admittedly this is bounded", false)
+            .unwrap();
+        assert_eq!(verdict, DgiVerdict::Admit);
     }
 
     #[test]
