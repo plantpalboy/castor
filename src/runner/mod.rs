@@ -138,6 +138,8 @@ pub enum RunnerError {
     Engine(#[from] EngineError),
     #[error("loop detected: repeated action '{name}'")]
     LoopDetected { name: String },
+    #[error("anti-thrash breaker: {reason}")]
+    AntiThrashBreak { reason: String },
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }

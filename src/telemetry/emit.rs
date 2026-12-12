@@ -30,7 +30,7 @@ pub fn init_tracing(state_dir: &Path) -> Result<(), Box<dyn std::error::Error>> 
 
     let file_layer = tracing_subscriber::fmt::layer()
         .json()
-        .with_writer(FileSink { path: events_path })
+        .with_writer(FileSink::new(events_path))
         .with_filter(env_filter);
 
     let stderr_layer = tracing_subscriber::fmt::layer()
@@ -46,13 +46,26 @@ pub fn init_tracing(state_dir: &Path) -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
-/// A `MakeWriter` that appends to a fixed file path (one open per write).
+/// A `MakeWriter` that appends to a fixed file path through one persistent
+/// open handle.
 ///
-/// Telemetry must never break the inference path: if the file (or its
-/// parent directory) cannot be opened, the writer degrades to a no-op
-/// sink instead of panicking.
+/// The append `File` is opened lazily on the first write and kept for the
+/// lifetime of the sink (each event writes through the same handle and
+/// flushes), instead of reopening the path per event. Telemetry must never
+/// break the inference path: if the file (or its parent directory) cannot be
+/// opened, the writer degrades to a no-op sink instead of panicking.
 struct FileSink {
     path: PathBuf,
+    file: std::sync::Mutex<Option<std::fs::File>>,
+}
+
+impl FileSink {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            file: std::sync::Mutex::new(None),
+        }
+    }
 }
 
 /// A `Write` target that silently discards every byte.
@@ -67,22 +80,51 @@ impl std::io::Write for NoopWriter {
     }
 }
 
+/// Writer handle handed to the formatter: appends through the sink's
+/// persistent file handle, flushing after every write so each event lands
+/// on disk immediately.
+struct PersistentFileWriter<'a> {
+    /// `None` when the persistent handle could not be opened; writes then
+    /// degrade to the no-op sink.
+    file: std::sync::MutexGuard<'a, Option<std::fs::File>>,
+}
+
+impl std::io::Write for PersistentFileWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self.file.as_mut() {
+            Some(f) => f.write(buf),
+            None => NoopWriter.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self.file.as_mut() {
+            Some(f) => f.flush(),
+            None => NoopWriter.flush(),
+        }
+    }
+}
+
 impl<'writer> tracing_subscriber::fmt::MakeWriter<'writer> for FileSink {
-    type Writer = Box<dyn std::io::Write + Send + Sync>;
+    type Writer = PersistentFileWriter<'writer>;
 
     fn make_writer(&'writer self) -> Self::Writer {
         use std::fs::OpenOptions;
-        if let Some(parent) = self.path.parent() {
-            let _ = fs::create_dir_all(parent);
+        // The guard is re-resolved per event: the formatter hands each writer
+        // back (dropping it) before the next event, and a poisoned lock still
+        // yields the persistent handle rather than degrading the stream.
+        let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        if file.is_none() {
+            if let Some(parent) = self.path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            *file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+                .ok();
         }
-        match OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-        {
-            Ok(f) => Box::new(f),
-            Err(_) => Box::new(NoopWriter),
-        }
+        PersistentFileWriter { file }
     }
 }
 
@@ -91,6 +133,7 @@ mod tests {
     use super::super::tests::tmp_state;
     use super::*;
     use serde_json::Value;
+    use std::io::Write as _;
     use tracing_subscriber::fmt::MakeWriter;
 
     /// Exercise the JSONL sink plumbing directly instead of through
@@ -105,10 +148,7 @@ mod tests {
     fn file_sink_appends_json_lines_and_creates_parents() {
         let (state, _guard) = tmp_state();
         let events = state.join("telemetry/nested/events.jsonl");
-        let sink = FileSink {
-            path: events.clone(),
-        };
-        use std::io::Write;
+        let sink = FileSink::new(events.clone());
         let mut w = sink.make_writer();
         w.write_all(
             b"{\"level\":\"INFO\",\"message\":\"line one\"}
@@ -139,10 +179,7 @@ mod tests {
         // `create_dir_all` fails and the open must fail too.
         let blocker = state.join("blocker");
         fs::write(&blocker, b"not a dir").expect("write blocker");
-        let sink = FileSink {
-            path: blocker.join("sub").join("events.jsonl"),
-        };
-        use std::io::Write;
+        let sink = FileSink::new(blocker.join("sub").join("events.jsonl"));
         let mut w = sink.make_writer();
         let res = w.write_all(b"should be discarded");
         assert!(res.is_ok(), "no-op writer must swallow writes");
@@ -156,7 +193,6 @@ mod tests {
     /// success without ever touching the filesystem.
     #[test]
     fn noop_writer_accepts_every_write() {
-        use std::io::Write;
         let mut w = NoopWriter;
         assert_eq!(w.write(b"payload").expect("write ok"), 7);
         w.flush().expect("flush ok");
@@ -171,21 +207,38 @@ mod tests {
         fs::create_dir_all(state.join("telemetry")).expect("create dir");
         let events = state.join("telemetry").join("events.jsonl");
         {
-            let sink = FileSink {
-                path: events.clone(),
-            };
+            let sink = FileSink::new(events.clone());
             let mut w = sink.make_writer();
             w.write_all(b"{\"line\":1}\n").expect("write first");
         }
         {
-            let sink = FileSink {
-                path: events.clone(),
-            };
+            let sink = FileSink::new(events.clone());
             let mut w = sink.make_writer();
             w.write_all(b"{\"line\":2}\n").expect("write second");
         }
         let raw = fs::read_to_string(&events).expect("events.jsonl exists");
         let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
         assert_eq!(lines.len(), 2, "both writes must append, got {lines:?}");
+    }
+
+    /// One sink opens the file once and every writer it hands out appends
+    /// through the same persistent handle (no per-event reopen).
+    #[test]
+    fn file_sink_reuses_one_persistent_handle() {
+        let (state, _guard) = tmp_state();
+        let events = state.join("telemetry").join("events.jsonl");
+        fs::create_dir_all(state.join("telemetry")).expect("create dir");
+        let sink = FileSink::new(events.clone());
+        for line in [b"{\"n\":1}
+", b"{\"n\":2}
+", b"{\"n\":3}
+"] {
+            let mut w = sink.make_writer();
+            w.write_all(line).expect("write");
+            w.flush().expect("flush");
+        }
+        let raw = fs::read_to_string(&events).expect("events.jsonl exists");
+        let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(lines.len(), 3, "all three writes append via one handle, got {lines:?}");
     }
 }

@@ -85,13 +85,22 @@ pub(crate) fn session_messages_path(state: &StateDir, session_id: &str) -> PathB
     state.sessions().join(session_id).join("messages.json")
 }
 
-pub(crate) fn save_messages(state: &StateDir, session_id: &str, messages: &[Message]) {
-    let path = session_messages_path(state, session_id);
-    let sanitized: Vec<PersistedMessage> = messages
+/// Serialize the persistable message history (system messages dropped).
+pub(crate) fn prepare_persisted(messages: &[Message]) -> Vec<PersistedMessage> {
+    messages
         .iter()
         .filter(|m| m.role != "system")
         .map(to_persisted)
-        .collect();
+        .collect()
+}
+
+/// Write a prepared history to `<state>/sessions/<id>/messages.json`.
+pub(crate) fn write_persisted(
+    state: &StateDir,
+    session_id: &str,
+    sanitized: &[PersistedMessage],
+) {
+    let path = session_messages_path(state, session_id);
     if let Some(parent) = path.parent()
         && let Err(e) = fs::create_dir_all(parent)
     {
@@ -100,7 +109,7 @@ pub(crate) fn save_messages(state: &StateDir, session_id: &str, messages: &[Mess
     }
     // Compact JSON: `messages.json` is machine-read on resume only; the
     // pretty-printed bytes cost IO and disk on every turn for no consumer.
-    match serde_json::to_vec(&sanitized) {
+    match serde_json::to_vec(sanitized) {
         Ok(bytes) => {
             if let Err(e) = fs::write(&path, bytes) {
                 warn!(session = %session_id, "failed to persist session history: {e}");
@@ -578,7 +587,7 @@ mod tests {
                 tool_call_id: Some("c1".into()),
             },
         ];
-        save_messages(&state, "roundtrip", &messages);
+        write_persisted(&state, "roundtrip", &prepare_persisted(&messages));
 
         let path = state.sessions().join("roundtrip").join("messages.json");
         assert!(path.exists(), "messages.json must be written: {path:?}");
@@ -624,7 +633,7 @@ mod tests {
             ],
             tool_call_id: None,
         }];
-        save_messages(&state, "poisoned", &poisoned);
+        write_persisted(&state, "poisoned", &prepare_persisted(&poisoned));
         let loaded = load_messages(&state, "poisoned").expect("history loads");
         assert_eq!(loaded.len(), 1);
         for m in &loaded {

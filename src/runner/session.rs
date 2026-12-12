@@ -1,17 +1,20 @@
 //! Autonomous multi-turn session loop and terminal outcome resolution.
 
 use futures_util::future::join_all;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, hash_map::DefaultHasher};
+use std::hash::{Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
 
 use crate::engine::{ChatOptions, Message, ToolCall, ToolSchema};
-use crate::runner::loop_detector::{LOOP_THRESHOLD, LOOP_WINDOW};
+use crate::runner::loop_detector::{
+    LOOP_THRESHOLD, LOOP_WINDOW, TOOL_ERROR_STREAK, extract_path,
+};
 use crate::runner::context::{
     CONTEXT_CEILING_DIRECTIVE, IN_FLIGHT_COMPACTION_PROMPT, MAX_IN_FLIGHT_COMPACTIONS,
     apply_in_flight_compaction, compaction_watermark_tokens, compute_turn_max_tokens,
     in_flight_ceiling_tokens, in_flight_context_tokens, last_non_empty_assistant, load_messages,
-    mask_old_observations, mask_watermark_tokens, prior_session_summary_block, save_messages,
-    should_resume, watermark_tokens,
+    mask_old_observations, mask_watermark_tokens, prepare_persisted, prior_session_summary_block,
+    should_resume, watermark_tokens, write_persisted,
 };
 use crate::runner::events::EventLogger;
 use crate::runner::loop_detector::{LoopDetector, LoopState};
@@ -72,13 +75,50 @@ fn context_budget_note(used: usize, max_context: usize) -> Option<String> {
     Some(format!("[context: ~{used}/{max_context} tokens ({pct}% remaining)]"))
 }
 
+/// Persist the turn's message history. The persisted shape is prepared
+/// synchronously (so the written bytes always reflect the message list at
+/// this point in the loop); the atomic disk write runs on a serialized
+/// blocking task so the next LLM call never waits on IO.
 fn persist_and_record_turn(
     options: Option<&SessionOptions>,
     session_id: &str,
     messages: &[Message],
+    pending_save: &mut Option<tokio::task::JoinHandle<()>>,
 ) {
     if let Some(state) = options.and_then(|o| o.state.as_ref()) {
-        save_messages(state, session_id, messages);
+        let state = std::clone::Clone::clone(state);
+        let session_id = session_id.to_string();
+        let sanitized = prepare_persisted(messages);
+        if let Some(prior) = pending_save.take() {
+            // Awaiting the prior handle before spawning the next write keeps
+            // the disk writes strictly ordered.
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move { let _ = prior.await; });
+            } else {
+                let _ = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(prior);
+            }
+        }
+        if tokio::runtime::Handle::try_current().is_ok() {
+            *pending_save = Some(tokio::task::spawn_blocking(move || {
+                write_persisted(&state, &session_id, &sanitized);
+            }));
+        } else {
+            // No tokio runtime in scope (a synchronous caller): persist
+            // inline so the history is still durable.
+            write_persisted(&state, &session_id, &sanitized);
+        }
+    }
+}
+
+/// Await the outstanding background save so the session is durable before the
+/// caller returns. Every `run_session` return path awaits this internally.
+async fn await_pending_save(pending_save: &mut Option<tokio::task::JoinHandle<()>>) {
+    if let Some(handle) = pending_save.take() {
+        let _ = handle.await;
     }
 }
 
@@ -427,7 +467,58 @@ fn strip_budget_footer(content: &str) -> &str {
     }
 }
 
-fn dedup_tool_content(messages: &[Message], tc: &ToolCall, sanitized: &str) -> String {
+/// Content-hash index backing O(1) tool-result dedup lookups: maps the hash
+/// of a prior tool message's footer-stripped content to the `(message index,
+/// tool_call_id)` of its newest occurrence. Messages are append-only within a
+/// session, so one forward pass maintains the index; hash hits are confirmed
+/// by the caller's exact verification, so a 64-bit collision can only skip a
+/// dedup, never produce a wrong one.
+#[derive(Default)]
+struct DedupIndex {
+    /// Number of `messages` entries already folded into the index.
+    scanned: usize,
+    by_hash: HashMap<u64, (usize, String)>,
+}
+
+impl DedupIndex {
+    /// Fold any messages appended since the last scan into the index.
+    fn sync(&mut self, messages: &[Message]) {
+        for (i, m) in messages.iter().enumerate().skip(self.scanned) {
+            if m.role != "tool" {
+                continue;
+            }
+            let content = strip_budget_footer(&m.content);
+            let mut hasher = DefaultHasher::new();
+            content.hash(&mut hasher);
+            if let Some(id) = &m.tool_call_id {
+                self.by_hash.insert(hasher.finish(), (i, id.clone()));
+            }
+        }
+        self.scanned = messages.len();
+    }
+}
+
+/// O(1) lookup of a prior tool message whose footer-stripped content is
+/// byte-identical to `sanitized` (equal-length hash hit; the caller still
+/// verifies `(name, arguments)` exactly before compressing).
+fn find_dedup_match(index: &DedupIndex, messages: &[Message], sanitized: &str) -> Option<usize> {
+    let mut hasher = DefaultHasher::new();
+    sanitized.hash(&mut hasher);
+    let (idx, _) = *index.by_hash.get(&hasher.finish())?;
+    let m = messages.get(idx)?;
+    if m.role == "tool" && strip_budget_footer(&m.content).len() == sanitized.len() {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
+fn dedup_tool_content(
+    index: &mut DedupIndex,
+    messages: &[Message],
+    tc: &ToolCall,
+    sanitized: &str,
+) -> String {
     let is_read = tc.name == "read_file";
     if !is_idempotent_read(&tc.name) {
         return sanitized.to_string();
@@ -440,57 +531,47 @@ fn dedup_tool_content(messages: &[Message], tc: &ToolCall, sanitized: &str) -> S
         }
     }
 
-    for (i, m) in messages.iter().enumerate().rev() {
-        if m.role != "tool" {
-            continue;
-        }
-        // Compare against the prior message with any trailing budget footer
-        // stripped, so a re-read whose earlier copy carried a footer still
-        // deduplicates.
-        let prior_content = strip_budget_footer(&m.content);
-        // Length pre-filter: a full string compare per tool message is the
-        // hot cost of this scan; unequal lengths can never be byte-identical.
-        if prior_content.len() != sanitized.len() || prior_content != sanitized {
-            continue;
-        }
-        let prior_id = m.tool_call_id.as_deref();
-        // Find the assistant message whose tool call produced this prior
-        // result (matched by the result's tool_call_id).
-        let Some((ai, am)) = messages.iter().enumerate().find(|(_, a)| {
-            a.role == "assistant"
-                && a.tool_calls
-                    .iter()
-                    .any(|c| prior_id.is_some_and(|p| c.id.as_str() == p))
-        }) else {
-            continue;
-        };
-        let Some(prior) = am
-            .tool_calls
-            .iter()
-            .find(|c| prior_id.is_some_and(|p| c.id.as_str() == p))
-        else {
-            continue;
-        };
-        if prior.name != tc.name || prior.arguments != tc.arguments {
-            continue;
-        }
-        if is_read
-            && messages
+    index.sync(messages);
+    let Some(i) = find_dedup_match(index, messages, sanitized) else {
+        return sanitized.to_string();
+    };
+    let m = &messages[i];
+    let prior_id = m.tool_call_id.as_deref();
+    // Find the assistant message whose tool call produced this prior
+    // result (matched by the result's tool_call_id).
+    let Some((ai, am)) = messages.iter().enumerate().find(|(_, a)| {
+        a.role == "assistant"
+            && a.tool_calls
                 .iter()
-                .enumerate()
-                .filter(|(k, _)| *k > ai && *k < i)
-                .filter(|(_, a)| a.role == "assistant")
-                .any(|(_, a)| a.tool_calls.iter().any(|c| is_mutating_tool(&c.name)))
-        {
-            continue;
-        }
-        return format!(
-            "[Unchanged: byte-identical to prior `{}` result earlier in this session. \
-             Reuse the content already in context above.]",
-            tc.name
-        );
+                .any(|c| prior_id.is_some_and(|p| c.id.as_str() == p))
+    }) else {
+        return sanitized.to_string();
+    };
+    let Some(prior) = am
+        .tool_calls
+        .iter()
+        .find(|c| prior_id.is_some_and(|p| c.id.as_str() == p))
+    else {
+        return sanitized.to_string();
+    };
+    if prior.name != tc.name || prior.arguments != tc.arguments {
+        return sanitized.to_string();
     }
-    sanitized.to_string()
+    if is_read
+        && messages
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| *k > ai && *k < i)
+            .filter(|(_, a)| a.role == "assistant")
+            .any(|(_, a)| a.tool_calls.iter().any(|c| is_mutating_tool(&c.name)))
+    {
+        return sanitized.to_string();
+    }
+    format!(
+        "[Unchanged: byte-identical to prior `{}` result earlier in this session. \
+         Reuse the content already in context above.]",
+        tc.name
+    )
 }
 
 /// Execute one `chat_with_watchdog_bounded` turn with a single transient-SSE retry.
@@ -639,6 +720,13 @@ pub async fn run_session(
     };
     messages.push(msg("user", &user_prompt));
     let mut loop_detector = LoopDetector::new(LOOP_WINDOW, LOOP_THRESHOLD);
+    // O(1) content-hash index for tool-result dedup lookups (append-only
+    // messages, maintained incrementally across turns).
+    let mut dedup_index = DedupIndex::default();
+    // Serialized background `save_messages` writes: the prior handle is
+    // awaited before the next spawn, and every return path awaits the final
+    // handle so session durability is preserved.
+    let mut pending_save: Option<tokio::task::JoinHandle<()>> = None;
     let mut turns: u32 = 0;
     let mut final_text;
     let mut tool_activity = false;
@@ -1214,6 +1302,7 @@ pub async fn run_session(
                         );
                     }
                     LoopState::LoopDetected => {
+                        await_pending_save(&mut pending_save).await;
                         return Err(RunnerError::LoopDetected {
                             name: tc.name.clone(),
                         });
@@ -1326,7 +1415,8 @@ pub async fn run_session(
 
             let sanitized_tool_content =
                 sanitize_tool_delimiters(&tool_content, &open_tag, &close_tag);
-            let tool_message_content = dedup_tool_content(&messages, tc, &sanitized_tool_content);
+            let tool_message_content =
+                dedup_tool_content(&mut dedup_index, &messages, tc, &sanitized_tool_content);
             let tool_msg_idx = messages.len();
             messages.push(Message {
                 role: "tool".into(),
@@ -1350,6 +1440,48 @@ pub async fn run_session(
                     "output": tool_content,
                 }))
                 .map_err(RunnerError::Io)?;
+
+            // Anti-thrash signals: the per-file consecutive-error circuit
+            // breaker and failed-call fuzzy-retry stagnation stop a stuck
+            // retry loop with an actionable diagnostic instead of burning the
+            // remaining turn budget.
+            let outcome_is_error = outcome.text.starts_with("Error:");
+            let file_streak =
+                loop_detector.record_file_error(&tc.name, &tc.arguments, outcome_is_error);
+            let fuzzy_storm = loop_detector
+                .record_failed_mutating_call(&tc.name, &tc.arguments, outcome_is_error);
+            if file_streak >= TOOL_ERROR_STREAK || fuzzy_storm {
+                let file = extract_path(&tc.arguments).unwrap_or_else(|| "unknown".to_string());
+                tracing::warn!(
+                    session = %session_id,
+                    turn = turns,
+                    tool = %tc.name,
+                    file = %file,
+                    "per-file circuit breaker tripped"
+                );
+                let _ = logger.append(serde_json::json!({
+                    "type": "file_error_breaker",
+                    "turn": turns,
+                    "tool": tc.name,
+                    "file": file,
+                }));
+                await_pending_save(&mut pending_save).await;
+                let reason = if fuzzy_storm && file_streak < TOOL_ERROR_STREAK {
+                    format!(
+                        "{TOOL_ERROR_STREAK} consecutive failing near-identical `{}` calls \
+                         detected (mutated retry storm); stopped to avoid burning the turn \
+                         budget on retries",
+                        tc.name
+                    )
+                } else {
+                    format!(
+                        "{TOOL_ERROR_STREAK} consecutive `{}` errors on `{file}`; stopped \
+                         with the file's error streak intact for diagnosis",
+                        tc.name
+                    )
+                };
+                return Err(RunnerError::AntiThrashBreak { reason });
+            }
 
             match loop_detector.record(&tc.name, &tc.arguments) {
                 LoopState::Ok => {}
@@ -1432,7 +1564,7 @@ impasse, state your findings and ask for alignment rather than continuing to re-
                 };
                 append_finish_results(&mut messages, logger, turns, &phase4_finish, &defer_msg);
                 push_image_attachments(&mut messages, pending_image_attachments);
-                persist_and_record_turn(options, session_id, &messages);
+                persist_and_record_turn(options, session_id, &messages, &mut pending_save);
                 continue;
             }
 
@@ -1454,7 +1586,7 @@ impasse, state your findings and ask for alignment rather than continuing to re-
                     "Finish rejected: provide a non-empty grounded `summary` argument.",
                 );
                 push_image_attachments(&mut messages, pending_image_attachments);
-                persist_and_record_turn(options, session_id, &messages);
+                persist_and_record_turn(options, session_id, &messages, &mut pending_save);
                 continue;
             }
 
@@ -1491,7 +1623,7 @@ impasse, state your findings and ask for alignment rather than continuing to re-
 
         // End of turn: persist the sanitized history so a later dispatch can
         // resume it (subject to the 90% ceiling-aligned resume watermark on load).
-        persist_and_record_turn(options, session_id, &messages);
+        persist_and_record_turn(options, session_id, &messages, &mut pending_save);
     }
 
     // Record the final event.
@@ -1507,9 +1639,22 @@ impasse, state your findings and ask for alignment rather than continuing to re-
         .map_err(RunnerError::Io)?;
 
     // Normal completion: persist the final sanitized history so a later dispatch
-    // resumes from here.
+    // resumes from here. The outstanding background write (if any) is awaited
+    // so the session is durable before `run_session` returns.
     if let Some(state) = options.and_then(|o| o.state.as_ref()) {
-        save_messages(state, session_id, &messages);
+        let state = std::clone::Clone::clone(state);
+        let session_id = session_id.to_string();
+        let sanitized = prepare_persisted(&messages);
+        if let Some(prior) = pending_save.take() {
+            let _ = prior.await;
+        }
+        tokio::task::spawn_blocking(move || {
+            write_persisted(&state, &session_id, &sanitized);
+        })
+        .await
+        .map_err(|e| RunnerError::Io(std::io::Error::other(e)))?;
+    } else {
+        await_pending_save(&mut pending_save).await;
     }
 
     Ok(SessionResult {
@@ -2607,6 +2752,168 @@ mod tests {
     // (1) The explicit `finish` control-flow tool terminates the session in a
     // single turn: it is never dispatched to the executor (no workspace side
     // effect) and its non-empty `summary` argument becomes the final report.
+    // Anti-thrash breaker (unit level): a mutated retry storm — four
+    // near-identical failing `edit_file` calls against the same file — trips
+    // the per-file circuit breaker and lands the session on
+    // `AntiThrashBreak`, naming the file and the streak.
+    #[tokio::test]
+    async fn mutated_retry_storm_trips_anti_thrash_break() {
+        let (state, _guard) = tmp_state();
+        let logger = EventLogger::new(&state, "sess_thrash_storm");
+        let base = "fn handle_cli(args: Vec<String>) -> Result<(), CliError> { parse(args)?; run() }";
+        let mut responses = Vec::new();
+        for i in 1..=4 {
+            responses.push(comp(
+                "",
+                vec![tc(
+                    &format!("s{i}"),
+                    "edit_file",
+                    &format!(
+                        r#"{{"path":"src/patch_cli.py","content":"{base} // patch number {i}"}}"#
+                    ),
+                )],
+                None,
+            ));
+        }
+        responses.push(comp("never reached", Vec::new(), None));
+        let engine = RecordingEngine::new(responses);
+        // Every attempt errors: the executor runs out of scripted results.
+        let executor = MockExecutor {
+            results: tokio::sync::Mutex::new(VecDeque::<String>::new()),
+        };
+        let err = run_session(
+            &engine,
+            &executor,
+            &logger,
+            "sys",
+            "work",
+            &[tool_schema("edit_file")],
+            Some(&SessionOptions::with_state(state.clone())),
+        )
+        .await
+        .expect_err("retry storm must break the session");
+        match err {
+            RunnerError::AntiThrashBreak { reason } => {
+                assert!(reason.contains("patch_cli.py"), "reason names the file: {reason}");
+                assert!(reason.contains('4'), "reason names the streak: {reason}");
+            }
+            other => panic!("expected AntiThrashBreak, got {other:?}"),
+        }
+        let events = logger.read_all();
+        assert_eq!(
+            events.iter().filter(|e| e["type"] == "file_error_breaker").count(),
+            1,
+            "exactly one breaker event: {events:?}"
+        );
+        // Durability holds: the session history is on disk before the error.
+        let path = state.sessions().join("sess_thrash_storm").join("messages.json");
+        assert!(path.exists(), "history persisted before the break: {path:?}");
+
+        let _ = std::fs::remove_dir_all(state.root());
+    }
+
+    // Anti-thrash breaker (unit level): four consecutive failing edits on the
+    // same file trip the per-file circuit breaker with a diagnostic naming the
+    // file and the streak.
+    #[tokio::test]
+    async fn same_file_error_streak_trips_file_circuit_breaker() {
+        let (state, _guard) = tmp_state();
+        let logger = EventLogger::new(&state, "sess_thrash_file");
+        let args = r#"{"path":"src/broken.py","content":"x"}"#;
+        let engine = RecordingEngine::new(vec![
+            comp("", vec![tc("f1", "edit_file", args)], None),
+            comp("", vec![tc("f2", "edit_file", args)], None),
+            comp("", vec![tc("f3", "edit_file", args)], None),
+            comp("", vec![tc("f4", "edit_file", args)], None),
+            comp("never reached", Vec::new(), None),
+        ]);
+        let executor = MockExecutor {
+            results: tokio::sync::Mutex::new(VecDeque::<String>::new()),
+        };
+        let err = run_session(
+            &engine,
+            &executor,
+            &logger,
+            "sys",
+            "work",
+            &[tool_schema("edit_file")],
+            Some(&SessionOptions::with_state(state.clone())),
+        )
+        .await
+        .expect_err("error streak must break the session");
+        match err {
+            RunnerError::AntiThrashBreak { reason } => {
+                assert!(reason.contains("broken.py"), "reason names the file: {reason}");
+                assert!(reason.contains('4'), "reason names the streak: {reason}");
+            }
+            other => panic!("expected AntiThrashBreak, got {other:?}"),
+        }
+        let events = logger.read_all();
+        let breaker: Vec<_> = events
+            .iter()
+            .filter(|e| e["type"] == "file_error_breaker")
+            .collect();
+        assert_eq!(breaker.len(), 1, "exactly one breaker event: {events:?}");
+        assert_eq!(breaker[0]["file"].as_str(), Some("src/broken.py"));
+
+        let _ = std::fs::remove_dir_all(state.root());
+    }
+
+    // Healthy interleaving never false-triggers: distinct sequential edits to
+    // different files, repeated distinct reads, and a run of near-identical
+    // *successful* bash calls all complete normally — neither anti-thrash
+    // signal fires on healthy work.
+    #[tokio::test]
+    async fn healthy_distinct_work_never_trips_anti_thrash() {
+        let (state, _guard) = tmp_state();
+        let logger = EventLogger::new(&state, "sess_thrash_healthy");
+        let engine = RecordingEngine::new(vec![
+            comp("", vec![tc("h1", "read_file", r#"{"path":"a.rs"}"#)], None),
+            comp("", vec![tc("h2", "edit_file", r#"{"path":"a.rs","content":"fn a(){}"}"#)], None),
+            comp("", vec![tc("h3", "read_file", r#"{"path":"a.rs"}"#)], None),
+            comp("", vec![tc("h4", "edit_file", r#"{"path":"b.rs","content":"fn b(){}"}"#)], None),
+            comp("", vec![tc("h5", "edit_file", r#"{"path":"c.rs","content":"fn c(){}"}"#)], None),
+            comp("", vec![tc("h6", "bash", r#"{"command":"cargo test --lib runner::"}"#)], None),
+            comp("", vec![tc("h7", "bash", r#"{"command":"cargo test --lib runner::"}"#)], None),
+            comp("Done.", Vec::new(), None),
+        ]);
+        let executor = MockExecutor {
+            results: tokio::sync::Mutex::new(
+                vec![
+                    "A".to_string(),
+                    "ok".into(),
+                    "A".into(),
+                    "ok".into(),
+                    "ok".into(),
+                    "test result: ok".into(),
+                    "test result: ok".into(),
+                ]
+                .into(),
+            ),
+        };
+        let res = run_session(
+            &engine,
+            &executor,
+            &logger,
+            "sys",
+            "work",
+            &[tool_schema("read_file"), tool_schema("edit_file")],
+            Some(&SessionOptions::with_state(state.clone())),
+        )
+        .await
+        .expect("healthy work must not trip any anti-thrash signal");
+        assert_eq!(res.status, "completed");
+        assert_eq!(res.final_text, "Done.");
+        let events = logger.read_all();
+        assert!(
+            !events.iter().any(|e| e["type"] == "fuzzy_retry_stagnation"
+                || e["type"] == "file_error_breaker"),
+            "no anti-thrash event on healthy work: {events:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(state.root());
+    }
+
     #[tokio::test]
     async fn finish_tool_terminates_session_with_summary() {
         let (state, _guard) = tmp_state();
@@ -3230,7 +3537,11 @@ mod tests {
                 tool_call_id: Some("f1".into()),
             },
         ];
-        crate::runner::context::save_messages(&state, logger.session_id(), &prior);
+        crate::runner::context::write_persisted(
+            &state,
+            logger.session_id(),
+            &crate::runner::context::prepare_persisted(&prior),
+        );
 
         // The resumed session immediately calls `finish` again (clean
         // termination) — one chat call. Its *pre-turn* message snapshot

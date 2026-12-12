@@ -1,4 +1,4 @@
-use super::context::{load_messages, save_messages};
+use super::context::{load_messages, prepare_persisted, write_persisted};
 use super::events::EventLogger;
 use super::messages::*;
 use super::skeleton::{SPILL_THRESHOLD_BYTES, build_workspace_skeleton, spill_tool_output};
@@ -1083,8 +1083,11 @@ async fn identical_scratch_command_still_trips_loop_detector() {
     .unwrap_err();
 
     assert!(
-        matches!(err, RunnerError::LoopDetected { .. }),
-        "identical .scratch/ commands must still trip the exact-match LoopDetector: {err:?}"
+        matches!(
+            err,
+            RunnerError::LoopDetected { .. } | RunnerError::AntiThrashBreak { .. }
+        ),
+        "identical .scratch/ commands must still trip a deterministic stop signal: {err:?}"
     );
 
     // The loop advisory was injected before the hard stop.
@@ -1263,7 +1266,7 @@ fn save_and_load_round_trips_sanitized_non_system_history() {
             tool_call_id: Some("c1".into()),
         },
     ];
-    save_messages(&state, "roundtrip", &messages);
+    write_persisted(&state, "roundtrip", &prepare_persisted(&messages));
 
     // The file lands at <state>/sessions/<id>/messages.json.
     let path = state.sessions().join("roundtrip").join("messages.json");
