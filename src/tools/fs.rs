@@ -546,21 +546,26 @@ impl FsExecutor {
             .collect()
     }
 
-    /// Map a normalized-char index back to a byte offset in the original
-    /// string, assuming the normalization is char-preserving (one output char
-    /// per input char).
-    fn norm_index_to_byte(text: &str, norm_index: usize) -> Option<usize> {
-        text.char_indices()
-            .nth(norm_index)
-            .map(|(b, _)| b)
-            .or_else(|| {
-                (norm_index == text.chars().count()).then_some(text.len())
-            })
+    /// Byte offset of every char boundary in `text`, indexed by char position:
+    /// `offsets[i]` is the byte offset of the `i`-th char, and `offsets[n]`
+    /// (where `n` is the char count) is the total byte length. Because
+    /// smart-quote normalization is char-preserving, a char index found in the
+    /// normalized text maps to a valid char-boundary byte offset in the
+    /// original through this table in O(1).
+    fn orig_byte_offsets(text: &str) -> Vec<usize> {
+        let mut offsets = Vec::with_capacity(text.chars().count() + 1);
+        offsets.push(0usize);
+        for (byte_idx, ch) in text.char_indices() {
+            let _ = ch;
+            offsets.push(byte_idx + ch.len_utf8());
+        }
+        offsets
     }
 
-    /// Ap    /// Apply a batch of edits atomically: every target must matchniquely (after smart-quote normalization), no two edits may
-    /// overlap, and the fully-rewritten content passes the same AST
-    /// syntax gate as a single edit before anything is written.
+    /// Apply a batch of edits atomically: every target must match uniquely
+    /// (after smart-quote normalization), no two edits may overlap, and the
+    /// fully-rewritten content passes the same AST syntax gate as a single
+    /// edit before anything is written.
     fn edit_file_multi(
         &self,
         path: &str,
@@ -599,19 +604,30 @@ impl FsExecutor {
                 )));
             }
             let norm_old = Self::normalize_smart_quotes(old);
+            // Normalized-char positions are mapped back to exact original-file
+            // byte offsets via the char-boundary table, so multi-byte chars
+            // (smart quotes, em-dashes) before the match never shift the splice.
+            let orig_offsets = Self::orig_byte_offsets(&original);
             let mut matches: Vec<(usize, usize)> = Vec::new();
             let mut search_from = 0usize;
             while let Some(rel) = norm_original[search_from..].find(&norm_old) {
-                let norm_start = search_from + rel;
-                let norm_end = norm_start + norm_old.len();
-                let Some(byte_start) = Self::norm_index_to_byte(&original, norm_start) else {
+                // `rel` is a BYTE offset into `norm_original`, while the
+                // table is indexed by CHAR position, so convert via char
+                // counts. Match boundaries are char boundaries (UTF-8
+                // substring matches align there) and normalization is
+                // char-preserving, so the char indices carry over directly.
+                let match_start = search_from + rel;
+                let match_end = match_start + norm_old.len();
+                let start_char = norm_original[..match_start].chars().count();
+                let end_char = norm_original[..match_end].chars().count();
+                let Some(&byte_start) = orig_offsets.get(start_char) else {
                     break;
                 };
-                let Some(byte_end) = Self::norm_index_to_byte(&original, norm_end) else {
+                let Some(&byte_end) = orig_offsets.get(end_char) else {
                     break;
                 };
                 matches.push((byte_start, byte_end));
-                search_from = norm_end.max(norm_start + 1);
+                search_from = match_end.max(match_start + 1);
             }
             if matches.is_empty() {
                 let hint = Self::near_miss_hint(&original, old);
@@ -752,19 +768,24 @@ impl FsExecutor {
                 // Normalized smart-quote match: the target only matches once
                 // the file's curly quotes are folded to ASCII. The byte spans
                 // of the match in the ORIGINAL text are recovered below.
+                let orig_offsets = Self::orig_byte_offsets(&original);
                 let mut spans: Vec<(usize, usize)> = Vec::new();
                 let mut search_from = 0usize;
                 while let Some(rel) = norm_original[search_from..].find(&norm_target) {
-                    let norm_start = search_from + rel;
-                    let norm_end = norm_start + norm_target.len();
-                    let Some(byte_start) = Self::norm_index_to_byte(&original, norm_start) else {
+                    // Byte-offset-to-char-index conversion, as in the
+                    // multi-edit path above.
+                    let match_start = search_from + rel;
+                    let match_end = match_start + norm_target.len();
+                    let start_char = norm_original[..match_start].chars().count();
+                    let end_char = norm_original[..match_end].chars().count();
+                    let Some(&byte_start) = orig_offsets.get(start_char) else {
                         break;
                     };
-                    let Some(byte_end) = Self::norm_index_to_byte(&original, norm_end) else {
+                    let Some(&byte_end) = orig_offsets.get(end_char) else {
                         break;
                     };
                     spans.push((byte_start, byte_end));
-                    search_from = norm_end.max(norm_start + 1);
+                    search_from = match_end.max(match_start + 1);
                 }
                 if spans.is_empty() {
                     None
@@ -3498,4 +3519,213 @@ mod tests {
             "fn ok() {}\nfn fine() {}\n"
         );
     }
-}
+    /// Byte-offset table maps char positions to valid char-boundary byte
+    /// offsets for multi-byte text.
+    #[test]
+    fn orig_byte_offsets_maps_chars_to_boundaries() {
+        let text = "a\u{2019}\u{2014}b";
+        let offsets = FsExecutor::orig_byte_offsets(text);
+        assert_eq!(offsets, vec![0, 1, 4, 7, 8]);
+        assert_eq!(offsets[text.chars().count()], text.len());
+    }
+
+    /// Multi-byte characters BEFORE the edit site must not shift the splice:
+    /// smart quotes and an em-dash precede the target, and the replacement
+    /// lands exactly on the matched span.
+    #[test]
+    fn edit_multibyte_before_site_keeps_offsets_exact() {
+        let (root, _guard) = test_root("edit_mb_offsets");
+        let file = root.join("a.txt");
+        let original = "// \u{201C}smart\u{201D} \u{2018}quotes\u{2019} \u{2014} em-dash\nlet word = \"alpha\";\n";
+        fs::write(&file, original).unwrap();
+        let ex = executor(&root);
+        ex.edit_file("a.txt", "alpha", "omega", false).unwrap();
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "// \u{201C}smart\u{201D} \u{2018}quotes\u{2019} \u{2014} em-dash\nlet word = \"omega\";\n"
+        );
+    }
+
+    /// A CRLF-authored target edited into an LF file with multi-byte
+    /// characters before the site: the line-ending tier rewrite lands on the
+    /// exact byte span.
+    #[test]
+    fn edit_crlf_target_with_multibyte_prefix() {
+        let (root, _guard) = test_root("edit_crlf_mb");
+        let file = root.join("a.txt");
+        let original = "// \u{201C}curly\u{201D} \u{2014} note\nfn target() {\n    ok();\n}\n";
+        fs::write(&file, original).unwrap();
+        let ex = executor(&root);
+        // Target authored with CRLF line endings; the LF tier rewrites it to
+        // the file's LF style at the correct offset.
+        ex.edit_file(
+            "a.txt",
+            "fn target() {\r\n    ok();\r\n}",
+            "fn target() {\r\n    ok(); // edited\r\n}",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "// \u{201C}curly\u{201D} \u{2014} note\nfn target() {\n    ok(); // edited\n}\n"
+        );
+    }
+
+    /// Smart-quote mismatch tier: the file carries curly quotes AND an
+    /// em-dash before the ASCII-quoted target, so the normalized-view match
+    /// spans map back to original byte offsets without fusion.
+    #[test]
+    fn edit_smart_quote_tier_with_multibyte_prefix() {
+        let (root, _guard) = test_root("edit_sq_mb");
+        let file = root.join("a.txt");
+        let original = "// \u{201C}title\u{201D} \u{2014} dash \u{2019}single\u{2019}\nlet s = \"target\";\n";
+        fs::write(&file, original).unwrap();
+        let ex = executor(&root);
+        // Target uses ASCII quotes; only the normalized view matches.
+        ex.edit_file("a.txt", "let s = \"target\";", "let s = \"other\";", false)
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "// \u{201C}title\u{201D} \u{2014} dash \u{2019}single\u{2019}\nlet s = \"other\";\n"
+        );
+    }
+
+    /// Trailing-whitespace tier: trailing spaces on a preceding line shift
+    /// the whitespace-tolerant window match; the replacement still lands on
+    /// the exact original span with multi-byte text upstream.
+    #[test]
+    fn edit_trailing_ws_tier_with_multibyte_prefix() {
+        let (root, _guard) = test_root("edit_ws_mb");
+        let file = root.join("a.txt");
+        let original = "// \u{201C}curly\u{201D} \u{2014} dash   \nkeep();   \nreindent_me();\n";
+        fs::write(&file, original).unwrap();
+        let ex = executor(&root);
+        // Target carries no trailing whitespace; tier 2/3 must still match.
+        ex.edit_file("a.txt", "reindent_me();", "reindent_me(); // done", false)
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "// \u{201C}curly\u{201D} \u{2014} dash   \nkeep();   \nreindent_me(); // done\n"
+        );
+    }
+
+    /// Multi-edit batch on a file with smart quotes and CRLF before the edit
+    /// sites: every span maps back to exact original byte offsets.
+    #[test]
+    fn edit_multi_with_multibyte_crlf_prefix() {
+        let (root, _guard) = test_root("edit_multi_mb");
+        let file = root.join("a.txt");
+        let original = "// \u{201C}first\u{201D} \u{2014} dash\r\nalpha();\r\n// \u{2018}second\u{2019} \u{2014} tail\r\nbeta();\r\n";
+        fs::write(&file, original).unwrap();
+        let ex = executor(&root);
+        let edits = vec![
+            ("alpha();".to_string(), "alpha_v2();".to_string()),
+            ("beta();".to_string(), "beta_v2();".to_string()),
+        ];
+        ex.edit_file_multi("a.txt", &edits).unwrap();
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "// \u{201C}first\u{201D} \u{2014} dash\r\nalpha_v2();\r\n// \u{2018}second\u{2019} \u{2014} tail\r\nbeta_v2();\r\n"
+        );
+    }
+
+    /// Multi-edit batch mixing an exact target with a smart-quote-normalized
+    /// target on a file whose header is full of multi-byte characters: both
+    /// edits land on exact original spans.
+    #[test]
+    fn edit_multi_mixed_exact_and_normalized_tiers() {
+        let (root, _guard) = test_root("edit_multi_mixed");
+        let file = root.join("a.txt");
+        let original = "// \u{201C}header\u{201D} \u{2014} \u{2019}mixed\u{2019}\nalpha();\nlet s = \"target\";\n";
+        fs::write(&file, original).unwrap();
+        let ex = executor(&root);
+        let edits = vec![
+            ("alpha();".to_string(), "alpha_v2();".to_string()),
+            (
+                "let s = \"target\";".to_string(),
+                "let s = \"other\";".to_string(),
+            ),
+        ];
+        ex.edit_file_multi("a.txt", &edits).unwrap();
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "// \u{201C}header\u{201D} \u{2014} \u{2019}mixed\u{2019}\nalpha_v2();\nlet s = \"other\";\n"
+        );
+    }
+
+    /// The provider.rs failure shape: curly apostrophes (`completion’s`,
+    /// `Seppia’s`) earlier in a Rust file, then edits to doc comments and
+    /// function definitions below them. Every replacement lands on the exact
+    /// target span with zero token fusion.
+    #[cfg(feature = "ast")]
+    #[test]
+    fn edit_rust_file_with_curly_apostrophes_before_edit_sites() {
+        let (root, _guard) = test_root("edit_rust_curly");
+        let file = root.join("provider.rs");
+        let original = "//! Seppia\u{2019}s engine provider \u{2014} timing hooks.\n\n/// Exact per-request timing for Seppia\u{2019}s engine.\npub fn apply_seppia_timing(\n    completion: &Completion,\n) -> Timing {\n    // Enrich a completion\u{2019}s engine timing record.\n    Timing::default()\n}\n";
+        fs::write(&file, original).unwrap();
+        let ex = executor(&root);
+
+        // Edit 1: doc comment below the curly-apostrophe header.
+        ex.edit_file(
+            "provider.rs",
+            "/// Exact per-request timing for Seppia\u{2019}s engine.",
+            "/// Exact per-request timing for the Seppia engine.",
+            false,
+        )
+        .unwrap();
+        // Edit 2: the fn signature itself.
+        ex.edit_file(
+            "provider.rs",
+            "pub fn apply_seppia_timing(",
+            "pub fn apply_seppia_timing_v2(",
+            false,
+        )
+        .unwrap();
+        // Edit 3: the inner doc comment carrying another curly apostrophe.
+        ex.edit_file(
+            "provider.rs",
+            "    // Enrich a completion\u{2019}s engine timing record.",
+            "    // Enrich a completion engine timing record.",
+            false,
+        )
+        .unwrap();
+
+        let after = fs::read_to_string(&file).unwrap();
+        let expected = "//! Seppia\u{2019}s engine provider \u{2014} timing hooks.\n\n/// Exact per-request timing for the Seppia engine.\npub fn apply_seppia_timing_v2(\n    completion: &Completion,\n) -> Timing {\n    // Enrich a completion engine timing record.\n    Timing::default()\n}\n";
+        assert_eq!(after, expected);
+        // The AST gate committed the result, so it parses cleanly.
+        assert!(super::super::ast::validate_file_syntax(&file, &after).is_ok());
+    }
+
+    /// Multi-edit batch reproducing the provider.rs capture shape: curly
+    /// apostrophes upstream, several Rust edits below, all applied
+    /// atomically with byte-exact results.
+    #[cfg(feature = "ast")]
+    #[test]
+    fn edit_multi_rust_file_with_curly_apostrophes_upstream() {
+        let (root, _guard) = test_root("edit_multi_rust_curly");
+        let file = root.join("provider.rs");
+        let original = "//! Seppia\u{2019}s provider \u{2014} timing\n\n/// Exact per-request timing.\npub fn apply_seppia_timing() -> Timing {\n    // Enrich a completion\u{2019}s record.\n    Timing::default()\n}\n";
+        fs::write(&file, original).unwrap();
+        let ex = executor(&root);
+        let edits = vec![
+            (
+                "/// Exact per-request timing.".to_string(),
+                "/// Exact per-request timing for Seppia.".to_string(),
+            ),
+            (
+                "pub fn apply_seppia_timing()".to_string(),
+                "pub fn apply_seppia_timing_v2()".to_string(),
+            ),
+            (
+                "    // Enrich a completion\u{2019}s record.".to_string(),
+                "    // Enrich the completion record.".to_string(),
+            ),
+        ];
+        ex.edit_file_multi("provider.rs", &edits).unwrap();
+        let after = fs::read_to_string(&file).unwrap();
+        let expected = "//! Seppia\u{2019}s provider \u{2014} timing\n\n/// Exact per-request timing for Seppia.\npub fn apply_seppia_timing_v2() -> Timing {\n    // Enrich the completion record.\n    Timing::default()\n}\n";
+        assert_eq!(after, expected);
+        assert!(super::super::ast::validate_file_syntax(&file, &after).is_ok());
+    }}
