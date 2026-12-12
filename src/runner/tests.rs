@@ -2808,3 +2808,217 @@ async fn non_object_json_tool_call_arguments_are_normalized_before_history() {
     }
     assert!(executor.calls().await.is_empty());
 }
+
+/// The retry call itself is wrapped in the same wall-clock ceiling: when the
+/// retry stalls past `turn_timeout_secs`, the stall surfaces as a typed
+/// `Http { status: 408 }` instead of hanging the turn forever.
+#[tokio::test]
+async fn watchdog_retry_timeout_surfaces_http_408() {
+    struct HangOnRetryEngine {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait]
+    impl ChatEngine for HangOnRetryEngine {
+        async fn chat(
+            &self,
+            messages: &[Message],
+            tools: &[ToolSchema],
+            stream: bool,
+            effort: Option<&str>,
+        ) -> Result<Completion, EngineError> {
+            self.chat_with_options(
+                messages,
+                tools,
+                stream,
+                effort,
+                crate::engine::ChatOptions {
+                    max_tokens: None,
+                    max_turn_reasoning_tokens: None,
+                },
+            )
+            .await
+        }
+
+        async fn chat_with_options(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolSchema],
+            _stream: bool,
+            _effort: Option<&str>,
+            _options: crate::engine::ChatOptions,
+        ) -> Result<Completion, EngineError> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                // Primary: stalls past the ceiling -> triggers the retry.
+                std::future::pending::<()>().await;
+                unreachable!("the primary must be cancelled by the watchdog timeout")
+            }
+            // Retry: hangs too; only the retry-side ceiling can end the call.
+            std::future::pending::<()>().await;
+            unreachable!("the retry must be cancelled by the watchdog timeout")
+        }
+    }
+
+    let (state, _guard) = tmp_state();
+    let logger = logger_for(&state);
+    let engine = HangOnRetryEngine {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let err = chat_with_watchdog(&engine, &[], &[], None, 1, 0, &logger, 1)
+        .await
+        .unwrap_err();
+    match err {
+        EngineError::Http { status, body } => {
+            assert_eq!(status, 408);
+            assert!(body.contains("1s"), "body must name the ceiling: {body}");
+        }
+        other => panic!("expected Http 408, got {other:?}"),
+    }
+    assert_eq!(
+        engine.calls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "primary + exactly one retry"
+    );
+}
+
+/// A mid-stream `ReasoningBudgetExceeded` from the primary is retried once;
+/// when the retry ALSO exceeds the budget, the watchdog converts the double
+/// failure into a graceful `length` completion carrying the retry's token
+/// count instead of surfacing an error.
+#[tokio::test]
+async fn watchdog_reasoning_budget_double_exhaustion_lands_gracefully() {
+    struct AlwaysOverBudgetEngine {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait]
+    impl ChatEngine for AlwaysOverBudgetEngine {
+        async fn chat(
+            &self,
+            messages: &[Message],
+            tools: &[ToolSchema],
+            stream: bool,
+            effort: Option<&str>,
+        ) -> Result<Completion, EngineError> {
+            self.chat_with_options(
+                messages,
+                tools,
+                stream,
+                effort,
+                crate::engine::ChatOptions {
+                    max_tokens: None,
+                    max_turn_reasoning_tokens: None,
+                },
+            )
+            .await
+        }
+
+        async fn chat_with_options(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolSchema],
+            _stream: bool,
+            _effort: Option<&str>,
+            _options: crate::engine::ChatOptions,
+        ) -> Result<Completion, EngineError> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(EngineError::ReasoningBudgetExceeded {
+                tokens: 900 + n as u64,
+                limit: 512,
+            })
+        }
+    }
+
+    let (state, _guard) = tmp_state();
+    let logger = logger_for(&state);
+    let engine = AlwaysOverBudgetEngine {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let res = chat_with_watchdog(&engine, &[], &[], None, 0, 512, &logger, 1)
+        .await
+        .expect("double exhaustion must land as a graceful length completion");
+    assert_eq!(res.finish_reason.as_deref(), Some("length"));
+    assert!(res.content.is_empty());
+    assert_eq!(
+        res.metrics.reasoning_tokens,
+        Some(901),
+        "the graceful completion must carry the retry's token count"
+    );
+    assert_eq!(
+        engine.calls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "primary + exactly one retry"
+    );
+}
+
+/// When the retry fails with anything OTHER than a second budget exhaustion
+/// (here a repetition loop), the error propagates unchanged instead of being
+/// masked by the graceful `length` completion.
+#[tokio::test]
+async fn watchdog_reasoning_budget_retry_other_error_propagates() {
+    struct BudgetThenLoopEngine {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait]
+    impl ChatEngine for BudgetThenLoopEngine {
+        async fn chat(
+            &self,
+            messages: &[Message],
+            tools: &[ToolSchema],
+            stream: bool,
+            effort: Option<&str>,
+        ) -> Result<Completion, EngineError> {
+            self.chat_with_options(
+                messages,
+                tools,
+                stream,
+                effort,
+                crate::engine::ChatOptions {
+                    max_tokens: None,
+                    max_turn_reasoning_tokens: None,
+                },
+            )
+            .await
+        }
+
+        async fn chat_with_options(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolSchema],
+            _stream: bool,
+            _effort: Option<&str>,
+            _options: crate::engine::ChatOptions,
+        ) -> Result<Completion, EngineError> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                Err(EngineError::ReasoningBudgetExceeded {
+                    tokens: 700,
+                    limit: 512,
+                })
+            } else {
+                Err(EngineError::RepetitionLoop {
+                    kind: "pattern".into(),
+                    pattern: "stuck".into(),
+                    count: 6,
+                })
+            }
+        }
+    }
+
+    let (state, _guard) = tmp_state();
+    let logger = logger_for(&state);
+    let engine = BudgetThenLoopEngine {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let err = chat_with_watchdog(&engine, &[], &[], None, 0, 512, &logger, 1)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, EngineError::RepetitionLoop { .. }),
+        "the retry's repetition loop must propagate: {err:?}"
+    );
+    assert_eq!(
+        engine.calls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "primary + exactly one retry"
+    );
+}

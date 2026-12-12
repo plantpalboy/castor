@@ -967,4 +967,173 @@ D:\\Tools\\Git\\bin\\bash.exe\r\n";
             );
         }
     }
+
+    /// `now_epoch_ms` reflects the wall clock: it is far past 2024 and
+    /// monotonic-forward across successive reads.
+    #[test]
+    fn now_epoch_ms_is_sane_and_monotonic() {
+        let first = now_epoch_ms();
+        assert!(
+            first > 1_704_067_200_000,
+            "epoch ms must be past Jan 2024, got {first}"
+        );
+        let second = now_epoch_ms();
+        assert!(second >= first, "clock reads must not go backwards");
+    }
+
+    /// Pid 0 is never a live process; the calling process's own pid is
+    /// always alive.
+    #[test]
+    fn pid_alive_zero_is_dead_and_self_is_alive() {
+        assert!(!pid_alive(0));
+        assert!(pid_alive(std::process::id()));
+    }
+
+    /// The host scope token is never empty, matches the documented shape for
+    /// this platform, and `pid_scope_is_local` accepts `None` plus an exact
+    /// self-match while rejecting foreign scopes.
+    #[test]
+    fn host_scope_and_pid_scope_locality() {
+        let scope = host_scope();
+        assert!(!scope.is_empty());
+        if cfg!(windows) {
+            assert_eq!(scope, "windows");
+        } else if cfg!(target_os = "linux") {
+            assert!(
+                scope == "linux:unknown" || scope.starts_with("linux:"),
+                "linux scope must carry the boot id: {scope}"
+            );
+        }
+        assert!(pid_scope_is_local(None), "unstamped records stay local");
+        assert!(pid_scope_is_local(Some(scope)));
+        assert!(!pid_scope_is_local(Some("definitely-not-this-host")));
+    }
+
+    /// The Linux boot id, when present, is a non-empty trimmed token; on
+    /// other platforms it is absent.
+    #[test]
+    fn linux_boot_id_shape() {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(id) = linux_boot_id() {
+                assert!(!id.is_empty());
+                assert_eq!(id, id.trim(), "boot id must be trimmed");
+                assert!(!id.contains('\n'));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(linux_boot_id().is_none());
+        }
+    }
+
+    /// WSL detection answers without panicking, and when it reports `true`
+    /// the WSL interop `cmd.exe` resolves.
+    #[test]
+    fn is_wsl_is_consistent_with_cmd_exe() {
+        if is_wsl() {
+            assert!(
+                wsl_cmd_exe().is_some(),
+                "WSL hosts must resolve a cmd.exe interop path"
+            );
+        }
+    }
+
+    /// `wsl.exe` resolves under `SystemRoot\System32` on Windows and falls
+    /// back to the canonical `C:\Windows` root when `SystemRoot` is unset.
+    #[cfg(windows)]
+    #[test]
+    fn wsl_exe_anchors_under_system_root() {
+        let exe = wsl_exe();
+        assert_eq!(exe.file_name().and_then(|s| s.to_str()), Some("wsl.exe"));
+        assert_eq!(
+            exe.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()),
+            Some("System32")
+        );
+        let root = std::env::var_os("SystemRoot").map(std::path::PathBuf::from);
+        let expected_root = root.unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        assert_eq!(exe, expected_root.join("System32").join("wsl.exe"));
+    }
+
+    /// `kill_process_tree(0)` is a no-op guard: it returns without
+    /// signalling anything.
+    #[test]
+    fn kill_process_tree_zero_is_a_noop() {
+        kill_process_tree(0);
+    }
+
+    /// `to_windows_path` normalization corners: bare drive, drive with a
+    /// separator directly after the colon, empty/whitespace input, and the
+    /// non-drive passthrough.
+    #[test]
+    fn to_windows_path_edge_shapes() {
+        assert_eq!(to_windows_path(""), "");
+        assert_eq!(to_windows_path("   "), "");
+        assert_eq!(to_windows_path("e:"), "E:\\");
+        assert_eq!(to_windows_path("e:\\tools"), "E:\\tools");
+        assert_eq!(to_windows_path("z:/a/b/c"), "Z:\\a\\b\\c");
+        assert_eq!(to_windows_path("relative"), "relative");
+    }
+
+    /// `env_git_bash_candidates_from` skips unset and empty variables while
+    /// keeping the per-variable `bin` / `usr\bin` pairing.
+    #[test]
+    fn env_git_bash_candidates_skips_missing_and_empty_vars() {
+        let candidates = env_git_bash_candidates_from(|key| match key {
+            "LOCALAPPDATA" => Some(String::new().into()),
+            "ProgramFiles" => Some("pf".into()),
+            _ => None,
+        });
+        assert_eq!(
+            candidates,
+            vec![
+                std::path::PathBuf::from("pf").join("Git").join("bin").join("bash.exe"),
+                std::path::PathBuf::from("pf")
+                    .join("Git")
+                    .join("usr")
+                    .join("bin")
+                    .join("bash.exe"),
+            ]
+        );
+    }
+
+    /// `select_bash_from_where_output_with` skips blank lines, honors the
+    /// existence predicate, and returns `None` when every candidate fails.
+    #[test]
+    fn select_bash_skips_blank_lines_and_missing_files() {
+        let stdout = "\r\n   \r\nC:\\Tools\\git\\bin\\bash.exe\r\n";
+        assert_eq!(
+            select_bash_from_where_output_with(stdout, |p| p
+                .to_string_lossy()
+                .contains("bin\\bash.exe")),
+            Some(std::path::PathBuf::from(r"C:\Tools\git\bin\bash.exe"))
+        );
+        assert_eq!(select_bash_from_where_output_with(stdout, |_| false), None);
+        assert_eq!(select_bash_from_where_output_with("", |_| true), None);
+    }
+
+    /// `bash_from_git_exe` needs two directory levels above `git.exe`; a
+    /// shallow path yields `None`.
+    #[test]
+    fn bash_from_git_exe_needs_two_parent_levels() {
+        assert_eq!(bash_from_git_exe(std::path::Path::new("git.exe")), None);
+        assert_eq!(
+            bash_from_git_exe(std::path::Path::new("cmd\\git.exe")),
+            None
+        );
+    }
+
+    /// `wsl_unc_target` rejects an empty distro segment and matches the
+    /// server name case-insensitively.
+    #[test]
+    fn wsl_unc_target_rejects_empty_distro_and_matches_case_insensitively() {
+        assert_eq!(
+            wsl_unc_target(std::path::Path::new(r"\\wsl.localhost\")),
+            None
+        );
+        assert_eq!(
+            wsl_unc_target(std::path::Path::new(r"\\WSL.LOCALHOST\Ubuntu\srv")),
+            Some(("Ubuntu".to_string(), "/srv".to_string()))
+        );
+    }
 }

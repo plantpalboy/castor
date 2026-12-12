@@ -151,4 +151,41 @@ mod tests {
             "no dir must be created"
         );
     }
+
+    /// The no-op degradation writer swallows arbitrary writes and reports
+    /// success without ever touching the filesystem.
+    #[test]
+    fn noop_writer_accepts_every_write() {
+        use std::io::Write;
+        let mut w = NoopWriter;
+        assert_eq!(w.write(b"payload").expect("write ok"), 7);
+        w.flush().expect("flush ok");
+        assert_eq!(w.write(&[]).expect("empty write ok"), 0);
+    }
+
+    /// A sink whose parent already exists simply reuses it: the writer still
+    /// appends, and repeated writers accumulate into the same file.
+    #[test]
+    fn file_sink_reuses_existing_parent_directory() {
+        let (state, _guard) = tmp_state();
+        fs::create_dir_all(state.join("telemetry")).expect("create dir");
+        let events = state.join("telemetry").join("events.jsonl");
+        {
+            let sink = FileSink {
+                path: events.clone(),
+            };
+            let mut w = sink.make_writer();
+            w.write_all(b"{\"line\":1}\n").expect("write first");
+        }
+        {
+            let sink = FileSink {
+                path: events.clone(),
+            };
+            let mut w = sink.make_writer();
+            w.write_all(b"{\"line\":2}\n").expect("write second");
+        }
+        let raw = fs::read_to_string(&events).expect("events.jsonl exists");
+        let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(lines.len(), 2, "both writes must append, got {lines:?}");
+    }
 }
