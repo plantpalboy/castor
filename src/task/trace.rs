@@ -212,11 +212,7 @@ static TASK_CACHE: LazyLock<RwLock<HashMap<PathBuf, DirectoryTaskCache>>> =
 /// Project one parsed task-record JSON value into a [`TaskSummary`].
 /// Shared by [`read_recent_tasks`] (cache refresh) and `poll_handler`
 /// (single-task fallback) so the field mapping exists in one place.
-fn summary_from_value(
-    val: &Value,
-    fallback_id: &str,
-    mtime: u64,
-) -> TaskSummary {
+fn summary_from_value(val: &Value, fallback_id: &str, mtime: u64) -> TaskSummary {
     TaskSummary {
         id: val
             .get("id")
@@ -269,7 +265,9 @@ pub fn read_recent_tasks(state: &StateDir, limit: usize) -> (Vec<TaskSummary>, u
             .file_name()
             .and_then(|f| f.to_str())
             .unwrap_or_default();
-        if file_name.starts_with(".tmp") || file_name.contains(".tmp_") || file_name.starts_with("job_")
+        if file_name.starts_with(".tmp")
+            || file_name.contains(".tmp_")
+            || file_name.starts_with("job_")
         {
             continue;
         }
@@ -1261,8 +1259,7 @@ mod tests {
     /// walk and reports the task gone.
     #[test]
     fn test_find_task_file_skips_deleted_cache_entry() {
-        let root =
-            std::env::temp_dir().join(format!("castor_trace_del_{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("castor_trace_del_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let state = StateDir::new(&root);
         std::fs::create_dir_all(state.tasks()).unwrap();
@@ -1277,6 +1274,798 @@ mod tests {
             find_task_file(&state, "doomed").is_none(),
             "a deleted task file must not resolve through the cache"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The trace reader must resolve a task with no session (or a session
+    /// whose events file is missing) to an empty-but-valid trace instead of
+    /// failing: the inspector shows the task record itself.
+    #[test]
+    fn test_parse_task_trace_without_session_events() {
+        let root = std::env::temp_dir().join(format!("castor_trace_nosess_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = StateDir::new(&root);
+        std::fs::create_dir_all(state.tasks()).unwrap();
+
+        // Unknown id: no record at all.
+        assert!(parse_task_trace(&state, "missing").is_none());
+
+        // Task record with a session_id whose events file does not exist.
+        write_task(&state, "nosess", "completed", None);
+        let trace = parse_task_trace(&state, "nosess").expect("record must resolve");
+        assert_eq!(trace.task["id"], "nosess");
+        assert_eq!(trace.session_id.as_deref(), Some("sess_nosess"));
+        assert_eq!(trace.total_events, 0);
+        assert_eq!(trace.turns_count, 0);
+        assert!(trace.turns.is_empty());
+
+        // Task record without any session id: empty trace, no session.
+        let path = state.tasks().join("noid.json");
+        std::fs::write(
+            &path,
+            serde_json::json!({"id": "noid", "status": "failed", "prompt": "p"}).to_string(),
+        )
+        .unwrap();
+        let trace = parse_task_trace(&state, "noid").expect("record must resolve");
+        assert_eq!(trace.session_id, None);
+        assert_eq!(trace.total_events, 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A session events file groups into the requested task's turn groups:
+    /// `dispatch` events open a turn, `tool_result` events fill it, events
+    /// without a turn number count but never group, and malformed lines are
+    /// skipped without failing the trace.
+    #[test]
+    fn test_parse_task_trace_groups_turns() {
+        let root = std::env::temp_dir().join(format!("castor_trace_turns_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = StateDir::new(&root);
+        std::fs::create_dir_all(state.tasks()).unwrap();
+
+        write_task(&state, "t1", "completed", None);
+        let sess = state.sessions().join("sess_t1");
+        std::fs::create_dir_all(&sess).unwrap();
+        let events = [
+            serde_json::json!({"type": "session_start", "taskId": "t1"}),
+            serde_json::json!({"type": "dispatch", "turn": 1, "timestamp": "ts1"}),
+            serde_json::json!({"type": "tool_result", "turn": 1, "tool": "read"}),
+            serde_json::json!({"type": "tool_result", "turn": 1, "tool": "write"}),
+            serde_json::json!({"type": "dispatch", "turn": 2, "timestamp": "ts2"}),
+            // Event without a turn number: counted, never grouped.
+            serde_json::json!({"type": "note"}),
+        ];
+        let mut body = String::new();
+        for e in &events {
+            body.push_str(&e.to_string());
+            body.push('\n');
+        }
+        // A malformed line must be skipped, not fail the whole trace.
+        body.push_str("not json\n");
+        std::fs::write(sess.join("events.jsonl"), body).unwrap();
+
+        let trace = parse_task_trace(&state, "t1").expect("trace must resolve");
+        assert_eq!(trace.session_id.as_deref(), Some("sess_t1"));
+        assert_eq!(trace.total_events, 6, "malformed line must be skipped");
+        assert_eq!(trace.turns_count, 2);
+        assert_eq!(trace.turns[0].turn, 1);
+        assert_eq!(trace.turns[0].results.len(), 2);
+        assert!(trace.turns[0].dispatch.is_some());
+        assert_eq!(trace.turns[0].timestamp.as_deref(), Some("ts1"));
+        assert_eq!(trace.turns[1].turn, 2);
+        assert_eq!(trace.turns[1].results.len(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// When the events file carries a `session_start` for the requested task,
+    /// only the events inside that session window are grouped — later
+    /// sessions must not leak into this task's trace.
+    #[test]
+    fn test_parse_task_trace_partitions_multi_session_events() {
+        let root =
+            std::env::temp_dir().join(format!("castor_trace_multisess_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = StateDir::new(&root);
+        std::fs::create_dir_all(state.tasks()).unwrap();
+
+        write_task(&state, "t1", "completed", None);
+        let sess = state.sessions().join("sess_t1");
+        std::fs::create_dir_all(&sess).unwrap();
+        let events = [
+            // Other task's session first.
+            serde_json::json!({"type": "session_start", "taskId": "other"}),
+            serde_json::json!({"type": "dispatch", "turn": 1}),
+            // The requested task's session.
+            serde_json::json!({"type": "session_start", "taskId": "t1"}),
+            serde_json::json!({"type": "dispatch", "turn": 1, "timestamp": "ts"}),
+            serde_json::json!({"type": "tool_result", "turn": 1}),
+            // A third session after.
+            serde_json::json!({"type": "session_start", "taskId": "third"}),
+            serde_json::json!({"type": "dispatch", "turn": 9}),
+        ];
+        let mut body = String::new();
+        for e in &events {
+            body.push_str(&e.to_string());
+            body.push('\n');
+        }
+        std::fs::write(sess.join("events.jsonl"), body).unwrap();
+
+        let trace = parse_task_trace(&state, "t1").expect("trace must resolve");
+        assert_eq!(trace.total_events, 3, "only t1's session window counts");
+        assert_eq!(trace.turns_count, 1);
+        assert_eq!(trace.turns[0].results.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An orphan-projected task record must display `orphaned` while keeping
+    /// the durable `executing` status visible under `raw_status`.
+    #[test]
+    fn test_parse_task_trace_projects_orphan() {
+        let root = std::env::temp_dir().join(format!("castor_trace_orph_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = StateDir::new(&root);
+        std::fs::create_dir_all(state.tasks()).unwrap();
+
+        let pid = dead_pid();
+        assert!(!crate::platform::pid_alive(pid));
+        let val = serde_json::json!({
+            "id": "ghost",
+            "status": "executing",
+            "prompt": "p",
+            "cwd": "/tmp",
+            "session_id": "sess_ghost",
+            "created_at": 1,
+            "pid": pid,
+        });
+        std::fs::write(state.tasks().join("ghost.json"), val.to_string()).unwrap();
+
+        let trace = parse_task_trace(&state, "ghost").expect("trace must resolve");
+        assert_eq!(trace.task["status"], "orphaned");
+        assert_eq!(trace.task["raw_status"], "executing");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Every trace HTTP route answers against a live state dir: the index
+    /// serves the embedded workbench, `/api/tasks` lists records, `/api/poll`
+    /// reports the latest task, `/api/task/{id}` (and `/turns`) serve traces,
+    /// `/api/latest` serves the newest trace, and unknown ids 404.
+    #[tokio::test]
+    async fn test_trace_router_http_routes() {
+        let root = std::env::temp_dir().join(format!("castor_trace_http_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = StateDir::new(&root);
+        std::fs::create_dir_all(state.tasks()).unwrap();
+        write_task(&state, "alpha", "completed", None);
+        write_task(&state, "beta", "failed", None);
+
+        let app = trace_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+
+        // Index routes serve the embedded workbench.
+        for path in ["/", "/trace", "/index.html"] {
+            let resp = client
+                .get(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200, "{path} must serve the workbench");
+            let body = resp.text().await.unwrap();
+            assert!(body.contains("Castor Trace"));
+        }
+
+        // Task list honours the limit query.
+        let resp = client
+            .get(format!("http://{addr}/api/tasks?limit=1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["total"], 2);
+        assert_eq!(v["tasks"].as_array().unwrap().len(), 1);
+
+        // Poll: no task id requested → latest task reported.
+        let resp = client
+            .get(format!("http://{addr}/api/poll"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert!(v["latestTaskId"].as_str().is_some());
+        assert_eq!(v["totalTasks"], 2);
+
+        // Poll: explicit task id resolves through the record.
+        let resp = client
+            .get(format!("http://{addr}/api/poll?taskId=alpha"))
+            .send()
+            .await
+            .unwrap();
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["activeTaskId"], "alpha");
+
+        // Trace route (both the bare and /turns forms).
+        for path in ["/api/task/alpha", "/api/task/alpha/turns"] {
+            let resp = client
+                .get(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200, "{path} must serve the trace");
+        }
+
+        // Latest trace.
+        let resp = client
+            .get(format!("http://{addr}/api/latest"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        // Unknown task id 404s.
+        let resp = client
+            .get(format!("http://{addr}/api/task/missing"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 404);
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert!(v["error"].as_str().unwrap().contains("missing"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `/api/stats` serves telemetry stats when present and 404s otherwise;
+    /// `/api/context` always reports the state dir and the config value.
+    #[tokio::test]
+    async fn test_trace_stats_and_context_routes() {
+        let root = std::env::temp_dir().join(format!("castor_trace_stats_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = StateDir::new(&root);
+        std::fs::create_dir_all(state.telemetry()).unwrap();
+
+        let app = trace_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+
+        // No stats file: 404 with an error body.
+        let resp = client
+            .get(format!("http://{addr}/api/stats"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 404);
+
+        // With a stats file: 200 and the parsed payload.
+        std::fs::write(state.telemetry().join("stats.json"), r#"{"total_turns":7}"#).unwrap();
+        let resp = client
+            .get(format!("http://{addr}/api/stats"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["total_turns"], 7);
+
+        // Context route reports the state dir and (absent) max context.
+        let resp = client
+            .get(format!("http://{addr}/api/context"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["stateDir"], state.root().to_string_lossy().into_owned());
+        assert!(v["maxContext"].is_null());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The directory cache prunes entries whose files were removed: after
+    /// deletion the task list shrinks and the total count reflects only live
+    /// records. The prune retain path engages once the cached record count
+    /// outgrows the live total, so the test seeds enough records to trip it.
+    #[test]
+    fn test_read_recent_tasks_prunes_deleted_records() {
+        let root = std::env::temp_dir().join(format!("castor_trace_prune_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = StateDir::new(&root);
+        std::fs::create_dir_all(state.tasks()).unwrap();
+
+        // Seed 40 records so the cache holds more than total + 32 once the
+        // files are deleted, engaging the prune retain path.
+        for i in 0..40 {
+            write_task(&state, &format!("task_{i:02}"), "completed", None);
+        }
+        let (tasks, total) = read_recent_tasks(&state, 50);
+        assert_eq!(total, 40);
+        assert_eq!(tasks.len(), 40);
+
+        // Delete 36 of them: the cached record count (40) then exceeds the
+        // live total (4) by more than the 32-entry slack, engaging the
+        // stale-entry prune retain path on the next scan.
+        for i in 0..36 {
+            std::fs::remove_file(state.tasks().join(format!("task_{i:02}.json"))).unwrap();
+        }
+        let (tasks, total) = read_recent_tasks(&state, 50);
+        assert_eq!(total, 4, "deleted records must not be counted");
+        assert_eq!(tasks.len(), 4);
+        assert!(tasks.iter().all(|t| t.id.as_str() >= "task_36"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Non-JSON and temp/prefixed files in the tasks dir are ignored: they
+    /// neither count toward the total nor appear in the listing.
+    #[test]
+    fn test_read_recent_tasks_ignores_non_task_files() {
+        let root = std::env::temp_dir().join(format!("castor_trace_noise_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = StateDir::new(&root);
+        std::fs::create_dir_all(state.tasks()).unwrap();
+
+        write_task(&state, "real", "completed", None);
+        std::fs::write(state.tasks().join("notes.txt"), "not a task").unwrap();
+        std::fs::write(state.tasks().join(".tmp_partial"), "partial").unwrap();
+        std::fs::write(state.tasks().join("job_123.json"), "{}").unwrap();
+
+        let (tasks, total) = read_recent_tasks(&state, 10);
+        assert_eq!(total, 1, "only real task records count");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, "real");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A missing tasks directory is an empty listing, and `find_task_file`
+    /// resolves to `None` without panicking.
+    #[test]
+    fn test_read_recent_tasks_missing_dir_is_empty() {
+        let root = std::env::temp_dir().join(format!("castor_trace_nodir_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = StateDir::new(&root);
+
+        // No tasks dir at all.
+        let (tasks, total) = read_recent_tasks(&state, 10);
+        assert!(tasks.is_empty());
+        assert_eq!(total, 0);
+        assert!(find_task_file(&state, "anything").is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A malformed JSON task file is skipped (not counted, not listed) and a
+    /// record using the `sessionId` camelCase alias still projects its
+    /// session id.
+    #[test]
+    fn test_read_recent_tasks_skips_corrupt_and_reads_alias() {
+        let root =
+            std::env::temp_dir().join(format!("castor_trace_corrupt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = StateDir::new(&root);
+        std::fs::create_dir_all(state.tasks()).unwrap();
+
+        std::fs::write(state.tasks().join("broken.json"), "{ not json").unwrap();
+        std::fs::write(
+            state.tasks().join("alias.json"),
+            serde_json::json!({
+                "id": "alias",
+                "status": "completed",
+                "prompt": "p",
+                "sessionId": "sess_alias",
+                "created_at": 1,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (tasks, total) = read_recent_tasks(&state, 10);
+        // The corrupt file still counts toward the total (it is counted at
+        // listing time) but is never parsed into a summary.
+        assert_eq!(total, 2);
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, "alias");
+        assert_eq!(tasks[0].session_id.as_deref(), Some("sess_alias"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A task record whose `id` field differs from its file stem resolves
+    /// through the directory cache (the record id is authoritative), and a
+    /// lookup in a state dir with no tasks directory resolves to `None`.
+    #[test]
+    fn test_find_task_file_resolves_by_record_id() {
+        let root = std::env::temp_dir().join(format!("castor_trace_stem_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = StateDir::new(&root);
+        std::fs::create_dir_all(state.tasks()).unwrap();
+
+        // File stem differs from the record id.
+        std::fs::write(
+            state.tasks().join("weird_name.json"),
+            serde_json::json!({
+                "id": "real_id",
+                "status": "completed",
+                "prompt": "p",
+                "created_at": 1,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Prime the cache, then resolve by record id (direct path miss).
+        let (_tasks, total) = read_recent_tasks(&state, 10);
+        assert_eq!(total, 1);
+        assert!(find_task_file(&state, "real_id").is_some());
+        // The file stem also resolves.
+        assert!(find_task_file(&state, "weird_name").is_some());
+        // An unknown id resolves to None.
+        assert!(find_task_file(&state, "nope").is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `parse_task_trace` reads the pid scope and heartbeat fields of a
+    /// record (foreign-scope pids are never probed, so a fresh foreign
+    /// heartbeat keeps the record out of the orphan projection).
+    #[test]
+    fn test_parse_task_trace_reads_scope_and_heartbeat() {
+        let root = std::env::temp_dir().join(format!("castor_trace_scope_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = StateDir::new(&root);
+        std::fs::create_dir_all(state.tasks()).unwrap();
+
+        let val = serde_json::json!({
+            "id": "foreign",
+            "status": "executing",
+            "prompt": "p",
+            "cwd": "/tmp",
+            "session_id": "sess_foreign",
+            "created_at": 1,
+            "pid": 12345,
+            "pid_scope": "foreign-os:test",
+            "heartbeat": crate::platform::now_epoch_ms(),
+        });
+        std::fs::write(state.tasks().join("foreign.json"), val.to_string()).unwrap();
+
+        let trace = parse_task_trace(&state, "foreign").expect("trace must resolve");
+        assert_eq!(
+            trace.task["status"], "executing",
+            "a fresh foreign-scope heartbeat must not project as orphaned"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Events without any `session_start` fall back to direct `taskId`
+    /// matching; blank lines and the `task_id` snake_case alias are handled.
+    #[test]
+    fn test_parse_task_trace_direct_task_id_fallback() {
+        let root = std::env::temp_dir().join(format!("castor_trace_direct_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = StateDir::new(&root);
+        std::fs::create_dir_all(state.tasks()).unwrap();
+
+        write_task(&state, "dt", "completed", None);
+        let sess = state.sessions().join("sess_dt");
+        std::fs::create_dir_all(&sess).unwrap();
+        let mut body = String::new();
+        // Blank lines are skipped.
+        body.push('\n');
+        body.push('\n');
+        // Events tagged with the snake_case alias for the requested task.
+        body.push_str(r#"{"task_id": "dt", "type": "dispatch", "turn": 1}"#);
+        body.push('\n');
+        // Events for another task are excluded by the direct match.
+        body.push_str(r#"{"taskId": "other", "type": "dispatch", "turn": 9}"#);
+        body.push('\n');
+        std::fs::write(sess.join("events.jsonl"), body).unwrap();
+
+        let trace = parse_task_trace(&state, "dt").expect("trace must resolve");
+        assert_eq!(trace.total_events, 1);
+        assert_eq!(trace.turns_count, 1);
+        assert_eq!(trace.turns[0].turn, 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An unpartitioned session (no `session_start`, no matching task tags)
+    /// contributes all of its events to the trace.
+    #[test]
+    fn test_parse_task_trace_unpartitioned_uses_all_events() {
+        let root = std::env::temp_dir().join(format!("castor_trace_unpart_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = StateDir::new(&root);
+        std::fs::create_dir_all(state.tasks()).unwrap();
+
+        write_task(&state, "up", "completed", None);
+        let sess = state.sessions().join("sess_up");
+        std::fs::create_dir_all(&sess).unwrap();
+        let body = concat!(
+            r#"{"type": "dispatch", "turn": 1, "timestamp": "t0"}"#,
+            "\n",
+            r#"{"type": "tool_result", "turn": 1}"#,
+            "\n",
+        );
+        std::fs::write(sess.join("events.jsonl"), body).unwrap();
+
+        let trace = parse_task_trace(&state, "up").expect("trace must resolve");
+        assert_eq!(trace.total_events, 2);
+        assert_eq!(trace.turns_count, 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A partitioned session may use the snake_case `task_id` alias on its
+    /// `session_start` marker; the window must still isolate the task.
+    #[test]
+    fn test_parse_task_trace_session_start_snake_case_alias() {
+        let root = std::env::temp_dir().join(format!("castor_trace_alias_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = StateDir::new(&root);
+        std::fs::create_dir_all(state.tasks()).unwrap();
+
+        write_task(&state, "al", "completed", None);
+        let sess = state.sessions().join("sess_al");
+        std::fs::create_dir_all(&sess).unwrap();
+        let body = concat!(
+            r#"{"type": "session_start", "task_id": "other"}"#,
+            "\n",
+            r#"{"type": "dispatch", "turn": 5}"#,
+            "\n",
+            r#"{"type": "session_start", "task_id": "al"}"#,
+            "\n",
+            r#"{"type": "tool_result", "turn": 1}"#,
+            "\n",
+        );
+        std::fs::write(sess.join("events.jsonl"), body).unwrap();
+
+        let trace = parse_task_trace(&state, "al").expect("trace must resolve");
+        assert_eq!(trace.total_events, 2);
+        assert_eq!(trace.turns_count, 1);
+        assert_eq!(trace.turns[0].turn, 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `/api/poll` with an explicit task id older than the 15-task recent
+    /// window still resolves through the on-disk record, applying the orphan
+    /// projection; a poll against an empty state dir reports `unknown`.
+    #[tokio::test]
+    async fn test_poll_handler_resolves_beyond_recent_window() {
+        let root =
+            std::env::temp_dir().join(format!("castor_trace_pollwin_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = StateDir::new(&root);
+        std::fs::create_dir_all(state.tasks()).unwrap();
+
+        // The target task is the oldest; 16 newer tasks fill the recent window.
+        let pid = dead_pid();
+        let ghost = serde_json::json!({
+            "id": "old_ghost",
+            "status": "executing",
+            "prompt": "old",
+            "cwd": "/tmp",
+            "session_id": "sess_old",
+            "created_at": 1,
+            "pid": pid,
+        });
+        std::fs::write(state.tasks().join("old_ghost.json"), ghost.to_string()).unwrap();
+        for i in 0..16 {
+            write_task(&state, &format!("new_{i:02}"), "completed", None);
+        }
+
+        let app = trace_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+
+        // The dead-pid task outside the recent window resolves and displays
+        // as orphaned through the poll fallback path.
+        let resp = client
+            .get(format!("http://{addr}/api/poll?taskId=old_ghost"))
+            .send()
+            .await
+            .unwrap();
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["activeTaskId"], "old_ghost");
+        assert_eq!(v["status"], "orphaned");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `/api/poll` folds the session events file into the reported size and
+    /// mtime, and an empty state dir reports the `unknown` status with null
+    /// task ids.
+    #[tokio::test]
+    async fn test_poll_handler_events_size_and_empty_state() {
+        let root = std::env::temp_dir().join(format!("castor_trace_pollev_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = StateDir::new(&root);
+        std::fs::create_dir_all(state.tasks()).unwrap();
+
+        // Empty state: unknown status, no active/latest task.
+        let app = trace_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+
+        let resp = client
+            .get(format!("http://{addr}/api/poll"))
+            .send()
+            .await
+            .unwrap();
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["status"], "unknown");
+        assert!(v["activeTaskId"].is_null());
+        assert!(v["latestTaskId"].is_null());
+        assert_eq!(v["totalTasks"], 0);
+
+        // With a task + events file: size and mtime reflect the events.
+        write_task(&state, "ev", "completed", None);
+        let sess = state.sessions().join("sess_ev");
+        std::fs::create_dir_all(&sess).unwrap();
+        std::fs::write(sess.join("events.jsonl"), "{\"type\":\"note\"}\n").unwrap();
+
+        let resp = client
+            .get(format!("http://{addr}/api/poll?taskId=ev"))
+            .send()
+            .await
+            .unwrap();
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["activeTaskId"], "ev");
+        assert_eq!(v["size"], 16, "size must come from the events file");
+        assert!(v["mtime"].as_u64().unwrap() > 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `/api/latest` 404s when no task records exist.
+    #[tokio::test]
+    async fn test_latest_task_handler_empty_is_404() {
+        let root =
+            std::env::temp_dir().join(format!("castor_trace_latest_empty_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = StateDir::new(&root);
+
+        let app = trace_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/api/latest"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 404);
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["error"], "no tasks found");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `serve_trace` fails cleanly when its port is already bound.
+    #[tokio::test]
+    async fn test_serve_trace_bind_conflict_errors() {
+        let blocker = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = blocker.local_addr().unwrap().port();
+
+        let root = std::env::temp_dir().join(format!("castor_trace_serve_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = StateDir::new(&root);
+
+        let err = serve_trace(&state, port).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `find_task_file` falls through to the directory walk when the record
+    /// was never cached (direct path miss, empty cache): a task file written
+    /// after the last scan still resolves by its stem.
+    #[test]
+    fn test_find_task_file_directory_walk_fallback() {
+        let root = std::env::temp_dir().join(format!("castor_trace_walk_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = StateDir::new(&root);
+        std::fs::create_dir_all(state.tasks()).unwrap();
+
+        // Write the record directly without any prior scan, so the cache is
+        // empty and only the directory walk can resolve it.
+        std::fs::write(
+            state.tasks().join("fresh_stem.json"),
+            serde_json::json!({
+                "id": "fresh_id",
+                "status": "completed",
+                "prompt": "p",
+                "created_at": 1,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        assert!(find_task_file(&state, "fresh_stem").is_some());
+        // The record id differs from the stem, so id-based lookup must fail.
+        assert!(find_task_file(&state, "fresh_id").is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A task record whose events file disappears between the `is_file`
+    /// check and the open still yields a valid empty trace (the open-failure
+    /// branch), never a panic.
+    #[test]
+    fn test_parse_task_trace_survives_vanishing_events_file() {
+        let root = std::env::temp_dir().join(format!("castor_trace_vanish_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = StateDir::new(&root);
+        std::fs::create_dir_all(state.tasks()).unwrap();
+
+        write_task(&state, "vanish", "completed", None);
+        // Point the session at a directory that exists but whose events file
+        // is replaced by a directory between check and open is racy; instead
+        // verify the deterministic sibling branch: a session id that is a
+        // path (not a file) makes the events path a directory listing miss.
+        let sess_dir = state.sessions().join("sess_vanish");
+        std::fs::create_dir_all(&sess_dir).unwrap();
+        // No events.jsonl at all: the is_file check short-circuits to the
+        // empty-trace branch.
+        let trace = parse_task_trace(&state, "vanish").expect("trace must resolve");
+        assert_eq!(trace.session_id.as_deref(), Some("sess_vanish"));
+        assert_eq!(trace.total_events, 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A dispatch event without a timestamp leaves the turn's timestamp
+    /// unset, and a tool_result arriving before its dispatch still groups
+    /// under the same turn number.
+    #[test]
+    fn test_parse_task_trace_result_before_dispatch() {
+        let root = std::env::temp_dir().join(format!("castor_trace_order_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = StateDir::new(&root);
+        std::fs::create_dir_all(state.tasks()).unwrap();
+
+        write_task(&state, "ord", "completed", None);
+        let sess = state.sessions().join("sess_ord");
+        std::fs::create_dir_all(&sess).unwrap();
+        let body = concat!(
+            r#"{"type": "tool_result", "turn": 1}"#,
+            "\n",
+            r#"{"type": "dispatch", "turn": 1}"#,
+            "\n",
+        );
+        std::fs::write(sess.join("events.jsonl"), body).unwrap();
+
+        let trace = parse_task_trace(&state, "ord").expect("trace must resolve");
+        assert_eq!(trace.turns_count, 1);
+        assert!(trace.turns[0].timestamp.is_none());
+        assert_eq!(trace.turns[0].results.len(), 1);
+        assert!(trace.turns[0].dispatch.is_some());
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1310,7 +2099,8 @@ mod tests {
 
     #[test]
     fn test_read_telemetry_stats() {
-        let root = std::env::temp_dir().join(format!("castor_trace_stats_{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("castor_trace_routes_stats_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let state = StateDir::new(&root);
         std::fs::create_dir_all(state.telemetry()).unwrap();

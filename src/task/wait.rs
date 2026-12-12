@@ -575,7 +575,13 @@ pub fn status_port_file_name() -> String {
     let scope = crate::platform::host_scope();
     let token: String = scope
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect();
     format!("status.{token}.port")
 }
@@ -1054,7 +1060,10 @@ mod tests {
         };
         let (_, body) = task_response(&rec);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(v["output"], serde_json::json!("the full multi-paragraph report"));
+        assert_eq!(
+            v["output"],
+            serde_json::json!("the full multi-paragraph report")
+        );
         assert_eq!(v["reason"], serde_json::json!("short"));
     }
 
@@ -1794,5 +1803,513 @@ mod tests {
             !probe_status_port_for_state(&state_b, addr.port()).await,
             "probe_status_port_for_state must return false for a different StateDir"
         );
+    }
+
+    /// The disk-mirror poll wake path: a wait whose in-process registry never
+    /// sees the terminal transition still wakes from the 500 ms disk poll when
+    /// another instance writes the terminal record. The waiter's registry is
+    /// a distinct clone that never loads the record into memory, so the wake
+    /// can only come from `read_disk` inside `wait_for_terminal`.
+    #[tokio::test]
+    async fn wait_wakes_via_disk_mirror_poll() {
+        let (state, _guard) = tmp_state();
+        let server = StatusServer::new(&state);
+        let addr = server.serve_ephemeral().await.unwrap();
+
+        // Create the record through a throwaway registry. The completing
+        // writer is a distinct registry instance, so its terminal broadcast
+        // never reaches the server's registry: the waiter can only wake from
+        // the disk-mirror poll inside `wait_for_terminal`.
+        let writer = TaskRegistry::new(&state);
+        let id = writer.create("cross instance", "/tmp", "sx").await.unwrap();
+
+        let id2 = id.clone();
+        let state2 = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let w = TaskRegistry::new(&state2);
+            let _ = w
+                .transition(&id2, TaskStatus::Completed, Some("done elsewhere".into()))
+                .await;
+        });
+
+        let (status, body) = http_get(&addr, &format!("/task/{id}/wait?timeout_s=5")).await;
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "completed");
+        assert_eq!(v["reason"], "done elsewhere");
+    }
+
+    /// A corrupt task file on the wait path is a 400, never a 500 and never
+    /// an endless poll.
+    #[tokio::test]
+    async fn wait_corrupt_file_returns_400() {
+        let (state, _guard) = tmp_state();
+        let server = StatusServer::new(&state);
+        let addr = server.serve_ephemeral().await.unwrap();
+
+        std::fs::create_dir_all(state.tasks()).unwrap();
+        std::fs::write(state.tasks().join("task_corrupt_wait.json"), "{ not json").unwrap();
+
+        let (status, body) = http_get(&addr, "/task/task_corrupt_wait/wait?timeout_s=1").await;
+        assert_eq!(status, 400, "malformed file must be 400, not 500");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            v["error"].as_str().unwrap().contains("malformed"),
+            "error should name the problem: {body}"
+        );
+    }
+
+    /// The status endpoint reconciles a dead-pid record found on disk (not
+    /// in this process's memory) with the same one-probe-one-transition
+    /// semantics as the in-memory path.
+    #[tokio::test]
+    async fn status_reconciles_dead_pid_from_disk() {
+        let (state, _guard) = tmp_state();
+        let server = StatusServer::new(&state);
+        let addr = server.serve_ephemeral().await.unwrap();
+
+        // Write an executing record with a dead local-scope pid directly to
+        // disk, bypassing the registry's in-memory map entirely.
+        let dead = dead_pid();
+        let rec = serde_json::json!({
+            "id": "disk_crash",
+            "status": "executing",
+            "prompt": "crashed",
+            "cwd": "/tmp",
+            "session_id": "sdc",
+            "pid": dead,
+            "pid_scope": crate::platform::host_scope(),
+            "heartbeat": 0,
+            "created_at": crate::platform::now_epoch_ms(),
+        });
+        std::fs::create_dir_all(state.tasks()).unwrap();
+        std::fs::write(state.tasks().join("disk_crash.json"), rec.to_string()).unwrap();
+
+        let (status, body) = http_get(&addr, "/task/disk_crash/status").await;
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            v["status"], "failed",
+            "a dead-pid executing record must reconcile to failed: {body}"
+        );
+    }
+
+    /// The CLI wait surfaces a corrupt task file as an error instead of
+    /// polling forever.
+    #[tokio::test]
+    async fn run_wait_cli_corrupt_file_errors() {
+        let (state, _guard) = tmp_state();
+        std::fs::create_dir_all(state.tasks()).unwrap();
+        std::fs::write(state.tasks().join("bad_cli.json"), "{ not json").unwrap();
+
+        let err = run_wait_cli(&state, "bad_cli", 1, None)
+            .await
+            .expect_err("corrupt task file must surface an error");
+        assert!(
+            err.contains("malformed"),
+            "error must name the problem: {err}"
+        );
+    }
+
+    /// The CLI disk-fallback loop times out honestly: a task that never goes
+    /// terminal yields the `timed_out` marker instead of blocking forever.
+    #[tokio::test]
+    async fn run_wait_cli_disk_fallback_times_out() {
+        let (state, _guard) = tmp_state();
+        let reg = TaskRegistry::new(&state);
+        let id = reg.create("never finishes", "/tmp", "s_to").await.unwrap();
+        // Leave the task queued (non-terminal). A dark port forces the disk
+        // fallback path; the 1 s timeout must then elapse.
+        let output = run_wait_cli(&state, &id, 1, Some(59998)).await.unwrap();
+        let v: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(v["status"], "executing");
+        assert_eq!(v["timed_out"], true);
+    }
+
+    /// [`state_dirs_match`] comparison semantics: an empty report never
+    /// matches, the exact root and trailing-slash variants match, and a
+    /// different directory never matches.
+    /// The wait long-poll wakes from the broadcast channel when the terminal
+    /// transition happens in-process: a subscriber registered before the
+    /// transition is woken immediately, not by the 500 ms disk poll.
+    #[tokio::test]
+    async fn wait_broadcast_wake_returns_terminal() {
+        let (state, _guard) = tmp_state();
+        let server = StatusServer::new(&state);
+        let reg = server.inner.registry.clone();
+
+        let id = reg.create("broadcast wake", "/tmp", "sb").await.unwrap();
+        let mut rx = reg.subscribe_terminal(&id).await;
+
+        // The transition wakes the subscriber.
+        let _ = reg
+            .transition(&id, TaskStatus::Completed, Some("done".into()))
+            .await
+            .unwrap();
+        let woke = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await;
+        assert!(
+            matches!(woke, Ok(Ok(_))),
+            "terminal transition must wake the subscriber"
+        );
+
+        // The waiter that re-reads after the wake sees the terminal record.
+        let rec = reg.get(&id).await.expect("record must exist");
+        assert!(rec.status.is_terminal());
+    }
+
+    /// The wait handler's disk-fallback terminal read: a task that reached a
+    /// terminal state on disk between the in-memory check and the post-wait
+    /// re-read is served from disk.
+    #[tokio::test]
+    async fn wait_serves_terminal_from_disk_after_wait() {
+        let (state, _guard) = tmp_state();
+        let server = StatusServer::new(&state);
+        let reg = server.inner.registry.clone();
+        let addr = server.serve_ephemeral().await.unwrap();
+
+        // Create the task, then complete it through a separate registry so
+        // the server's in-memory map stays blind to the terminal state.
+        let id = reg.create("disk terminal", "/tmp", "sdt").await.unwrap();
+        let writer = TaskRegistry::new(&state);
+        let _ = writer
+            .transition(&id, TaskStatus::Completed, Some("via disk".into()))
+            .await
+            .unwrap();
+
+        let (status, body) = http_get(&addr, &format!("/task/{id}/wait?timeout_s=2")).await;
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "completed");
+        assert_eq!(v["reason"], "via disk");
+    }
+
+    /// The status endpoint's in-memory terminal fast path: a task completed
+    /// through the server's own registry is served without any disk read.
+    #[tokio::test]
+    async fn status_serves_terminal_from_memory() {
+        let (state, _guard) = tmp_state();
+        let server = StatusServer::new(&state);
+        let reg = server.inner.registry.clone();
+        let addr = server.serve_ephemeral().await.unwrap();
+
+        let id = reg.create("mem terminal", "/tmp", "sm").await.unwrap();
+        let _ = reg
+            .transition(&id, TaskStatus::Completed, Some("done".into()))
+            .await
+            .unwrap();
+
+        let (status, body) = http_get(&addr, &format!("/task/{id}/status")).await;
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "completed");
+        assert_eq!(v["reason"], "done");
+    }
+
+    /// `boot_reap` reconciles orphaned tasks and stale slot leases under the
+    /// `task_reap` lock, and is a no-op when another instance holds it.
+    #[tokio::test]
+    async fn boot_reap_reconciles_orphans_and_slots() {
+        let (state, _guard) = tmp_state();
+
+        // An executing task whose worker pid is dead: the boot reaper must
+        // converge it to a terminal state.
+        let reg = TaskRegistry::new(&state);
+        let id = reg.create("crashed at boot", "/tmp", "sbr").await.unwrap();
+        let _ = reg
+            .transition(&id, TaskStatus::Executing, None)
+            .await
+            .unwrap();
+        let dead = dead_pid();
+        let _ = reg
+            .update(&id, |r| {
+                r.pid = Some(dead);
+                r.pid_scope = Some(crate::platform::host_scope().to_string());
+                // Age the heartbeat past the 60 s grace window: the disk
+                // reaper only converges records whose worker has been quiet
+                // long enough to rule out a slow cross-OS heartbeat.
+                r.heartbeat = crate::platform::now_epoch_ms().saturating_sub(120_000);
+            })
+            .await
+            .unwrap();
+
+        // A stale slot lease owned by the dead pid.
+        let slots = state.task_slots();
+        std::fs::create_dir_all(&slots).unwrap();
+        let slot = serde_json::json!({
+            "tenant": dead,
+            "task_id": id,
+            "at": crate::platform::now_epoch_ms(),
+        });
+        std::fs::write(slots.join("slot_0.json"), slot.to_string()).unwrap();
+
+        boot_reap(&state).await;
+
+        match reg.read_disk(&id) {
+            crate::task::registry::DiskRead::Ok(rec) => {
+                assert!(
+                    rec.status.is_terminal(),
+                    "boot reaper must converge the orphan: {:?}",
+                    rec.status
+                );
+            }
+            other => panic!("record must be readable on disk: {other:?}"),
+        }
+        assert!(
+            !slots.join("slot_0.json").exists(),
+            "boot reaper must reclaim the dead owner's slot"
+        );
+    }
+
+    /// `try_acquire_lock_with_retry` succeeds immediately when the lock is
+    /// free and exhausts its retries when another live process holds it.
+    #[tokio::test]
+    async fn try_acquire_lock_with_retry_succeeds_and_exhausts() {
+        let (state, _guard) = tmp_state();
+        let server = StatusServer::new(&state);
+
+        // Free lock: first attempt succeeds.
+        assert!(server.try_acquire_lock_with_retry(0, 1).await);
+        server.release_lock();
+
+        // Held by this process: every retry fails, then false.
+        assert!(server.try_acquire_lock());
+        assert!(!server.try_acquire_lock_with_retry(2, 1).await);
+        server.release_lock();
+    }
+
+    /// The wait handler's in-memory fast paths: an already-terminal record
+    /// served from the registry's memory, and a non-terminal record with a
+    /// dead local pid reconciled on the wait path (not the status path).
+    #[tokio::test]
+    async fn wait_fast_paths_memory_terminal_and_reconcile() {
+        let (state, _guard) = tmp_state();
+        let server = StatusServer::new(&state);
+        let reg = server.inner.registry.clone();
+        let addr = server.serve_ephemeral().await.unwrap();
+
+        // Memory-terminal fast path.
+        let id_done = reg.create("done fast", "/tmp", "sdf").await.unwrap();
+        let _ = reg
+            .transition(&id_done, TaskStatus::Completed, Some("ok".into()))
+            .await
+            .unwrap();
+        let (status, body) = http_get(&addr, &format!("/task/{id_done}/wait")).await;
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "completed");
+
+        // Dead-pid reconcile fast path on the wait endpoint.
+        let id_dead = reg.create("dead worker", "/tmp", "sdw").await.unwrap();
+        let _ = reg
+            .transition(&id_dead, TaskStatus::Executing, None)
+            .await
+            .unwrap();
+        let dead = dead_pid();
+        let _ = reg
+            .update(&id_dead, |r| {
+                r.pid = Some(dead);
+                r.pid_scope = Some(crate::platform::host_scope().to_string());
+            })
+            .await
+            .unwrap();
+        let (status, body) = http_get(&addr, &format!("/task/{id_dead}/wait")).await;
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            v["status"], "failed",
+            "wait must reconcile a dead-pid record immediately: {body}"
+        );
+    }
+
+    /// The CLI disk-fallback loop reconciles a dead-pid record on its poll
+    /// tick instead of waiting out the timeout.
+    #[tokio::test]
+    async fn run_wait_cli_disk_fallback_reconciles_dead_pid() {
+        let (state, _guard) = tmp_state();
+        let reg = TaskRegistry::new(&state);
+        let id = reg.create("cli crash", "/tmp", "scc").await.unwrap();
+        let _ = reg
+            .transition(&id, TaskStatus::Executing, None)
+            .await
+            .unwrap();
+        let dead = dead_pid();
+        let _ = reg
+            .update(&id, |r| {
+                r.pid = Some(dead);
+                r.pid_scope = Some(crate::platform::host_scope().to_string());
+            })
+            .await
+            .unwrap();
+
+        // A dark port forces the disk-fallback loop; the first poll tick must
+        // reconcile the dead worker rather than time out.
+        let output = run_wait_cli(&state, &id, 5, Some(59997)).await.unwrap();
+        let v: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(v["status"], "failed");
+        assert_eq!(v["reason"], "orphaned worker died");
+    }
+
+    /// A status server already listening on the configured port short-circuits
+    /// `ensure_status_server`: no spawn, and the recorded port file is left
+    /// untouched.
+    #[tokio::test]
+    async fn ensure_status_server_returns_when_port_already_live() {
+        let (state, _guard) = tmp_state();
+        let live = StatusServer::new(&state).serve_ephemeral().await.unwrap();
+        let port = live.port();
+
+        std::fs::create_dir_all(state.ports()).unwrap();
+        std::fs::write(status_port_file(&state), port.to_string()).unwrap();
+
+        ensure_status_server(&state, port).await;
+
+        // The live server answers probes on the recorded port.
+        assert!(probe_status_port_for_state(&state, port).await);
+    }
+
+    /// `probe_status_port_for_state` rejects a server that answers 2xx but
+    /// reports a different state dir, and a non-JSON body.
+    #[tokio::test]
+    async fn probe_status_port_for_state_rejects_foreign_state() {
+        // A server answering with a foreign stateDir must not match.
+        let app = axum::Router::new().route(
+            "/api/context",
+            axum::routing::get(|| async move {
+                (
+                    axum::http::StatusCode::OK,
+                    serde_json::json!({"stateDir": "/somewhere/else"}).to_string(),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let (state, _guard) = tmp_state();
+        assert!(
+            !probe_status_port_for_state(&state, addr.port()).await,
+            "a foreign stateDir must not match"
+        );
+    }
+
+    /// The status endpoint's disk-fallback branches: an unknown id is 404,
+    /// and a non-terminal disk record with a live worker is served as-is.
+    #[tokio::test]
+    async fn status_disk_fallback_unknown_and_live() {
+        let (state, _guard) = tmp_state();
+        let server = StatusServer::new(&state);
+        let addr = server.serve_ephemeral().await.unwrap();
+
+        // Unknown id: 404.
+        let (status, body) = http_get(&addr, "/task/no_such_task/status").await;
+        assert_eq!(status, 404);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["error"], "task not found");
+
+        // A queued record with no worker pid: served as-is from disk.
+        std::fs::create_dir_all(state.tasks()).unwrap();
+        let rec = serde_json::json!({
+            "id": "disk_only",
+            "status": "queued",
+            "prompt": "p",
+            "cwd": "/tmp",
+            "session_id": "sdo",
+            "created_at": crate::platform::now_epoch_ms(),
+        });
+        std::fs::write(state.tasks().join("disk_only.json"), rec.to_string()).unwrap();
+
+        let (status, body) = http_get(&addr, "/task/disk_only/status").await;
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "queued");
+        assert_eq!(v["found"], true);
+    }
+
+    /// The wait handler's disk-fallback branches: an unknown id 404s and a
+    /// corrupt file 400s, both without parking the caller.
+    #[tokio::test]
+    async fn wait_disk_fallback_unknown_and_corrupt() {
+        let (state, _guard) = tmp_state();
+        let server = StatusServer::new(&state);
+        let addr = server.serve_ephemeral().await.unwrap();
+
+        // Unknown id: 404.
+        let (status, _) = http_get(&addr, "/task/definitely_missing/wait?timeout_s=1").await;
+        assert_eq!(status, 404);
+
+        // Corrupt file: 400.
+        std::fs::create_dir_all(state.tasks()).unwrap();
+        std::fs::write(state.tasks().join("wait_corrupt.json"), "{ broken").unwrap();
+        let (status, body) = http_get(&addr, "/task/wait_corrupt/wait?timeout_s=1").await;
+        assert_eq!(status, 400);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(v["error"].as_str().unwrap().contains("malformed"));
+    }
+
+    /// `state_dirs_match` normalizes trailing slashes and case on the
+    /// non-canonical fallback path (a path that cannot be canonicalized).
+    #[test]
+    fn state_dirs_match_fallback_normalization() {
+        // A path that does not exist cannot be canonicalized, forcing the
+        // string-normalization fallback.
+        let missing = std::path::Path::new("/nonexistent/castor/state/dir");
+        assert!(state_dirs_match(missing, "/nonexistent/castor/state/dir/"));
+        assert!(!state_dirs_match(missing, "/nonexistent/castor/other/dir"));
+        // The empty report never matches even on the fallback path.
+        assert!(!state_dirs_match(missing, ""));
+    }
+
+    #[test]
+    fn state_dirs_match_normalizes_paths() {
+        let (state, _guard) = tmp_state();
+        let root = state.root();
+
+        // Empty report never matches.
+        assert!(!state_dirs_match(root, ""));
+
+        // The exact root and a trailing-slash variant both match.
+        assert!(state_dirs_match(root, &root.to_string_lossy()));
+        let with_slash = format!("{}/", root.to_string_lossy().trim_end_matches('/'));
+        assert!(state_dirs_match(root, &with_slash));
+
+        // A different directory never matches.
+        let other =
+            std::env::temp_dir().join(format!("castor-wait-mismatch-{}", std::process::id()));
+        assert!(!state_dirs_match(root, &other.to_string_lossy()));
+    }
+
+    /// A foreign-scope lockfile (stamped with another OS's pid namespace) is
+    /// never probed and is treated as reclaimable — the same guarantee the
+    /// `status` lock and the boot reaper rely on over a shared Windows/WSL
+    /// state dir.
+    #[test]
+    fn foreign_scope_status_lock_is_reclaimable() {
+        let (state, _guard) = tmp_state();
+        let locks = Locks::from_state(&state);
+        let path = locks.path("status");
+        std::fs::create_dir_all(locks.dir()).unwrap();
+
+        // A foreign-scope lockfile stamped with a local-looking pid must be
+        // reclaimable: the pid names another namespace, so liveness is
+        // unknown here and the lock is not considered held.
+        let foreign = serde_json::json!({
+            "pid": std::process::id(),
+            "held_at": crate::platform::now_epoch_ms(),
+            "ttl": 60_000,
+            "scope": "foreign-os:test",
+        })
+        .to_string();
+        std::fs::write(&path, foreign).unwrap();
+        assert!(
+            matches!(
+                locks.acquire("status", 30_000).unwrap(),
+                AcquireResult::Acquired
+            ),
+            "a foreign-scope lockfile must be reclaimable, never reported as held"
+        );
+        let _ = locks.release("status");
     }
 }
