@@ -1736,33 +1736,22 @@ mod tests {
     /// the engine and returns) must NOT be reported as an early exit when
     /// the engine it started is actually healthy: the canary is probed once
     /// before `LaunchExitedEarly` is declared, and a healthy engine wins.
+    ///
+    /// The mock is healthy from the FIRST probe: the wrapper (`true` on Unix
+    /// exits in under a millisecond, before any `BOOT_POLL` tick) may reach
+    /// the exited branch — and its confirming canary probe — before a single
+    /// boot-loop probe has fired. Any probe-count threshold would make the
+    /// outcome depend on wrapper-exit speed, so immediate health is the only
+    /// deterministic contract: whichever probe comes first (boot loop or
+    /// exited branch) sees a healthy engine, and `ensure_running` converges
+    /// on success on both Windows and Unix/WSL2.
     #[tokio::test]
     async fn wrapper_exit_with_healthy_engine_is_not_early_exit() {
         let (state, _guard) = tmp_state();
-        // The wrapper exits immediately; the mock engine starts serving only
-        // after `READY_AFTER` probes. The boot loop's canary polls (every
-        // `BOOT_POLL`) absorb the early probes, and by the time the exited
-        // branch probes the canary the engine is up — the exited branch then
-        // confirms health instead of declaring `LaunchExitedEarly`. The
-        // threshold is deterministic (probe-count based, no wall clock), so
-        // the same constant works on Windows and Unix/WSL2.
-        const READY_AFTER: u64 = 3;
-        let counter = Arc::new(AtomicU64::new(0));
         let app = Router::new().route(
             "/v1/models",
-            get({
-                let counter = counter.clone();
-                move || {
-                    let counter = counter.clone();
-                    async move {
-                        let n = counter.fetch_add(1, Ordering::SeqCst);
-                        if n < READY_AFTER {
-                            (axum::http::StatusCode::NOT_FOUND, "loading").into_response()
-                        } else {
-                            Json(json!({"data": [json!({"id": "test-model"})]})).into_response()
-                        }
-                    }
-                }
+            get(|| async {
+                Json(json!({"data": [json!({"id": "test-model"})]})).into_response()
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1777,10 +1766,10 @@ mod tests {
         let mut cfg = test_config(&state, Some(wrapper), None);
         cfg.ports.engine = port;
         let lc = EngineLifecycle::new(&cfg, &state).with_boot_timeout(Duration::from_secs(10));
-        // The wrapper exits, but the canary probe in the exited branch (and
-        // the boot loop) confirms the engine: boot must succeed, not report
-        // LaunchExitedEarly.
-        lc.boot().await.unwrap();
+        // The wrapper exits at once; the exited branch's confirming canary
+        // probe (or the boot loop's first poll) sees the healthy engine, so
+        // convergence succeeds — never `LaunchExitedEarly`.
+        lc.ensure_running().await.unwrap();
     }
 
     #[tokio::test]
@@ -2020,16 +2009,22 @@ mod tests {
         let (state, _guard) = tmp_state();
         // A live process recorded as the engine: a sleeper that outlives the
         // spawn so `kill_recorded_tree` reaches the taskkill / SIGKILL path.
+        // On Unix the record stamps `own_group: true`, so the sleeper MUST be
+        // spawned as its own process-group leader (`process_group(0)`) —
+        // `kill_recorded_tree` then signals the group with `kill(-pid)`,
+        // which only exists when the child actually leads a group (a
+        // non-leader child would answer `ESRCH` and never die).
         let mut sleeper = if cfg!(windows) {
             std::process::Command::new("cmd")
                 .args(["/c", "ping", "-n", "60", "127.0.0.1", ">nul"])
                 .spawn()
                 .unwrap()
         } else {
-            std::process::Command::new("sleep")
-                .arg("60")
-                .spawn()
-                .unwrap()
+            let mut c = std::process::Command::new("sleep");
+            c.arg("60");
+            #[cfg(unix)]
+            c.process_group(0);
+            c.spawn().unwrap()
         };
         // The record must carry the same stamps a live `write_pid_record`
         // emits, or `pid_record_is_local` rejects it on Unix hosts: the OS
