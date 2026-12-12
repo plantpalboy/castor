@@ -178,7 +178,7 @@ pub fn builtin_tool_schemas() -> Vec<ToolSchema> {
     // with `ast`, writes pass an in-memory AST syntax gate before commit; without it,
     // they perform direct filesystem operations without AST validation.
     #[cfg(feature = "ast")]
-    const EDIT_FILE_DESC: &str = "Replace an exact substring in a file, validating the rewritten content with in-memory AST syntax before committing. Target must match uniquely unless replace_all is true.";
+    const EDIT_FILE_DESC: &str = "Replace an exact substring in a file, validating the rewritten content with in-memory AST syntax before committing. Target must match uniquely unless replace_all is true. Unknown parameters are rejected; batch items require an explicit new_string (\"\" is an intentional deletion).";
     #[cfg(not(feature = "ast"))]
     const EDIT_FILE_DESC: &str = "Replace an exact substring in a file. Target must match uniquely unless replace_all is true.";
 
@@ -229,7 +229,7 @@ pub fn builtin_tool_schemas() -> Vec<ToolSchema> {
                     "replace_all": { "type": "boolean", "description": "Replace all occurrences if true (default: false)" },
                     "edits": {
                         "type": "array",
-                        "description": "Optional batch form: an array of {old_string, new_string} objects applied atomically (all targets must match uniquely; no write happens unless every edit applies). Takes precedence over target_content/replacement_content when present.",
+                        "description": "Optional batch form: an array of {old_string, new_string} objects applied atomically (all targets must match uniquely; no write happens unless every edit applies). Takes precedence over target_content/replacement_content when present. Each item must carry an explicit new_string (\"\" is an intentional deletion); unknown keys are rejected.",
                         "items": {
                             "type": "object",
                             "properties": {

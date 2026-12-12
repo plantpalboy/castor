@@ -43,6 +43,49 @@ pub const MAX_READ_LINE_CHARS: usize = 2000;
 /// note, so a pathological workspace can never pin a search for minutes.
 const MAX_SEARCH_FILES: usize = 20_000;
 
+/// Top-level `edit_file` argument keys the schema accepts. Any other key is
+/// rejected at parse time (a typo like `new_text` must surface as a schema
+/// error, never as a silently ignored argument).
+const EDIT_FILE_TOP_LEVEL_KEYS: &[&str] = &[
+    "path",
+    "target_content",
+    "replacement_content",
+    "replace_all",
+    "edits",
+];
+
+/// Argument keys accepted on each `edits[]` batch item.
+const EDIT_FILE_EDIT_ITEM_KEYS: &[&str] = &["old_string", "new_string"];
+
+/// Common top-level aliases seen on failed `edit_file` calls, mapped to the
+/// canonical parameter. Powers the "use '...'" hint on unknown-key rejection.
+const EDIT_FILE_TOP_LEVEL_ALIASES: &[(&str, &str)] = &[
+    ("new_text", "replacement_content"),
+    ("old_text", "target_content"),
+    ("old_str", "target_content"),
+    ("new_str", "replacement_content"),
+    ("target", "target_content"),
+    ("replacement", "replacement_content"),
+    ("replace", "replace_all"),
+    ("content", "replacement_content"),
+    ("find", "target_content"),
+    ("old_string", "target_content"),
+    ("new_string", "replacement_content"),
+];
+
+/// Common `edits[]`-item aliases mapped to the canonical item keys.
+const EDIT_FILE_ITEM_ALIASES: &[(&str, &str)] = &[
+    ("new_text", "new_string"),
+    ("old_text", "old_string"),
+    ("old_str", "old_string"),
+    ("new_str", "new_string"),
+    ("target", "old_string"),
+    ("replacement", "new_string"),
+    ("content", "new_string"),
+    ("find", "old_string"),
+    ("replace", "new_string"),
+];
+
 /// Numbered read-window byte budget (header + numbered lines). Kept well
 /// below the tool spill threshold (`crate::runner::skeleton::SPILL_THRESHOLD_BYTES`,
 /// 16 KiB) so a `read_file` output can never be the trigger for a
@@ -516,8 +559,7 @@ impl FsExecutor {
             })
     }
 
-    /// Apply a batch of edits atomically: every target must match
-    /// uniquely (after smart-quote normalization), no two edits may
+    /// Ap    /// Apply a batch of edits atomically: every target must matchniquely (after smart-quote normalization), no two edits may
     /// overlap, and the fully-rewritten content passes the same AST
     /// syntax gate as a single edit before anything is written.
     fn edit_file_multi(
@@ -546,8 +588,11 @@ impl FsExecutor {
 
         // Resolve every edit against the ORIGINAL content (smart-quote
         // normalized on both sides), then apply right-to-left so earlier
-        // byte offsets stay valid.
-        let mut spans: Vec<(usize, usize, String)> = Vec::new();
+        // byte offsets stay valid. Match failures name the offending
+        // `edits[i]` index and carry self-correction context (near-miss
+        // lines for 0 matches, 1-based match lines for ambiguous targets)
+        // so the caller can fix the edit in one turn without re-reading.
+        let mut spans: Vec<(usize, usize, String, usize)> = Vec::new();
         for (i, (old, new)) in edits.iter().enumerate() {
             if old.is_empty() {
                 return Err(FsError::EditError(format!(
@@ -570,23 +615,26 @@ impl FsExecutor {
                 search_from = norm_end.max(norm_start + 1);
             }
             if matches.is_empty() {
+                let hint = Self::near_miss_hint(&original, old);
                 return Err(FsError::EditError(format!(
-                    "edits[{i}]: target content not found in file: {path}. Verify the exact lines and relative indentation with read_file before retrying."
+                    "edits[{i}]: Target content not found in file: {path}.{hint} Verify the exact lines and relative indentation against the context above before retrying."
                 )));
             }
             if matches.len() > 1 {
+                let lines = Self::match_lines(&original, &matches);
                 return Err(FsError::EditError(format!(
-                    "edits[{i}]: target content found {} times in file: {path}. Provide a longer unique target. No write performed.",
-                    matches.len()
+                    "edits[{i}]: AmbiguousTargetError: target content found {} times in file: {path} (lines: {}). Provide a longer unique target. No write performed.",
+                    matches.len(),
+                    lines
                 )));
             }
             let (start, end) = matches[0];
-            spans.push((start, end, new.clone()));
+            spans.push((start, end, new.clone(), i));
         }
 
         // Overlap rejection: sorted by start; any span starting before
         // the previous span ends is rejected (atomic all-or-nothing).
-        spans.sort_by_key(|(start, _, _)| *start);
+        spans.sort_by_key(|(start, _, _, _)| *start);
         for w in spans.windows(2) {
             if w[1].0 < w[0].1 {
                 return Err(FsError::EditError(format!(
@@ -596,13 +644,15 @@ impl FsExecutor {
         }
 
         let mut updated = original.clone();
-        for (start, end, new) in spans.iter().rev() {
+        for (start, end, new, _) in spans.iter().rev() {
             updated.replace_range(*start..*end, new);
         }
 
         // Syntax gate: identical policy to the single-edit path - a
         // clean file must stay clean; an already-broken file may not
-        // get worse.
+        // get worse. A rejection names every edit that fails its own
+        // per-edit gate (line deletion is flagged explicitly) so the
+        // caller knows exactly which edit(s) to revise.
         #[cfg(feature = "ast")]
         {
             let original_clean =
@@ -613,8 +663,13 @@ impl FsExecutor {
                         super::ast::AstError::SyntaxFailure(d) => d,
                         other => other.to_string(),
                     };
+                    let offenders = Self::syntax_gate_offender_notes(
+                        &resolved,
+                        &original,
+                        &spans,
+                    );
                     return Err(FsError::EditError(format!(
-                        "SyntaxValidationError: edits introduce syntax errors in {path}. No write performed. {detail}"
+                        "SyntaxValidationError: edits introduce syntax errors in {path}. No write performed.{offenders} {detail}"
                     )));
                 }
             } else if let Some(orig_errs) =
@@ -623,8 +678,13 @@ impl FsExecutor {
                     super::ast::count_syntax_errors(&resolved, &updated)
                 && new_errs > orig_errs
             {
+                let offenders = Self::syntax_gate_offender_notes(
+                    &resolved,
+                    &original,
+                    &spans,
+                );
                 return Err(FsError::EditError(format!(
-                    "SyntaxValidationError: edits worsen syntax errors in {path} (original {orig_errs} -> updated {new_errs}). No write performed."
+                    "SyntaxValidationError: edits worsen syntax errors in {path} (original {orig_errs} -> updated {new_errs}). No write performed.{offenders}"
                 )));
             }
         }
@@ -665,10 +725,10 @@ impl FsExecutor {
         let crlf_target = target.replace("\r\n", "\n").replace('\n', "\r\n");
         let lf_target = target.replace("\r\n", "\n");
 
-        let not_found_msg = |path: &str| {
+        let not_found_msg = |path: &str, original: &str, target: &str| {
+            let hint = Self::near_miss_hint(original, target);
             format!(
-                "Target content not found in file: {path}. \
-                 Verify the exact lines and relative indentation with read_file before retrying."
+                "Target content not found in file: {path}.{hint} Verify the exact lines and relative indentation against the context above before retrying."
             )
         };
 
@@ -738,7 +798,7 @@ impl FsExecutor {
             };
             let count = matches.len();
             if count == 0 {
-                return Err(FsError::EditError(not_found_msg(path)));
+                return Err(FsError::EditError(not_found_msg(path, &original, target)));
             }
             if count > 1 && !replace_all {
                 let candidate_lines: Vec<String> = matches
@@ -813,7 +873,7 @@ impl FsExecutor {
 
             let k = target_lines.len();
             if file_lines.len() < k {
-                return Err(FsError::EditError(not_found_msg(path)));
+                return Err(FsError::EditError(not_found_msg(path, &original, target)));
             }
 
             fn indent_to_spaces(s: &str) -> String {
@@ -890,7 +950,7 @@ impl FsExecutor {
             }
 
             if candidates.is_empty() {
-                return Err(FsError::EditError(not_found_msg(path)));
+                return Err(FsError::EditError(not_found_msg(path, &original, target)));
             }
 
             if candidates.len() > 1 && !replace_all {
@@ -1017,8 +1077,10 @@ impl FsExecutor {
                         super::ast::AstError::SyntaxFailure(detail) => detail,
                         other => other.to_string(),
                     };
+                    let offender =
+                        Self::single_edit_offender_note(&updated, replacement, &effective_pairs);
                     return Err(FsError::EditError(format!(
-                        "SyntaxValidationError: replacement introduces syntax errors in {path}. No write performed. {detail}"
+                        "SyntaxValidationError: replacement introduces syntax errors in {path}. No write performed.{offender} {detail}"
                     )));
                 }
             } else if let Some(orig_errs) = super::ast::count_syntax_errors(&resolved, &original) {
@@ -1036,8 +1098,10 @@ impl FsExecutor {
                             "updated content has more syntax errors than the original".to_string()
                         }
                     };
+                    let offender =
+                        Self::single_edit_offender_note(&updated, replacement, &effective_pairs);
                     return Err(FsError::EditError(format!(
-                        "SyntaxValidationError: replacement worsens syntax errors in {path} (original {orig_errs} -> updated {new_errs}). No write performed. {detail}"
+                        "SyntaxValidationError: replacement worsens syntax errors in {path} (original {orig_errs} -> updated {new_errs}). No write performed.{offender} {detail}"
                     )));
                 }
             }
@@ -1433,6 +1497,216 @@ fn normalize_line_endings(text: &str, style: Option<&str>) -> String {
     }
 }
 
+impl FsExecutor {
+    /// 1-based line numbers of every match, capped at 10 entries with a
+    /// trailing count note. Used by the multi-match (AmbiguousTargetError)
+    /// diagnostics so the model can add surrounding context immediately.
+    fn match_lines(original: &str, matches: &[(usize, usize)]) -> String {
+        let mut lines: Vec<usize> = matches
+            .iter()
+            .map(|(start, _)| original[..*start].matches('\n').count() + 1)
+            .collect();
+        lines.sort_unstable();
+        lines.dedup();
+        const CAP: usize = 10;
+        let shown: Vec<String> = lines.iter().take(CAP).map(|n| n.to_string()).collect();
+        let mut out = shown.join(", ");
+        if lines.len() > CAP {
+            out.push_str(&format!(", ... ({} total)", lines.len()));
+        }
+        out
+    }
+
+    /// Near-miss context for a 0-match failure: score every file window of
+    /// the target's line count by non-empty-line overlap against the target,
+    /// then embed ±3 lines of numbered file context around the best window so
+    /// the model can self-correct in one turn without re-reading the file.
+    fn near_miss_hint(original: &str, target: &str) -> String {
+        const CONTEXT_LINES: usize = 3;
+        let file_lines: Vec<&str> = original.lines().collect();
+        let target_lines: Vec<&str> = target.lines().collect();
+        if file_lines.is_empty() || target_lines.is_empty() {
+            return String::new();
+        }
+        let k = target_lines.len();
+        let norm = |l: &str| -> String {
+            l.trim()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+                .to_lowercase()
+        };
+        let target_normed: Vec<String> = target_lines.iter().map(|l| norm(l)).collect();
+        // Score each window by exactly-matching lines first, then by shared
+        // characters (so a one-character typo still lands on the true region).
+        // Ties resolve to the earliest window.
+        let mut best: Option<(usize, usize, usize)> = None;
+        for start in 0..=file_lines.len().saturating_sub(k) {
+            let (score, overlap) = (0..k).fold((0usize, 0usize), |(s, o), j| {
+                let t = &target_normed[j];
+                let f = norm(file_lines[start + j]);
+                if !t.is_empty() && f == *t {
+                    (s + 1, o + t.chars().count())
+                } else {
+                    (s, o + t.chars().filter(|c| f.contains(*c)).count())
+                }
+            });
+            let better = match best {
+                Some((bs, bo, _)) => (score, overlap) > (bs, bo),
+                None => true,
+            };
+            if better {
+                best = Some((score, overlap, start));
+            }
+        }
+        let Some((_score, _overlap, best)) = best else {
+            return String::new();
+        };
+        let lo = best.saturating_sub(CONTEXT_LINES);
+        let hi = (best + k + CONTEXT_LINES).min(file_lines.len());
+        let mut context = String::from(
+            " Closest region in the file (±3 lines of numbered context):",
+        );
+        for (i, line) in file_lines[lo..hi].iter().enumerate() {
+            let line_no = lo + i + 1;
+            let truncated = truncate_line(line, 160);
+            context.push_str(&format!("\n  {line_no}: {truncated}"));
+        }
+        context.push_str(
+            "\n  Compare indentation and spacing against the requested target above.",
+        );
+        context
+    }
+
+    /// Per-edit syntax-gate attribution for the batch form: replays each
+    /// edit in isolation on the original content and reports which
+    /// `edits[i]` break the syntax gate on their own. An edit whose
+    /// `new_string` is empty (an intentional deletion) is flagged
+    /// explicitly so a deletion-induced break is never mistaken for a
+    /// replacement bug. Returns an empty string when no single edit
+    /// reproduces the failure (a cross-edit interaction).
+    #[cfg(feature = "ast")]
+    fn syntax_gate_offender_notes(
+        resolved: &Path,
+        original: &str,
+        spans: &[(usize, usize, String, usize)],
+    ) -> String {
+        let orig_errors = super::ast::count_syntax_errors(resolved, original);
+        let mut notes = String::new();
+        let mut sorted: Vec<&(usize, usize, String, usize)> = spans.iter().collect();
+        sorted.sort_by_key(|s| s.3);
+        for (start, end, new, idx) in sorted {
+            let mut probe = original.to_string();
+            probe.replace_range(*start..*end, new);
+            // An edit is an offender when applied alone it either breaks a
+            // clean file or adds syntax errors to an already-broken one.
+            let offender = match (
+                orig_errors,
+                super::ast::count_syntax_errors(resolved, &probe),
+            ) {
+                (Some(orig_n), Some(probe_n)) => probe_n > orig_n,
+                _ => super::ast::validate_file_syntax(resolved, &probe).is_err(),
+            };
+            if offender {
+                if new.is_empty() {
+                    notes.push_str(&format!(
+                        " edits[{idx}] deletes lines (empty new_string) and breaks the syntax gate on its own;"
+                    ));
+                } else {
+                    notes.push_str(&format!(
+                        " edits[{idx}] breaks the syntax gate on its own;"
+                    ));
+                }
+            }
+        }
+        if notes.is_empty() {
+            notes.push_str(
+                " No single edit breaks the gate alone; the failure arises from their combination.",
+            );
+        } else {
+            notes.push(' ');
+        }
+        notes
+    }
+
+    /// Single-edit syntax-gate attribution: flags whether the replacement
+    /// was an intentional deletion (empty `replacement_content`) so the
+    /// caller can tell a deletion-induced break from a substitution one.
+    #[cfg(feature = "ast")]
+    fn single_edit_offender_note(
+        _updated: &str,
+        replacement: &str,
+        _effective_pairs: &[(String, String)],
+    ) -> String {
+        if replacement.is_empty() {
+            " The replacement deletes lines (empty replacement_content); ".to_string()
+        } else {
+            String::new()
+        }
+    }
+
+    /// Reject unknown top-level / `edits[]` keys with a hint that maps the
+    /// offending alias onto the canonical parameter. A typo like `new_text`
+    /// must surface as a schema error, never as a silently ignored argument.
+    fn validate_edit_file_args(args: &Value) -> Result<(), FsError> {
+        let obj = args
+            .as_object()
+            .ok_or_else(|| FsError::InvalidArgs("edit_file args must be a JSON object".into()))?;
+        for (key, value) in obj {
+            if !EDIT_FILE_TOP_LEVEL_KEYS.contains(&key.as_str()) {
+                let hint = EDIT_FILE_TOP_LEVEL_ALIASES
+                    .iter()
+                    .find(|(alias, _)| *alias == key.as_str())
+                    .map(|(_, canonical)| format!(" (use '{canonical}')"))
+                    .unwrap_or_default();
+                return Err(FsError::InvalidArgs(format!(
+                    "Unknown parameter '{key}'{hint} for edit_file. Accepted parameters: path, target_content, replacement_content, replace_all, edits."
+                )));
+            }
+            if key == "edits" {
+                let items = value.as_array().ok_or_else(|| {
+                    FsError::InvalidArgs("edit_file 'edits' must be an array".into())
+                })?;
+                for (i, item) in items.iter().enumerate() {
+                    let item_obj = item.as_object().ok_or_else(|| {
+                        FsError::InvalidArgs(format!("edits[{i}] must be an object"))
+                    })?;
+                    for (item_key, _) in item_obj {
+                        if !EDIT_FILE_EDIT_ITEM_KEYS.contains(&item_key.as_str()) {
+                            let hint = EDIT_FILE_ITEM_ALIASES
+                                .iter()
+                                .find(|(alias, _)| *alias == item_key.as_str())
+                                .map(|(_, canonical)| format!(" (use '{canonical}')"))
+                                .unwrap_or_default();
+                            return Err(FsError::InvalidArgs(format!(
+                                "Unknown parameter '{item_key}'{hint} in edits[{i}]. Accepted keys: old_string, new_string."
+                            )));
+                        }
+                    }
+                    let Some(new_string) = item_obj.get("new_string") else {
+                        return Err(FsError::InvalidArgs(format!(
+                            "edits[{i}] is missing 'new_string'. Provide new_string explicitly (use \"\" for an intentional deletion)."
+                        )));
+                    };
+                    if !new_string.is_string() {
+                        return Err(FsError::InvalidArgs(format!(
+                            "edits[{i}]: 'new_string' must be a string"
+                        )));
+                    }
+                    if let Some(old_string) = item_obj.get("old_string")
+                        && !old_string.is_string()
+                    {
+                        return Err(FsError::InvalidArgs(format!(
+                            "edits[{i}]: 'old_string' must be a string"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Per-line character cap for `search_code` match output.
 pub const MAX_SEARCH_LINE_CHARS: usize = 300;
 
@@ -1475,13 +1749,17 @@ impl FsExecutor {
                 self.write_file(path, content, overwrite)
             }
             "edit_file" => {
+                Self::validate_edit_file_args(args)?;
                 let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
                 // Batch form: `edits: [{old_string, new_string}, ...]` applied
                 // atomically. Takes precedence over the single-edit form when
-                // present and non-empty.
+                // present and non-empty. `new_string` is mandatory on every
+                // item (enforced by `validate_edit_file_args`): an explicit
+                // `""` is an intentional deletion, a missing key is a schema
+                // error and never silently defaults to an empty replacement.
                 if let Some(edits) = args.get("edits").and_then(|v| v.as_array()) {
                     let mut pairs: Vec<(String, String)> = Vec::with_capacity(edits.len());
-                    for (i, e) in edits.iter().enumerate() {
+                    for e in edits {
                         let old = e
                             .get("old_string")
                             .and_then(|v| v.as_str())
@@ -1492,11 +1770,6 @@ impl FsExecutor {
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_string();
-                        if old.is_empty() && new.is_empty() {
-                            return Err(FsError::InvalidArgs(format!(
-                                "edits[{i}]: requires old_string and/or new_string"
-                            )));
-                        }
                         pairs.push((old, new));
                     }
                     if !pairs.is_empty() {
@@ -3013,5 +3286,221 @@ mod tests {
         assert_eq!(fs::read_to_string(&file).unwrap(), "qux bar qux baz qux\n");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    // --- Tier 1.2: edit_file reliability ladder ---
+
+    /// A typo'd key (`new_text`) is rejected with a hint naming the canonical
+    /// parameter, and never silently ignored (which previously deleted code by
+    /// defaulting the replacement to empty).
+    #[test]
+    fn edit_file_rejects_unknown_key_new_text_with_hint() {
+        let (root, _guard) = test_root("edit_unknown_key");
+        let file = root.join("a.txt");
+        fs::write(&file, "hello world\n").unwrap();
+        let ex = executor(&root);
+
+        let args = serde_json::json!({
+            "path": "a.txt",
+            "target_content": "world",
+            "new_text": "there",
+        });
+        let err = ex
+            .execute_parsed("edit_file", &args)
+            .expect_err("unknown key must be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("Unknown parameter 'new_text'"), "{msg}");
+        assert!(msg.contains("use 'replacement_content'"), "{msg}");
+        // The file is untouched: no silent deletion.
+        assert_eq!(fs::read_to_string(&file).unwrap(), "hello world\n");
+    }
+
+    /// Unknown keys inside `edits[]` items are rejected with the item-level
+    /// canonical key (`new_string`).
+    #[test]
+    fn edit_file_rejects_unknown_key_in_edit_item() {
+        let (root, _guard) = test_root("edit_unknown_item_key");
+        let file = root.join("a.txt");
+        fs::write(&file, "alpha beta\n").unwrap();
+        let ex = executor(&root);
+
+        let args = serde_json::json!({
+            "path": "a.txt",
+            "edits": [{"old_string": "alpha", "new_text": "ALPHA"}],
+        });
+        let err = ex
+            .execute_parsed("edit_file", &args)
+            .expect_err("unknown item key must be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("Unknown parameter 'new_text'"), "{msg}");
+        assert!(msg.contains("use 'new_string'"), "{msg}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "alpha beta\n");
+    }
+
+    /// A missing `new_string` on an `edits[]` item is a schema error, never a
+    /// silent default to `""`.
+    #[test]
+    fn edit_file_rejects_missing_new_string_in_edit_item() {
+        let (root, _guard) = test_root("edit_missing_new_string");
+        let file = root.join("a.txt");
+        fs::write(&file, "alpha beta\n").unwrap();
+        let ex = executor(&root);
+
+        let args = serde_json::json!({
+            "path": "a.txt",
+            "edits": [{"old_string": "alpha"}],
+        });
+        let err = ex
+            .execute_parsed("edit_file", &args)
+            .expect_err("missing new_string must be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("missing 'new_string'"), "{msg}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "alpha beta\n");
+    }
+
+    /// An explicit `new_string: ""` remains a valid intentional deletion.
+    #[test]
+    fn edit_file_allows_explicit_empty_new_string_deletion() {
+        let (root, _guard) = test_root("edit_explicit_empty_new");
+        let file = root.join("a.txt");
+        fs::write(&file, "keep drop_tail\n").unwrap();
+        let ex = executor(&root);
+
+        let args = serde_json::json!({
+            "path": "a.txt",
+            "edits": [{"old_string": " drop_tail", "new_string": ""}],
+        });
+        ex.execute_parsed("edit_file", &args)
+            .expect("explicit empty new_string must be accepted");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "keep\n");
+    }
+
+    /// A 0-match failure carries ±3 lines of numbered near-miss context so the
+    /// model can self-correct without re-reading the file.
+    #[test]
+    fn edit_file_not_found_error_carries_near_miss_context() {
+        let (root, _guard) = test_root("edit_near_miss");
+        let file = root.join("a.txt");
+        fs::write(
+            &file,
+            "line one\nline two\nline three\nline four\nline five\n",
+        )
+        .unwrap();
+        let ex = executor(&root);
+
+        // Target differs from the file's "line three" only by one character.
+        let err = ex
+            .edit_file("a.txt", "line threee", "X", false)
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("Target content not found"), "{msg}");
+        assert!(
+            msg.contains("3: line three"),
+            "near-miss context must include the closest numbered line: {msg}"
+        );
+        // ±3 lines of context around the best candidate are present.
+        assert!(msg.contains("1: line one") && msg.contains("5: line five"), "{msg}");
+    }
+
+    /// The multi-edit 0-match path names the offending `edits[i]` index and
+    /// carries the same near-miss context.
+    #[test]
+    fn edit_file_multi_not_found_names_index_and_context() {
+        let (root, _guard) = test_root("edit_multi_near_miss");
+        let file = root.join("a.txt");
+        fs::write(&file, "alpha\nbeta\ngamma\n").unwrap();
+        let ex = executor(&root);
+        let edits = vec![
+            ("alpha".to_string(), "ALPHA".to_string()),
+            ("gammma".to_string(), "GAMMA".to_string()),
+        ];
+        let err = ex.edit_file_multi("a.txt", &edits).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("edits[1]"), "{msg}");
+        assert!(msg.contains("Target content not found"), "{msg}");
+        assert!(msg.contains("3: gamma"), "{msg}");
+    }
+
+    /// The multi-match failure lists the exact 1-based line numbers of the
+    /// matches so the model can add surrounding context immediately.
+    #[test]
+    fn edit_file_ambiguous_lists_match_lines() {
+        let (root, _guard) = test_root("edit_ambiguous_lines");
+        let file = root.join("a.txt");
+        fs::write(&file, "dup\nkeep\ndup\nkeep\ndup\n").unwrap();
+        let ex = executor(&root);
+
+        let err = ex.edit_file("a.txt", "dup", "X", false).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("AmbiguousTargetError"), "{msg}");
+        assert!(msg.contains("3 times"), "{msg}");
+        assert!(msg.contains("1, 3, 5"), "match lines must be listed: {msg}");
+    }
+
+    /// The multi-edit ambiguous path names the offending index and lists the
+    /// match lines.
+    #[test]
+    fn edit_file_multi_ambiguous_names_index_and_lines() {
+        let (root, _guard) = test_root("edit_multi_ambiguous_lines");
+        let file = root.join("a.txt");
+        fs::write(&file, "x\ny\nx\n").unwrap();
+        let ex = executor(&root);
+        let edits = vec![("x".to_string(), "Z".to_string())];
+        let err = ex.edit_file_multi("a.txt", &edits).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("edits[0]"), "{msg}");
+        assert!(msg.contains("1, 3"), "match lines must be listed: {msg}");
+    }
+
+    /// A single-edit syntax-gate rejection flags an empty replacement (the
+    /// deletion case) explicitly.
+    #[cfg(feature = "ast")]
+    #[test]
+    fn edit_file_syntax_gate_flags_empty_replacement_deletion() {
+        let (root, _guard) = test_root("edit_gate_empty_repl");
+        let file = root.join("lib.rs");
+        // Deleting the closing brace leaves the file syntactically broken.
+        fs::write(&file, "fn f() {\n    let x = 1;\n}\n").unwrap();
+        let ex = executor(&root);
+
+        let err = ex
+            .edit_file("lib.rs", "\n}", "", false)
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("SyntaxValidationError"), "{msg}");
+        assert!(
+            msg.contains("deletes lines"),
+            "empty replacement must be flagged as a deletion: {msg}"
+        );
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "fn f() {\n    let x = 1;\n}\n"
+        );
+    }
+
+    /// A multi-edit syntax-gate rejection attributes the failure to the
+    /// offending `edits[i]` index.
+    #[cfg(feature = "ast")]
+    #[test]
+    fn edit_file_multi_syntax_gate_names_offending_edit() {
+        let (root, _guard) = test_root("edit_multi_gate_offender");
+        let file = root.join("lib.rs");
+        fs::write(&file, "fn ok() {}\nfn fine() {}\n").unwrap();
+        let ex = executor(&root);
+        let edits = vec![
+            ("fn ok() {}".to_string(), "fn ok() { let x = ;;; }".to_string()),
+            ("fn fine() {}".to_string(), "fn fine() { /* fine */ }".to_string()),
+        ];
+        let err = ex.edit_file_multi("lib.rs", &edits).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("SyntaxValidationError"), "{msg}");
+        assert!(
+            msg.contains("edits[0] breaks the syntax gate"),
+            "offending edit must be attributed: {msg}"
+        );
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "fn ok() {}\nfn fine() {}\n"
+        );
     }
 }
