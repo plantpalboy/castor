@@ -394,9 +394,20 @@ impl ToolExecutor for CompositeExecutor {
             // (`tokio::task::spawn_blocking`) to keep the reactor free.
             #[cfg(feature = "ast")]
             "ast_search" => {
-                let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let lang = args.get("lang").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let path = args.get("path").and_then(|v| v.as_str()).map(str::to_string);
+                let pattern = args
+                    .get("pattern")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let lang = args
+                    .get("lang")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let path = args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
                 let root = self.workspace_root.clone();
                 let search = tokio::task::spawn_blocking(move || {
                     ast::ast_search(&root, &pattern, &lang, path.as_deref())
@@ -458,14 +469,25 @@ impl ToolExecutor for CompositeExecutor {
 
             #[cfg(feature = "ast")]
             "ast_replace" => {
-                let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let pattern = args
+                    .get("pattern")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 let replacement = args
                     .get("replacement")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let lang = args.get("lang").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let path = args.get("path").and_then(|v| v.as_str()).map(str::to_string);
+                let lang = args
+                    .get("lang")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let path = args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
                 let root = self.workspace_root.clone();
                 let replace = tokio::task::spawn_blocking(move || {
                     ast::ast_replace(&root, &pattern, &replacement, &lang, path.as_deref())
@@ -670,17 +692,16 @@ mod tests {
         // Check schemas list (feature-aware: 9 base (8 workspace + `finish`
         // control-flow tool), +2 under `ast`).
         let schemas = executor.tool_schemas();
-        let expected =
-            9 + {
-                #[cfg(feature = "ast")]
-                {
-                    2
-                }
-                #[cfg(not(feature = "ast"))]
-                {
-                    0
-                }
-            };
+        let expected = 9 + {
+            #[cfg(feature = "ast")]
+            {
+                2
+            }
+            #[cfg(not(feature = "ast"))]
+            {
+                0
+            }
+        };
         assert_eq!(schemas.len(), expected);
         let names: Vec<&str> = schemas.iter().map(|s| s.name.as_str()).collect();
         assert!(names.contains(&"read_file"));

@@ -299,14 +299,43 @@ fn sanitize_cargo_ld_library_path(raw: &str) -> Option<String> {
 
 pub async fn execute(cmd: &str, cwd: &Path, timeout: Duration) -> Result<ShellOutput, ShellError> {
     let t0 = Instant::now();
-    let bash = crate::platform::bash_path();
-    let mut cmd_builder = tokio::process::Command::new(bash);
-    cmd_builder
-        .arg("-c")
-        .arg(cmd)
-        .current_dir(cwd)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    // A WSL UNC path (`\\wsl.localhost\<distro>\...`) is not a valid Windows
+    // process working directory, so `current_dir` would make `CreateProcess`
+    // fail. Run the command inside the distro instead, with `--cd` setting the
+    // POSIX working directory. On other platforms there is no WSL bridge: the
+    // binding still exists so the scratch-TMP path below can test it.
+    #[cfg(windows)]
+    let wsl_target = crate::platform::wsl_unc_target(cwd);
+    #[cfg(not(windows))]
+    #[allow(unused_variables)]
+    let wsl_target: Option<(String, String)> = None;
+    #[cfg(windows)]
+    let mut cmd_builder = match &wsl_target {
+        Some((distro, posix)) => {
+            let mut c = tokio::process::Command::new(crate::platform::wsl_exe());
+            c.arg("-d")
+                .arg(distro)
+                .arg("--cd")
+                .arg(posix)
+                .arg("--")
+                .arg("bash")
+                .arg("-lc")
+                .arg(cmd);
+            c
+        }
+        None => {
+            let mut c = tokio::process::Command::new(crate::platform::bash_path());
+            c.arg("-c").arg(cmd).current_dir(cwd);
+            c
+        }
+    };
+    #[cfg(not(windows))]
+    let mut cmd_builder = {
+        let mut c = tokio::process::Command::new(crate::platform::bash_path());
+        c.arg("-c").arg(cmd).current_dir(cwd);
+        c
+    };
+    cmd_builder.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     #[cfg(unix)]
     cmd_builder.process_group(0);
@@ -415,7 +444,7 @@ pub async fn execute(cmd: &str, cwd: &Path, timeout: Duration) -> Result<ShellOu
         }
 
         let scratch_tmp = cwd.join(".scratch").join("tmp");
-        if std::fs::create_dir_all(&scratch_tmp).is_ok() {
+        if wsl_target.is_none() && std::fs::create_dir_all(&scratch_tmp).is_ok() {
             cmd_builder.env("TMP", &scratch_tmp);
             cmd_builder.env("TEMP", &scratch_tmp);
             cmd_builder.env("TMPDIR", &scratch_tmp);
@@ -435,7 +464,6 @@ pub async fn execute(cmd: &str, cwd: &Path, timeout: Duration) -> Result<ShellOu
     // `terminate_process_tree`, which closes the handle explicitly after the
     // kill; the binding also acts as the panic-safety backstop on early
     // returns (`ProcessJob::drop` closes the handle).
-
 
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");

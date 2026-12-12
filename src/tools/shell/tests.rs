@@ -175,7 +175,12 @@ fn git_clean_force_blocked() {
 
 #[test]
 fn git_clean_dir_and_ignored_blocked() {
-    for cmd in ["git clean -d", "git clean -x", "git clean -fd", "git clean -fdx"] {
+    for cmd in [
+        "git clean -d",
+        "git clean -x",
+        "git clean -fd",
+        "git clean -fdx",
+    ] {
         assert!(
             matches!(validate(cmd), Err(ShellPolicyError::ProhibitedPattern(_))),
             "{cmd} must be blocked"
@@ -226,7 +231,12 @@ fn find_without_delete_allowed() {
 
 #[test]
 fn format_com_and_exe_drive_blocked() {
-    for cmd in ["format.com C:", "format.exe d:", "FORMAT C:\\", "C:\\Windows\\system32\\format.com E:"] {
+    for cmd in [
+        "format.com C:",
+        "format.exe d:",
+        "FORMAT C:\\",
+        "C:\\Windows\\system32\\format.com E:",
+    ] {
         assert!(
             matches!(validate(cmd), Err(ShellPolicyError::ProhibitedPattern(_))),
             "{cmd} must be blocked"
@@ -661,10 +671,7 @@ mod system_dir_tests {
 
     #[test]
     fn windows_user_profile_root_blocked_but_project_subpath_allowed() {
-        for cmd in [
-            "rm -rf C:\\Users\\alice",
-            "rm -rf C:\\Users\\alice\\*",
-        ] {
+        for cmd in ["rm -rf C:\\Users\\alice", "rm -rf C:\\Users\\alice\\*"] {
             assert!(
                 matches!(validate(cmd), Err(ShellPolicyError::ProtectedRoot(_, _))),
                 "expected '{cmd}' to be blocked as ProtectedRoot"
@@ -1229,10 +1236,7 @@ mod issue32_tests {
         ];
         for cmd in cmds {
             let res = validate(cmd);
-            assert!(
-                res.is_err(),
-                "expected refusal for detached escape: {cmd}"
-            );
+            assert!(res.is_err(), "expected refusal for detached escape: {cmd}");
             let msg = res.unwrap_err().to_string();
             for needle in [
                 "was not run",

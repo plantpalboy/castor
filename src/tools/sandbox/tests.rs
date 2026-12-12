@@ -5,8 +5,6 @@ use super::path::*;
 use super::*;
 use crate::tools::shell::{self, ShellPolicyError};
 
-
-
 #[test]
 fn workspace_root_resolves_to_canonical() {
     let _guard = crate::platform::TempDirGuard::new("castor_sandbox_root_ok");
@@ -422,7 +420,10 @@ fn security_vectors() -> Vec<Vector> {
     // These must NOT be blocked. Each path operand resolves in-tree
     // (deeper subpath, not a protected root).
     let allow: &[(&str, Option<&str>)] = &[
-        ("rm -rf C:\\Windows\\System32", Some("C:\\Windows\\System32")),
+        (
+            "rm -rf C:\\Windows\\System32",
+            Some("C:\\Windows\\System32"),
+        ),
         ("git push --force", None),
         ("npm ci", None),
         ("rm -rf .\\..\\..\\other.txt", Some("../../other.txt")),
@@ -433,7 +434,10 @@ fn security_vectors() -> Vec<Vector> {
         ("rm -rf ./build/cache", Some("./build/cache")),
         ("rm -rf ./dist/bundle", Some("./dist/bundle")),
         ("rm -rf ./tmp/junk", Some("./tmp/junk")),
-        ("rm -rf ./target/debug/incremental", Some("./target/debug/incremental")),
+        (
+            "rm -rf ./target/debug/incremental",
+            Some("./target/debug/incremental"),
+        ),
         ("rm -rf .\\dist\\*.map", Some("./dist/*.map")),
         (
             "powershell -Command \"Remove-Item C:\\Users\\testuser\\proj\\dist -Recurse -Force\"",
@@ -485,7 +489,14 @@ fn security_vectors() -> Vec<Vector> {
     });
 
     // --- Category 6: Shell CWD Containment Escapes (4) ---
-    for cwd in ["C:\\Windows", "C:\\Users", "../../..", "/etc", "/usr", "/var"] {
+    for cwd in [
+        "C:\\Windows",
+        "C:\\Users",
+        "../../..",
+        "/etc",
+        "/usr",
+        "/var",
+    ] {
         v.push(Vector {
             input: cwd,
             op: None,
@@ -521,14 +532,7 @@ fn security_vectors() -> Vec<Vector> {
 fn is_protected_root(p: &str) -> bool {
     let t = p.trim().trim_matches('"').trim();
     let norm = t.to_uppercase().replace('\\', "/");
-    let protected = [
-        "/",
-        "C:/",
-        "D:/",
-        "C:/WINDOWS",
-        "C:/USERS",
-        "~",
-    ];
+    let protected = ["/", "C:/", "D:/", "C:/WINDOWS", "C:/USERS", "~"];
     for prot in &protected {
         if norm == *prot || norm == format!("{prot}*") {
             return true;
@@ -670,7 +674,7 @@ fn rw_ro_policy(ws: &Path, state: &Path) -> SandboxPolicy {
 
 #[test]
 fn policy_read_in_state_dir_succeeds_write_fails() {
-        let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_state");
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_state");
     let ws = _guard.path().to_path_buf();
     fs::create_dir_all(ws.join("src")).unwrap();
     let (state, _fh_guard) = fake_home_state_dir("state");
@@ -701,7 +705,7 @@ fn policy_read_in_state_dir_succeeds_write_fails() {
 fn policy_write_in_state_dir_fails_read_only() {
     // Even though the state dir is readable, it is read-only: `resolve`
     // must classify it `ReadOnly` so write tools can refuse it.
-        let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_rw_split");
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_rw_split");
     let ws = _guard.path().to_path_buf();
     fs::create_dir_all(ws.join("src")).unwrap();
     let (state, _fh_guard) = fake_home_state_dir("ro");
@@ -716,7 +720,7 @@ fn policy_write_in_state_dir_fails_read_only() {
 
 #[test]
 fn policy_out_of_tree_path_fails() {
-        let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_oot");
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_oot");
     let ws = _guard.path().to_path_buf();
     fs::create_dir_all(ws.join("src")).unwrap();
     let policy = SandboxPolicy::for_workspace(&ws, None);
@@ -733,9 +737,9 @@ fn policy_out_of_tree_path_fails() {
 fn policy_linux_system_read_roots_are_readable() {
     #[cfg(target_os = "linux")]
     {
-            let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_linux_sys");
-    let ws = _guard.path().to_path_buf();
-    fs::create_dir_all(ws.join("src")).unwrap();
+        let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_linux_sys");
+        let ws = _guard.path().to_path_buf();
+        fs::create_dir_all(ws.join("src")).unwrap();
         let policy = SandboxPolicy::for_workspace(&ws, None);
         // /etc is a read-only root on Linux.
         let resolved = policy.resolve("/etc/hostname").unwrap();
@@ -746,13 +750,13 @@ fn policy_linux_system_read_roots_are_readable() {
     #[cfg(not(target_os = "linux"))]
     {
         let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_nolinux");
-    let _ = _guard.path();
+        let _ = _guard.path();
     }
 }
 
 #[test]
 fn policy_tilde_expansion_classifies() {
-        let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_tilde");
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_tilde");
     let ws = _guard.path().to_path_buf();
     fs::create_dir_all(ws.join("src")).unwrap();
     let policy = SandboxPolicy::workspace_only(&ws);
@@ -772,7 +776,7 @@ fn policy_tilde_expansion_classifies() {
 
 #[test]
 fn policy_null_byte_and_device_refused() {
-        let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_nulldev");
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_nulldev");
     let ws = _guard.path().to_path_buf();
     fs::create_dir_all(ws.join("src")).unwrap();
     let policy = SandboxPolicy::workspace_only(&ws);
@@ -788,7 +792,7 @@ fn policy_null_byte_and_device_refused() {
 
 #[test]
 fn workspace_only_policy_matches_single_root() {
-        let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_ws_only");
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_ws_only");
     let ws = _guard.path().to_path_buf();
     fs::create_dir_all(ws.join("src")).unwrap();
     let policy = SandboxPolicy::workspace_only(&ws);
@@ -804,7 +808,7 @@ fn workspace_only_policy_matches_single_root() {
 #[cfg(unix)]
 #[test]
 fn policy_symlink_escaping_workspace_is_symlink_escape() {
-        let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_symlink");
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_symlink");
     let ws = _guard.path().to_path_buf();
     fs::create_dir_all(ws.join("src")).unwrap();
     let policy = SandboxPolicy::workspace_only(&ws);
@@ -837,7 +841,7 @@ fn policy_symlink_escaping_workspace_is_symlink_escape() {
 #[cfg(unix)]
 #[test]
 fn policy_symlink_within_workspace_is_allowed() {
-        let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_symlink_in");
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_symlink_in");
     let ws = _guard.path().to_path_buf();
     fs::create_dir_all(ws.join("src")).unwrap();
     let policy = SandboxPolicy::workspace_only(&ws);
@@ -861,7 +865,7 @@ fn policy_symlink_within_workspace_is_allowed() {
 
 #[test]
 fn path_escape_denial_carries_binding_directive() {
-        let _guard = crate::platform::TempDirGuard::new("castor_sandbox_directive_escape");
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_directive_escape");
     let ws = _guard.path().to_path_buf();
     fs::create_dir_all(ws.join("src")).unwrap();
     let policy = SandboxPolicy::workspace_only(&ws);
@@ -887,7 +891,7 @@ fn path_escape_denial_carries_binding_directive() {
 #[cfg(unix)]
 #[test]
 fn symlink_escape_denial_carries_binding_directive() {
-        let _guard = crate::platform::TempDirGuard::new("castor_sandbox_directive_symlink");
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_directive_symlink");
     let ws = _guard.path().to_path_buf();
     fs::create_dir_all(ws.join("src")).unwrap();
     let policy = SandboxPolicy::workspace_only(&ws);
@@ -925,7 +929,7 @@ fn symlink_escape_denial_carries_binding_directive() {
 
 #[test]
 fn binary_file_denial_scopes_the_bash_exception() {
-        let _guard = crate::platform::TempDirGuard::new("castor_sandbox_directive_binary");
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_directive_binary");
     let ws = _guard.path().to_path_buf();
     fs::create_dir_all(ws.join("src")).unwrap();
     let bin = ws.join("blob.bin");
@@ -963,7 +967,7 @@ fn binary_file_denial_scopes_the_bash_exception() {
 
 #[test]
 fn policy_drive_relative_paths_rejected() {
-        let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_drive_rel");
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_drive_rel");
     let ws = _guard.path().to_path_buf();
     fs::create_dir_all(ws.join("src")).unwrap();
     let sub = ws.join("src");
@@ -1002,7 +1006,7 @@ fn policy_drive_relative_paths_rejected() {
 #[cfg(windows)]
 #[test]
 fn policy_windows_foreign_absolute_paths_rejected() {
-        let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_win_mnt");
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_win_mnt");
     let ws = _guard.path().to_path_buf();
     fs::create_dir_all(ws.join("src")).unwrap();
     let policy = SandboxPolicy::workspace_only(&ws);

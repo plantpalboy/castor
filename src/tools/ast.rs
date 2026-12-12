@@ -96,7 +96,10 @@ pub struct ReplaceSummary {
 /// back to the full path when the file is not under the resolved workspace
 /// root.
 fn display_of(path: &Path, root: &Path) -> String {
-    path.strip_prefix(root).unwrap_or(path).to_string_lossy().to_string()
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .to_string()
 }
 
 /// Resolve a file path to its canonical `SupportLang` via
@@ -351,7 +354,10 @@ pub fn ast_replace(
         let original = match fs::read_to_string(file) {
             Ok(c) => c,
             Err(e) => {
-                errors.push(format!("{}: read failed: {e}", display_of(file, &display_root)));
+                errors.push(format!(
+                    "{}: read failed: {e}",
+                    display_of(file, &display_root)
+                ));
                 continue;
             }
         };
@@ -933,7 +939,8 @@ mod tests {
     fn test_root(name: &str) -> (PathBuf, crate::platform::TempDirGuard) {
         let guard = crate::platform::TempDirGuard::new(&format!("castor_ast_{name}"));
         fs::create_dir_all(guard.path().join("src")).unwrap();
-        let canon = dunce::canonicalize(guard.path()).unwrap_or_else(|_| guard.path().to_path_buf());
+        let canon =
+            dunce::canonicalize(guard.path()).unwrap_or_else(|_| guard.path().to_path_buf());
         (canon, guard)
     }
 
@@ -947,7 +954,10 @@ mod tests {
         assert!(!matches.is_empty(), "expected at least one match");
         let m = &matches[0];
         // Paths are workspace-relative, never absolute host paths.
-        assert_eq!(m.file, "src/app.ts".replace('/', std::path::MAIN_SEPARATOR_STR));
+        assert_eq!(
+            m.file,
+            "src/app.ts".replace('/', std::path::MAIN_SEPARATOR_STR)
+        );
         assert_eq!(m.line, 0);
         assert_eq!(m.col, 0);
         assert!(m.text.contains("greet"), "match text: {}", m.text);
@@ -969,7 +979,10 @@ mod tests {
         assert!(!matches.is_empty(), "expected at least one match");
         let m = &matches[0];
         // Paths are workspace-relative, never absolute host paths.
-        assert_eq!(m.file, "src/lib.rs".replace('/', std::path::MAIN_SEPARATOR_STR));
+        assert_eq!(
+            m.file,
+            "src/lib.rs".replace('/', std::path::MAIN_SEPARATOR_STR)
+        );
         assert!(m.text.contains("compute_sum"), "match text: {}", m.text);
         let _ = fs::remove_dir_all(&root);
     }
@@ -995,7 +1008,10 @@ mod tests {
             ast_search(&root, "fn $NAME($$$ARGS) -> $RET { $$$BODY }", "rs", None).unwrap();
         assert_eq!(rs_matches.len(), 1);
         // Paths are workspace-relative, never absolute host paths.
-        assert_eq!(rs_matches[0].file, "src/lib.rs".replace('/', std::path::MAIN_SEPARATOR_STR));
+        assert_eq!(
+            rs_matches[0].file,
+            "src/lib.rs".replace('/', std::path::MAIN_SEPARATOR_STR)
+        );
 
         // Searching TS pattern must succeed across mixed dir, ignoring the .rs file without error.
         let ts_matches = ast_search(
@@ -1007,7 +1023,10 @@ mod tests {
         .unwrap();
         assert_eq!(ts_matches.len(), 1);
         // Paths are workspace-relative, never absolute host paths.
-        assert_eq!(ts_matches[0].file, "src/app.ts".replace('/', std::path::MAIN_SEPARATOR_STR));
+        assert_eq!(
+            ts_matches[0].file,
+            "src/app.ts".replace('/', std::path::MAIN_SEPARATOR_STR)
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1163,7 +1182,10 @@ mod tests {
         .unwrap();
         assert_eq!(matches.len(), 1);
         // Paths are workspace-relative, never absolute host paths.
-        assert_eq!(matches[0].file, "src/a.ts".replace('/', std::path::MAIN_SEPARATOR_STR));
+        assert_eq!(
+            matches[0].file,
+            "src/a.ts".replace('/', std::path::MAIN_SEPARATOR_STR)
+        );
         assert!(matches[0].text.contains("foo"));
 
         let _ = fs::remove_dir_all(&root);
@@ -1797,7 +1819,10 @@ mod tests {
         let matches = ast_search(&root, "function target() {}", "ts", Some("   ")).unwrap();
         assert_eq!(matches.len(), 1);
         // Paths are workspace-relative, never absolute host paths.
-        assert_eq!(matches[0].file, "src/app.ts".replace('/', std::path::MAIN_SEPARATOR_STR));
+        assert_eq!(
+            matches[0].file,
+            "src/app.ts".replace('/', std::path::MAIN_SEPARATOR_STR)
+        );
 
         let summary = ast_replace(
             &root,

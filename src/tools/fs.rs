@@ -303,7 +303,11 @@ impl FsExecutor {
             }
             None => {
                 let s = start_line.max(1);
-                (s, s.saturating_add(DEFAULT_READ_WINDOW_LINES).saturating_sub(1))
+                (
+                    s,
+                    s.saturating_add(DEFAULT_READ_WINDOW_LINES)
+                        .saturating_sub(1),
+                )
             }
         };
         let start = raw_start.saturating_sub(1).min(total);
@@ -478,10 +482,8 @@ impl FsExecutor {
         // Per-site effective (original-spelling, replacement-spelling) pairs in
         // document order. Tier 1 (exact substring) replaces every occurrence
         // with the same normalized replacement, so all sites share one pair.
-        let (updated, count, effective_pairs) = if let Some((
-            eff_target,
-            local_style,
-        )) = exact_candidate
+        let (updated, count, effective_pairs) = if let Some((eff_target, local_style)) =
+            exact_candidate
         {
             let matches: Vec<usize> = original
                 .match_indices(&eff_target)
@@ -508,7 +510,11 @@ impl FsExecutor {
             } else {
                 original.replacen(&eff_target, &effective_replacement, 1)
             };
-            (updated, count, vec![(eff_target.to_string(), effective_replacement)])
+            (
+                updated,
+                count,
+                vec![(eff_target.to_string(), effective_replacement)],
+            )
         } else {
             // Tier 2 & Tier 3: Resilient line-based matching (trailing whitespace & relative indentation alignment)
             let target_lines: Vec<&str> = target.lines().collect();
@@ -1191,10 +1197,8 @@ impl FsExecutor {
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
                         let rel = full.strip_prefix(&ctx.base).unwrap_or(&full);
-                        out.skipped.push(format!(
-                            "{} (skipped-non-utf8)",
-                            rel.to_string_lossy()
-                        ));
+                        out.skipped
+                            .push(format!("{} (skipped-non-utf8)", rel.to_string_lossy()));
                     }
                     Err(_) => {}
                 }
@@ -2193,9 +2197,7 @@ mod tests {
             MAX_TOTAL_READ_BYTES
         );
         // The numbered window alone stays within the 10 KiB window budget.
-        let window_len = out
-            .find("\n[Outline of unread lines")
-            .unwrap_or(out.len());
+        let window_len = out.find("\n[Outline of unread lines").unwrap_or(out.len());
         assert!(
             window_len <= MAX_READ_OUTPUT_BYTES + 256,
             "numbered window of {window_len} bytes must stay near the {}-byte window budget",
@@ -2685,7 +2687,12 @@ mod tests {
         let ex = executor(&root);
 
         let out = ex
-            .edit_file("multi.txt", "  keep_a\n  keep_b", "  done_a\n  done_b", true)
+            .edit_file(
+                "multi.txt",
+                "  keep_a\n  keep_b",
+                "  done_a\n  done_b",
+                true,
+            )
             .unwrap();
         assert!(out.contains("Replaced 2 occurrence(s)"), "got: {out}");
         // Both sites must appear as replacement sites in the snippet, and the
@@ -2792,10 +2799,7 @@ mod tests {
             !out.contains("--- site"),
             "a single shared Tier-1 replacement needs no site labels: {out}"
         );
-        assert_eq!(
-            fs::read_to_string(&file).unwrap(),
-            "qux bar qux baz qux\n"
-        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), "qux bar qux baz qux\n");
 
         let _ = fs::remove_dir_all(&root);
     }

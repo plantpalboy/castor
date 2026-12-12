@@ -113,8 +113,7 @@ impl ExtensionBridge {
         let mut any_failed = false;
         // Server prefixes already claimed this dispatch: a later command whose
         // derived name collides gets `_2`, `_3`, ... appended.
-        let mut used_prefixes: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
+        let mut used_prefixes: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         for cmd in commands {
             let tokens = tokenize(cmd);
@@ -161,7 +160,8 @@ impl ExtensionBridge {
         if !commands.is_empty() && servers.is_empty() && any_failed {
             return Err(ExtError::HandshakeFailed(
                 "no extensions could be started (see [extensions] warnings on stderr \
-                 for the per-command failure detail)".to_string(),
+                 for the per-command failure detail)"
+                    .to_string(),
             ));
         }
         Ok(Self { servers })
@@ -451,7 +451,6 @@ mod tests {
     /// test threads do not saturate CPU-constrained runners during startup.
     static SUBPROCESS_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-
     /// A minimal stdio JSON-RPC MCP server (newline-delimited) implementing
     /// just enough of the protocol for the bridge to handshake and exercise
     /// tools: `initialize`, `notifications/initialized`, `tools/list`,
@@ -643,7 +642,7 @@ for line in sys.stdin:
         assert!(echo.parameters["properties"]["text"].is_object());
         bridge.shutdown_all().await;
         cleanup_mock_dirs();
-}
+    }
 
     #[tokio::test]
     async fn call_returns_result() {
@@ -660,7 +659,7 @@ for line in sys.stdin:
         assert_eq!(out, "echo:hi");
         bridge.shutdown_all().await;
         cleanup_mock_dirs();
-}
+    }
 
     /// A server-reported `isError=true` with text that does NOT already carry
     /// the `Error:` prefix must be surfaced with that prefix prepended, so the
@@ -685,7 +684,7 @@ for line in sys.stdin:
         assert_eq!(out, "Error: boom: the extension blew up");
         bridge.shutdown_all().await;
         cleanup_mock_dirs();
-}
+    }
 
     /// A server-reported `isError=true` whose text ALREADY starts with
     /// `Error:` must NOT be double-prefixed.
@@ -708,7 +707,7 @@ for line in sys.stdin:
         assert_eq!(out, "Error: already prefixed by the server");
         bridge.shutdown_all().await;
         cleanup_mock_dirs();
-}
+    }
 
     #[tokio::test]
     async fn unknown_tool_is_typed_error() {
@@ -721,7 +720,7 @@ for line in sys.stdin:
         );
         bridge.shutdown_all().await;
         cleanup_mock_dirs();
-}
+    }
 
     #[tokio::test]
     async fn oversized_result_is_truncated_with_marker() {
@@ -754,7 +753,7 @@ for line in sys.stdin:
         );
         bridge.shutdown_all().await;
         cleanup_mock_dirs();
-}
+    }
 
     #[tokio::test]
     async fn shutdown_all_exits_children_no_orphans() {
@@ -772,7 +771,7 @@ for line in sys.stdin:
             assert!(!is_alive(*p), "child {p} should be dead after shutdown");
         }
         cleanup_mock_dirs();
-}
+    }
 
     #[tokio::test]
     async fn spawn_failure_is_typed() {
@@ -823,10 +822,8 @@ for line in sys.stdin:
             }
             maps.push(tools);
         }
-        let keys: std::collections::HashSet<String> = maps
-            .iter()
-            .flat_map(|m| m.keys().cloned())
-            .collect();
+        let keys: std::collections::HashSet<String> =
+            maps.iter().flat_map(|m| m.keys().cloned()).collect();
         assert!(keys.contains("server__echo"));
         assert!(keys.contains("server_2__echo"));
         assert_eq!(keys.len(), 2, "namespaces must not collide: {keys:?}");

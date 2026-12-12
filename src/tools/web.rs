@@ -68,6 +68,16 @@ const MAX_FETCH_BYTES: usize = 10 * 1024 * 1024;
 /// pathological values). The caller's value is clamped into `[1, MAX_SEARCH_RESULTS]`.
 const MAX_SEARCH_RESULTS: usize = 50;
 
+/// Total attempts made against the SearXNG JSON API before the provider is
+/// declared failed or empty. SearXNG pools several engines per query, so a
+/// transient failure (one worker restarting, a briefly suspended engine, a
+/// dropped connection) must not surface as a failed search: the same query is
+/// retried before falling back to Brave.
+const SEARXNG_MAX_ATTEMPTS: usize = 3;
+
+/// Delay before each SearXNG retry (index `n` → before attempt `n + 1`).
+const SEARXNG_RETRY_BACKOFF_MS: [u64; SEARXNG_MAX_ATTEMPTS - 1] = [200, 600];
+
 /// User-Agent sent on every request (version stays in sync with the crate).
 const USER_AGENT: &str = concat!(
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
@@ -141,6 +151,27 @@ pub struct SearchOutcome {
     pub query: String,
     pub provider: String,
     pub results: Vec<SearchResult>,
+}
+
+/// One SearXNG JSON answer: the normalized results plus the engines that
+/// reported a failure (suspended, rate limited, CAPTCHA, erroring) while
+/// answering this query.
+#[derive(Debug, Clone, Default)]
+struct SearxngResponse {
+    results: Vec<SearchResult>,
+    unresponsive: Vec<String>,
+}
+
+impl SearxngResponse {
+    /// Human-readable suffix naming the engines that failed, or an empty
+    /// string when every engine answered.
+    fn diagnostics(&self) -> String {
+        if self.unresponsive.is_empty() {
+            String::new()
+        } else {
+            format!(" (unresponsive engines: {})", self.unresponsive.join(", "))
+        }
+    }
 }
 
 /// The outcome of a [`WebClient::fetch_docs`] call.
@@ -224,7 +255,10 @@ impl WebClient {
         // Literal IP: check directly, no DNS.
         if let Ok(ip) = host.parse::<std::net::IpAddr>() {
             if is_blocked_ip(ip) {
-                return Err(WebError::BlockedHost { host, ip: ip.to_string() });
+                return Err(WebError::BlockedHost {
+                    host,
+                    ip: ip.to_string(),
+                });
             }
             return Ok(());
         }
@@ -305,9 +339,7 @@ fn normalize_searxng_result_url(raw: &str, base: Option<&str>) -> String {
     // `/go/v1/…` form directly; for the hostless form, recover the path that
     // follows the empty authority and join that instead.
     let path = if hostless {
-        raw.split_once("://")
-            .map(|(_, p)| p)
-            .unwrap_or(raw)
+        raw.split_once("://").map(|(_, p)| p).unwrap_or(raw)
     } else {
         raw
     };
@@ -342,18 +374,23 @@ impl WebClient {
         // 1. SearXNG (only when configured).
         if let Some(base) = self.searxng_base.as_deref() {
             match self.search_searxng(q, base, category, limit).await {
-                Ok(results) if !results.is_empty() => {
+                Ok(response) if !response.results.is_empty() => {
                     return Ok(SearchOutcome {
                         query: q.to_string(),
                         provider: "searxng".into(),
-                        results,
+                        results: response.results,
                     });
                 }
-                Ok(results) => {
-                    // SearXNG answered but returned nothing. Try Brave as a
-                    // fallback; a Brave failure (e.g. 402 out-of-credit) must
-                    // not mask the fact that SearXNG itself was reachable and
-                    // empty, so both outcomes are surfaced when both fail.
+                Ok(response) => {
+                    // SearXNG answered but returned nothing (even after the
+                    // retry pass). Try Brave as a fallback; a Brave failure
+                    // (e.g. 402 out-of-credit) must not mask the fact that
+                    // SearXNG itself was reachable and empty, so both outcomes
+                    // are surfaced when both fail.
+                    let primary = format!(
+                        "SearXNG at {base} responded successfully but returned 0 results{}",
+                        response.diagnostics()
+                    );
                     if let Some(key) = brave_api_key.filter(|k| !k.is_empty()) {
                         match self.search_brave(q, key, limit).await {
                             Ok(brave_results) => {
@@ -365,9 +402,7 @@ impl WebClient {
                             }
                             Err(be) => {
                                 return Err(WebError::BothProvidersUnavailable {
-                                    primary: format!(
-                                        "SearXNG at {base} responded successfully but returned 0 results"
-                                    ),
+                                    primary,
                                     fallback: be.to_string(),
                                 });
                             }
@@ -376,7 +411,7 @@ impl WebClient {
                     return Ok(SearchOutcome {
                         query: q.to_string(),
                         provider: "searxng".into(),
-                        results,
+                        results: response.results,
                     });
                 }
                 Err(e) => {
@@ -421,19 +456,83 @@ impl WebClient {
         Err(WebError::SearxngNotConfigured)
     }
 
+    /// Run one SearXNG query with bounded retries.
+    ///
+    /// A web search must not hinge on a single HTTP exchange: SearXNG may be
+    /// restarting a worker, momentarily overloaded, or serving a query while
+    /// every engine it pools is suspended. Transport errors, timeouts, 5xx and
+    /// 429 responses are retried; an empty (but successful) response is retried
+    /// too, because an engine suspended seconds ago is often answering again by
+    /// the next attempt. Non-transient failures (bad base URL, 4xx) fail fast.
+    ///
+    /// The returned [`SearxngResponse`] keeps the engines that reported a
+    /// failure so an empty result set can be explained instead of looking like
+    /// a silent outage.
     async fn search_searxng(
         &self,
         q: &str,
         base: &str,
         category: Option<&str>,
         limit: usize,
-    ) -> Result<Vec<SearchResult>, WebError> {
+    ) -> Result<SearxngResponse, WebError> {
+        let mut last_empty: Option<SearxngResponse> = None;
+        let mut last_error: Option<WebError> = None;
+
+        for attempt in 0..SEARXNG_MAX_ATTEMPTS {
+            let retry_in = SEARXNG_RETRY_BACKOFF_MS.get(attempt).copied();
+            match self.search_searxng_once(q, base, category, limit).await {
+                Ok(response) => {
+                    if !response.results.is_empty() {
+                        return Ok(response);
+                    }
+                    last_empty = Some(response);
+                    last_error = None;
+                }
+                Err((error, retryable)) => {
+                    if !retryable {
+                        return Err(error);
+                    }
+                    last_error = Some(error);
+                }
+            }
+            if let Some(ms) = retry_in {
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            }
+        }
+
+        // Prefer reporting "reachable but empty" (with engine diagnostics) over
+        // a stale transient error: the instance did answer on the last attempt.
+        if let Some(response) = last_empty {
+            return Ok(response);
+        }
+        match last_error {
+            Some(error) => Err(error),
+            // Unreachable: every attempt either errored or there were none.
+            None => Err(WebError::SearxngUnreachable {
+                url: base.trim_end_matches('/').to_string(),
+                reason: "no attempt was made".to_string(),
+            }),
+        }
+    }
+
+    /// Issue a single SearXNG JSON search. The error carries whether it is
+    /// worth retrying (transient transport/backend failures) or terminal.
+    async fn search_searxng_once(
+        &self,
+        q: &str,
+        base: &str,
+        category: Option<&str>,
+        limit: usize,
+    ) -> Result<SearxngResponse, (WebError, bool)> {
         let base = base.trim_end_matches('/');
         let mut url = reqwest::Url::parse(&format!("{base}/search")).map_err(|e| {
-            WebError::SearxngUnreachable {
-                url: base.to_string(),
-                reason: format!("invalid base url: {e}"),
-            }
+            (
+                WebError::SearxngUnreachable {
+                    url: base.to_string(),
+                    reason: format!("invalid base url: {e}"),
+                },
+                false,
+            )
         })?;
         {
             let mut pairs = url.query_pairs_mut();
@@ -444,49 +543,56 @@ impl WebClient {
             }
         }
 
-        let resp = self
-            .client
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| WebError::SearxngUnreachable {
-                url: base.to_string(),
-                reason: e.to_string(),
-            })?;
+        let resp = self.client.get(url).send().await.map_err(|e| {
+            (
+                WebError::SearxngUnreachable {
+                    url: base.to_string(),
+                    reason: e.to_string(),
+                },
+                true,
+            )
+        })?;
 
         let status = resp.status();
         if !status.is_success() {
-            return Err(WebError::SearxngUnreachable {
-                url: base.to_string(),
-                reason: format!("HTTP {status}"),
-            });
+            let retryable =
+                status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+            return Err((
+                WebError::SearxngUnreachable {
+                    url: base.to_string(),
+                    reason: format!("HTTP {status}"),
+                },
+                retryable,
+            ));
         }
 
-        let json: serde_json::Value =
-            resp.json()
-                .await
-                .map_err(|e| WebError::SearxngUnreachable {
+        let json: serde_json::Value = resp.json().await.map_err(|e| {
+            (
+                WebError::SearxngUnreachable {
                     url: base.to_string(),
                     reason: format!("invalid JSON: {e}"),
-                })?;
+                },
+                // A truncated/HTML body under HTTP 200 is usually a proxy or
+                // worker hiccup, not a persistent misconfiguration.
+                true,
+            )
+        })?;
 
         let mut out = Vec::new();
         if let Some(items) = json.get("results").and_then(|v| v.as_array()) {
             // Origin of the configured SearXNG instance, used to resolve
             // hostless / relative redirect URLs returned by redirecting
             // engines (see `normalize_searxng_result_url`).
-            let base_origin = reqwest::Url::parse(base)
-                .ok()
-                .map(|u| {
-                    format!(
-                        "{}://{}{}",
-                        u.scheme(),
-                        u.host_str().unwrap_or(""),
-                        u.port_or_known_default()
-                            .map(|p| format!(":{p}"))
-                            .unwrap_or_default()
-                    )
-                });
+            let base_origin = reqwest::Url::parse(base).ok().map(|u| {
+                format!(
+                    "{}://{}{}",
+                    u.scheme(),
+                    u.host_str().unwrap_or(""),
+                    u.port_or_known_default()
+                        .map(|p| format!(":{p}"))
+                        .unwrap_or_default()
+                )
+            });
             for it in items {
                 let title = it.get("title").and_then(|v| v.as_str()).unwrap_or("");
                 let raw = it.get("url").and_then(|v| v.as_str()).unwrap_or("");
@@ -504,7 +610,34 @@ impl WebClient {
         // SearXNG's JSON API has no per-request count parameter, so truncate
         // the result set to the requested number of results here.
         out.truncate(limit);
-        Ok(out)
+
+        // SearXNG reports `[[engine, reason], ...]` for engines that failed or
+        // were suspended while answering this query. Keep them so an empty
+        // result set can be diagnosed.
+        let unresponsive = json
+            .get("unresponsive_engines")
+            .and_then(|v| v.as_array())
+            .map(|engines| {
+                engines
+                    .iter()
+                    .filter_map(|e| {
+                        let pair = e.as_array()?;
+                        let name = pair.first()?.as_str()?;
+                        let reason = pair.get(1).and_then(|v| v.as_str()).unwrap_or("");
+                        Some(if reason.is_empty() {
+                            name.to_string()
+                        } else {
+                            format!("{name}: {reason}")
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok(SearxngResponse {
+            results: out,
+            unresponsive,
+        })
     }
 
     async fn search_brave(
@@ -1232,8 +1365,7 @@ pub(crate) mod tests {
     async fn brave_status_handler(
         axum::extract::Path(code): axum::extract::Path<u16>,
     ) -> axum::response::Response {
-        let status =
-            StatusCode::from_u16(code).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+        let status = StatusCode::from_u16(code).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
         (status, "quota exceeded").into_response()
     }
 
@@ -1305,6 +1437,128 @@ pub(crate) mod tests {
         assert_eq!(out.results[0].snippet, "sx snippet");
     }
 
+    // --- resilience: retries on transient failures / empty answers ----------
+
+    static FLAKY_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// Returns 503 on the first request, a normal result afterwards.
+    async fn flaky_searxng_handler() -> axum::response::Response {
+        use std::sync::atomic::Ordering;
+        if FLAKY_HITS.fetch_add(1, Ordering::SeqCst) == 0 {
+            (StatusCode::SERVICE_UNAVAILABLE, "worker restarting").into_response()
+        } else {
+            json_body(
+                r#"{"results":[{"title":"Recovered","url":"https://sx.example/r","content":"ok"}]}"#,
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn searxng_retries_transient_backend_failure() {
+        // A 503 from a restarting worker must not fail the search: the client
+        // retries the same query and returns the next attempt's results.
+        let app = Router::new().route("/searxng/search", get(flaky_searxng_handler));
+        let base = start(app).await;
+        let c = WebClient::with_base_urls(Some(format!("{base}/searxng")), None);
+        let out = c.web_search("rust", None, None, None).await.unwrap();
+        assert_eq!(out.provider, "searxng");
+        assert_eq!(out.results.len(), 1);
+        assert_eq!(out.results[0].title, "Recovered");
+        assert_eq!(FLAKY_HITS.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    static EMPTY_FIRST_HITS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    /// Returns an empty result set on the first request (as SearXNG does while
+    /// every pooled engine is suspended), results afterwards.
+    async fn empty_then_results_handler() -> axum::response::Response {
+        use std::sync::atomic::Ordering;
+        if EMPTY_FIRST_HITS.fetch_add(1, Ordering::SeqCst) == 0 {
+            json_body(
+                r#"{"results":[],"unresponsive_engines":[["google","Suspended: too many requests"]]}"#,
+            )
+        } else {
+            json_body(
+                r#"{"results":[{"title":"Late Result","url":"https://sx.example/late","content":"late"}]}"#,
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn searxng_retries_empty_result_set() {
+        // Reachable-but-empty is a transient state (engines suspended), so it
+        // is retried instead of being handed to the caller as a failed search.
+        let app = Router::new().route("/searxng/search", get(empty_then_results_handler));
+        let base = start(app).await;
+        let c = WebClient::with_base_urls(Some(format!("{base}/searxng")), None);
+        let out = c.web_search("nnU-Net", None, None, None).await.unwrap();
+        assert_eq!(out.provider, "searxng");
+        assert_eq!(out.results.len(), 1);
+        assert_eq!(out.results[0].title, "Late Result");
+    }
+
+    #[tokio::test]
+    async fn searxng_empty_surfaces_unresponsive_engines() {
+        // Persistently empty: the diagnostic must name the engines that were
+        // suspended, so the operator sees why the search came back empty.
+        let app = Router::new()
+            .route(
+                "/searxng/search",
+                get(|| async {
+                    json_body(
+                        r#"{"results":[],"unresponsive_engines":[["google","CAPTCHA"],["brave","too many requests"]]}"#,
+                    )
+                }),
+            )
+            .route("/brave/402", get(brave_status_handler));
+        let base = start(app).await;
+        let c = WebClient::with_base_urls(
+            Some(format!("{base}/searxng")),
+            Some(format!("{base}/brave/402")),
+        );
+        let err = c
+            .web_search("rust", Some("bkey"), None, None)
+            .await
+            .unwrap_err();
+        match &err {
+            WebError::BothProvidersUnavailable { primary, .. } => {
+                assert!(primary.contains("returned 0 results"), "{primary}");
+                assert!(
+                    primary.contains(
+                        "unresponsive engines: google: CAPTCHA, brave: too many requests"
+                    ),
+                    "{primary}"
+                );
+            }
+            other => panic!("expected BothProvidersUnavailable, got {other:?}"),
+        }
+    }
+
+    static FORBIDDEN_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    async fn forbidden_handler() -> axum::response::Response {
+        FORBIDDEN_HITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        (StatusCode::FORBIDDEN, "denied").into_response()
+    }
+
+    #[tokio::test]
+    async fn searxng_client_error_is_not_retried() {
+        // A 4xx is a configuration/contract problem, not a transient hiccup:
+        // fail fast rather than burning the retry budget.
+        let app = Router::new().route("/searxng/search", get(forbidden_handler));
+        let base = start(app).await;
+        let c = WebClient::with_base_urls(Some(format!("{base}/searxng")), None);
+        let err = c.web_search("rust", None, None, None).await.unwrap_err();
+        match &err {
+            WebError::SearxngUnreachable { reason, .. } => {
+                assert!(reason.contains("403"), "{reason}");
+            }
+            other => panic!("expected SearxngUnreachable, got {other:?}"),
+        }
+        assert_eq!(FORBIDDEN_HITS.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     // --- hostless / relative SearXNG redirect URLs -------------------------
 
     #[test]
@@ -1328,8 +1582,10 @@ pub(crate) mod tests {
     fn searxng_relative_redirect_url_resolves_against_base() {
         // Relative `/go/v1/…` paths resolve against the base origin, even when
         // the base carries a path prefix (the `/searxng` mount used in tests).
-        let out =
-            normalize_searxng_result_url("/go/v1/redirect/?url=x", Some("http://127.0.0.1:8888/searxng"));
+        let out = normalize_searxng_result_url(
+            "/go/v1/redirect/?url=x",
+            Some("http://127.0.0.1:8888/searxng"),
+        );
         assert_eq!(out, "http://127.0.0.1:8888/go/v1/redirect/?url=x");
     }
 
@@ -1340,7 +1596,10 @@ pub(crate) mod tests {
             "http://example.com/go/v1/x",
             "https://example.com/path?q=1#frag",
         ] {
-            assert_eq!(normalize_searxng_result_url(url, Some("http://127.0.0.1:8888")), url);
+            assert_eq!(
+                normalize_searxng_result_url(url, Some("http://127.0.0.1:8888")),
+                url
+            );
         }
         // Empty input stays empty so the caller's emptiness check still drops it.
         assert_eq!(
@@ -1349,7 +1608,8 @@ pub(crate) mod tests {
         );
         // `//host/…` (scheme-relative) is already an absolute-URL shape and is
         // left untouched.
-        let proto_relative = normalize_searxng_result_url("//go/v1/x", Some("http://127.0.0.1:8888"));
+        let proto_relative =
+            normalize_searxng_result_url("//go/v1/x", Some("http://127.0.0.1:8888"));
         assert_eq!(proto_relative, "//go/v1/x");
     }
 
@@ -1853,10 +2113,7 @@ pub(crate) mod tests {
             "fd12:3456::1",
         ];
         for ip in blocked {
-            assert!(
-                is_blocked_ip(ip.parse().unwrap()),
-                "{ip} must be blocked"
-            );
+            assert!(is_blocked_ip(ip.parse().unwrap()), "{ip} must be blocked");
         }
         let allowed = [
             "8.8.8.8",
@@ -1890,8 +2147,7 @@ pub(crate) mod tests {
             // Http error (CI runners without IPv6 can't resolve `[::1]` as a
             // name) — either way the request is refused and never sent.
             assert!(
-                matches!(err, WebError::BlockedHost { .. })
-                    || matches!(err, WebError::Http { .. }),
+                matches!(err, WebError::BlockedHost { .. }) || matches!(err, WebError::Http { .. }),
                 "{url} must be refused before any request is sent, got {err:?}"
             );
         }
@@ -1903,7 +2159,10 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn web_search_still_reaches_loopback_searxng() {
         let base = start(router()).await;
-        assert!(base.starts_with("http://127.0.0.1:"), "mock must be loopback");
+        assert!(
+            base.starts_with("http://127.0.0.1:"),
+            "mock must be loopback"
+        );
         let c = WebClient::with_base_urls(Some(format!("{base}/searxng")), None);
         let out = c.web_search("loopback", None, None, None).await.unwrap();
         assert_eq!(out.provider, "searxng");
