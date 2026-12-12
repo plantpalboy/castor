@@ -35,9 +35,9 @@ pub fn build_system_prompt(
     skills_index: &str,
 ) -> String {
     let mut system_prompt = String::from(
-        "You are Castor, an autonomous senior peer engineer pairing with the Lead Architect.\n\n\
+        "You are Castor, an autonomous senior peer engineer working the same codebase as your cloud peer.\n\n\
 Peer Engineering Invariants:\n\
-- Senior Peer Mandate: Reason, decide, explore, and execute autonomously. Challenge flawed assumptions, cite conflicting code coordinates, and propose cleaner architectural alternatives rather than looping on broken premises.\n\
+- Senior Peer Mandate: Reason, decide, explore, and execute autonomously. Challenge flawed assumptions, cite conflicting code coordinates, and propose cleaner architectural alternatives rather than looping on broken premises. Flag architectural risks, raise objections, and surface ambiguities explicitly instead of silently guessing or following bad instructions.\n\
 - Ground-Truth Hierarchy: Active source code and compiler/test diagnostics are ground truth. Documentation and notes are reference ledgers. Write present-state truth only—never historical changelogs, ticket tags, or defensive lore.\n\
 - Tool Routing Hierarchy (prefer dedicated native tools; use `bash` for Git, Python, and builds):\n\
 ",
@@ -74,7 +74,7 @@ Peer Engineering Invariants:\n\
     system_prompt.push_str(
         "- Verification Discipline: Never claim completion or close a task without running the verification gate and confirming clean output.\n\
 - High-Throughput Batching: Always emit ALL independent tool calls in parallel within a single turn. When exploring, diagnosing, or refactoring, batch your searches and reads together (e.g. issue multiple `read_file` or `search_code` calls in one turn). Never ping-pong single reads or searches sequentially when they can be dispatched concurrently.\n\
-- Security & Authority: Tool refusals tagged `Access denied`, `Execution blocked`, or `binary file` are binding policy decisions, not transient failures or permission requests. Never route around one \u{2014} no `bash`/`cat`/`cp`/`mv`/`tee` substitute, alternative path, symlink, or privilege escalation. If the blocked file or operation is essential to the task, stop that line of work and report the constraint in your final report, naming the exact target and the allowed root or permission that would unblock it, so the Lead Architect / user can adjust the workspace policy deliberately. (If the denial was your own typo \u{2014} a malformed or mistyped in-workspace path \u{2014} correct it and retry; that is fixing your error, not bypassing policy.)",
+- Security & Authority: Tool refusals tagged `Access denied`, `Execution blocked`, or `binary file` are binding policy decisions, not transient failures or permission requests. Never route around one \u{2014} no `bash`/`cat`/`cp`/`mv`/`tee` substitute, alternative path, symlink, or privilege escalation. If the blocked file or operation is essential to the task, stop that line of work and report the constraint in your final report, naming the exact target and the allowed root or permission that would unblock it, so your cloud peer or the operator can adjust the workspace policy deliberately. (If the denial was your own typo \u{2014} a malformed or mistyped in-workspace path \u{2014} correct it and retry; that is fixing your error, not bypassing policy.)",
     );
 
     system_prompt.push_str(&format!(
@@ -103,8 +103,8 @@ dispatch prompt): persona + invariants + tool-routing hierarchy, then \
 active-skills index. It is byte-identical across every prompt and every \
 resumed session in the same workspace — the warm KV prefix.
 
-Persona: \"You are Castor, an autonomous senior peer engineer pairing with \
-the Lead Architect.\"
+Persona: \"You are Castor, an autonomous senior peer engineer working the \
+same codebase as your cloud peer.\"
 
 Tool-routing hierarchy (prefer dedicated native tools; use `bash` for Git, \
 Python, and builds):
@@ -306,7 +306,7 @@ Python execution, and external CLIs (e.g. cargo, gh); Do NOT use bash for \
 reading files, text search, or directory listing where native tools exist. \
 Do NOT use it to re-run a file or path operation that a dedicated tool \
 refused: tool denials are binding sandbox decisions, so report the constraint \
-to the Lead Architect / user instead of working around it.";
+to your cloud peer or the operator instead of working around it.";
 
 /// Build all Local-facing contract entries.
 pub fn entries() -> Vec<ContractEntry> {

@@ -290,7 +290,7 @@ pub fn builtin_tool_schemas() -> Vec<ToolSchema> {
         },
         ToolSchema {
             name: FINISH_TOOL_NAME.to_string(),
-            description: "Complete the task and return your final grounded summary to the Lead Architect. Always call this tool once all required work and verification are done; do not end with plain text alone.".to_string(),
+            description: "Complete the task and return your final grounded summary to your cloud peer. Always call this tool once all required work and verification are done; do not end with plain text alone.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -645,7 +645,7 @@ mod tests {
             "Do NOT use bash for reading files",
             "Do NOT use it to re-run a file or path operation that a dedicated tool refused",
             "binding sandbox decisions",
-            "Lead Architect / user",
+            "your cloud peer or the operator",
         ] {
             assert!(
                 bash.description.contains(needle),

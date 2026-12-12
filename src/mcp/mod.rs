@@ -1003,12 +1003,16 @@ fn status_text(
 ) -> String {
     use crate::task::registry::TaskStatus;
     match rec.status {
-        TaskStatus::Completed | TaskStatus::CompletedWithSalvage => format!(
-            "[task] id={} status={}\n{}",
-            rec.id,
-            rec.status,
-            rec.reason.as_deref().unwrap_or("Task completed.")
-        ),
+        TaskStatus::Completed | TaskStatus::CompletedWithSalvage => {
+            // Prefer the worker's full final report (`output`) over the short
+            // reason line so a >sync-window task never truncates its answer.
+            let body = rec
+                .output
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| rec.reason.as_deref().unwrap_or("Task completed."));
+            format!("[task] id={} status={}\n{}", rec.id, rec.status, body)
+        }
         TaskStatus::Failed | TaskStatus::RejectedDecomposition => format!(
             "[task] id={} status={}\nReason: {}",
             rec.id,
@@ -1180,6 +1184,41 @@ mod tests {
     // Per-dispatch reasoning_effort tier validation — fail fast on values
     // the served template would 400 on, accept the known set (and absence).
     // ------------------------------------------------------------------
+
+    /// A completed task's full final report (`output`) is returned intact
+    /// by `status_text`, taking precedence over the short `reason` line so
+    /// a >sync-window task never truncates its answer.
+    #[test]
+    fn status_text_returns_full_output_for_completed_tasks() {
+        let rec = crate::task::registry::TaskRecord {
+            id: "task_full".into(),
+            status: crate::task::registry::TaskStatus::Completed,
+            reason: Some("short reason".into()),
+            output: Some("the full multi-paragraph final report".into()),
+            prompt: "p".into(),
+            cwd: "/tmp".into(),
+            session_id: "s".into(),
+            pid: None,
+            pid_scope: None,
+            heartbeat: 0,
+            created_at: 0,
+            started_at: None,
+            ended_at: None,
+        };
+        // `status_text` only touches the record for terminal statuses; a
+        // throwaway state dir is never read.
+        let dir = std::env::temp_dir().join("castor_status_text_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = crate::state::StateDir::new(dir);
+        let text = status_text(&state, 18021, &rec);
+        assert!(text.contains("the full multi-paragraph final report"), "got: {text}");
+        assert!(!text.contains("short reason"), "output must win over reason: {text}");
+        // With no `output`, the reason line remains the fallback.
+        let mut no_output = rec.clone();
+        no_output.output = None;
+        let text2 = status_text(&state, 18021, &no_output);
+        assert!(text2.contains("short reason"), "got: {text2}");
+    }
 
     #[test]
     fn validate_reasoning_effort_accepts_known_tiers_and_absence() {
@@ -1933,6 +1972,7 @@ mod tests {
             id: "task_live_1".into(),
             status: crate::task::registry::TaskStatus::Executing,
             reason: None,
+            output: None,
             prompt: "p".into(),
             cwd: "/tmp".into(),
             session_id: session_id.into(),

@@ -448,8 +448,10 @@ async fn cancel_all_handler(State(server): State<StatusServer>) -> Response {
 // ---------------------------------------------------------------------------
 
 /// Build the task-status response JSON (always 200, never masked): the
-/// record's fields plus the computed `elapsed_s`. Shared by the wait
-/// long-poll (terminal records) and the status endpoint.
+/// record's fields plus the computed `elapsed_s`. `output` carries the
+/// worker's full final report so a >sync-window task never loses its
+/// complete response. Shared by the wait long-poll (terminal records) and
+/// the status endpoint.
 fn task_response(rec: &TaskRecord) -> (StatusCode, String) {
     let now = now_ms();
     let elapsed_s = elapsed_seconds(rec, now);
@@ -458,6 +460,7 @@ fn task_response(rec: &TaskRecord) -> (StatusCode, String) {
         "id": rec.id,
         "status": rec.status,
         "reason": rec.reason,
+        "output": rec.output,
         "session_id": rec.session_id,
         "cwd": rec.cwd,
         "elapsed_s": elapsed_s,
@@ -959,6 +962,31 @@ mod tests {
         let s = StateDir::new(guard.path().to_path_buf());
         s.ensure().unwrap();
         (s, guard)
+    }
+
+    /// The wait/status response carries the worker's full final report:
+    /// a completed record's `output` survives into the JSON body verbatim.
+    #[test]
+    fn task_response_carries_full_output() {
+        let rec = crate::task::registry::TaskRecord {
+            id: "t1".into(),
+            status: crate::task::registry::TaskStatus::Completed,
+            reason: Some("short".into()),
+            output: Some("the full multi-paragraph report".into()),
+            prompt: "p".into(),
+            cwd: "/tmp".into(),
+            session_id: "s".into(),
+            pid: None,
+            pid_scope: None,
+            heartbeat: 0,
+            created_at: 0,
+            started_at: None,
+            ended_at: None,
+        };
+        let (_, body) = task_response(&rec);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["output"], serde_json::json!("the full multi-paragraph report"));
+        assert_eq!(v["reason"], serde_json::json!("short"));
     }
 
     /// A dead pid (spawn a child, wait for it to exit).

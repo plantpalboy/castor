@@ -518,6 +518,7 @@ mod tests {
             id: "waiter".into(),
             status: crate::task::registry::TaskStatus::Queued,
             reason: None,
+            output: None,
             prompt: "p".into(),
             cwd: "/tmp".into(),
             session_id: "s".into(),

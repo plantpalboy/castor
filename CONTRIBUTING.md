@@ -95,7 +95,7 @@ The gate runs identically on **Windows 11** and **WSL2 / Linux**. When touching 
 Castor is a high-performance **agent-first harness** in Rust exposed over standard Model Context Protocol (MCP) stdio:
 
 ```
-Lead Architect (cloud: Claude / Gemini / Antigravity)
+Cloud peer (Claude / Gemini / Antigravity: planning & review)
         |  MCP over stdio - 3 consolidated tools
         v
 castor  (Rust MCP server + Castor harness)

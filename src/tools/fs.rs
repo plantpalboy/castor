@@ -1627,7 +1627,7 @@ mod tests {
 
     /// The tool-level refusal (runner → model) is `Error: {SandboxError}`: the
     /// path-escape denial must reach the model carrying the binding directive
-    /// (no-bypass + escalate to the Lead Architect / user), not a bare refusal.
+    /// (no-bypass + escalate to the cloud peer / operator), not a bare refusal.
     #[test]
     fn out_of_tree_denial_reaches_model_with_directive() {
         let (root, _guard) = test_root("directive_tool");
@@ -1640,7 +1640,7 @@ mod tests {
             "binding sandbox policy decision",
             "Do NOT attempt to bypass",
             "report the constraint",
-            "Lead Architect / user",
+            "cloud peer / operator",
         ] {
             assert!(
                 msg.contains(needle),
@@ -1676,7 +1676,7 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("is read-only"), "{msg}");
         assert!(msg.contains("Do NOT attempt to bypass"), "{msg}");
-        assert!(msg.contains("Lead Architect / user"), "{msg}");
+        assert!(msg.contains("cloud peer / operator"), "{msg}");
     }
 
     #[test]

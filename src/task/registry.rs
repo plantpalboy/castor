@@ -73,6 +73,14 @@ pub struct TaskRecord {
     /// Terminal reason (e.g. `"orphaned worker died"`); `None` while active.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The worker's full final report (its last assistant message), persisted
+    /// on every terminal transition. `reason` may be a short status line or an
+    /// error; `output` guarantees the complete response survives for async
+    /// `wait`/`status` readers even when the model wrote outside a structured
+    /// summary field. `None` while active and on records that predate the
+    /// field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
     pub prompt: String,
     pub cwd: String,
     pub session_id: String,
@@ -282,6 +290,7 @@ impl TaskRegistry {
             id: id.clone(),
             status: TaskStatus::Queued,
             reason: None,
+            output: None,
             prompt: prompt_str,
             cwd: cwd_str,
             session_id: session_id_str,
@@ -407,6 +416,62 @@ impl TaskRegistry {
 
         rec.status = new;
         rec.reason = reason;
+        rec.output = None;
+        rec.heartbeat = now;
+        if new == TaskStatus::Executing && rec.started_at.is_none() {
+            rec.started_at = Some(now);
+        }
+        if new.is_terminal() {
+            rec.ended_at = Some(now);
+        }
+        let snapshot = rec.clone();
+        drop(map);
+        self.save_to_disk(&snapshot)?;
+        // Wake any waiters on a terminal transition (per-task broadcast).
+        if new.is_terminal() {
+            let txs = self.inner.terminal_txs.lock().await;
+            if let Some(tx) = txs.get(id) {
+                let _ = tx.send(now);
+            }
+        }
+        Ok(snapshot)
+    }
+
+    /// Terminal transition that also persists the worker's full final report.
+    ///
+    /// `reason` stays the short human-facing status line; `output` carries the
+    /// complete final assistant response so async `wait`/`status` readers
+    /// never lose the full reasoning/report when the model wrote outside a
+    /// structured summary field. Identical terminal-idempotence and wake
+    /// semantics as [`transition`](Self::transition).
+    pub async fn transition_with_output(
+        &self,
+        id: &str,
+        new: TaskStatus,
+        reason: Option<String>,
+        output: Option<String>,
+    ) -> Result<TaskRecord, RegistryError> {
+        let now = now_ms();
+        let mut map = self.inner.tasks.lock().await;
+        if let Ok(raw) = fs::read_to_string(self.task_path(id))
+            && let Ok(rec) = serde_json::from_str::<TaskRecord>(&raw)
+        {
+            map.insert(id.to_string(), rec);
+        }
+        let rec = map
+            .get_mut(id)
+            .ok_or_else(|| RegistryError::NotFound { id: id.to_string() })?;
+
+        if rec.status.is_terminal() {
+            return Err(RegistryError::AlreadyTerminal {
+                id: id.to_string(),
+                status: rec.status,
+            });
+        }
+
+        rec.status = new;
+        rec.reason = reason;
+        rec.output = output;
         rec.heartbeat = now;
         if new == TaskStatus::Executing && rec.started_at.is_none() {
             rec.started_at = Some(now);
@@ -741,6 +806,33 @@ mod tests {
         assert!(from_disk.ended_at.is_some());
     }
 
+    /// The worker's full final report persists through the disk mirror:
+    /// `transition_with_output` stamps `output` alongside `reason`, and a
+    /// fresh read of the record (the path an async waiter takes) returns it
+    /// intact.
+    #[tokio::test]
+    async fn transition_with_output_persists_full_report() {
+        let (state, _guard) = tmp_state();
+        let reg = TaskRegistry::new(&state);
+        let id = reg.create("p", "/tmp", "s").await.unwrap();
+        let report = "full reasoning and report\nwith multiple lines";
+        let rec = reg
+            .transition_with_output(
+                &id,
+                TaskStatus::Completed,
+                Some("short reason".to_string()),
+                Some(report.to_string()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rec.output.as_deref(), Some(report));
+        assert_eq!(rec.reason.as_deref(), Some("short reason"));
+        // A fresh registry read (disk mirror first) returns the full output.
+        let reg2 = TaskRegistry::new(&state);
+        let from_disk = reg2.get(&id).await.unwrap();
+        assert_eq!(from_disk.output.as_deref(), Some(report));
+    }
+
     /// Cancel semantics: a `queued` or `executing` task cancelled by request
     /// must land in terminal `cancelled` with `ended_at` stamped, immediately
     /// visible on the disk mirror (the Trace UI reads disk, not this process's
@@ -906,6 +998,7 @@ mod tests {
                 id: id.clone(),
                 status: TaskStatus::Queued,
                 reason: None,
+                output: None,
                 prompt: "p".into(),
                 cwd: "/tmp".into(),
                 session_id: "sess_foreign_q".into(),
@@ -961,6 +1054,7 @@ mod tests {
                 id: a.clone(),
                 status: TaskStatus::Executing,
                 reason: None,
+                output: None,
                 prompt: "p".into(),
                 cwd: "/tmp".into(),
                 session_id: "a".into(),
@@ -979,6 +1073,7 @@ mod tests {
                 id: b.clone(),
                 status: TaskStatus::Queued,
                 reason: None,
+                output: None,
                 prompt: "p".into(),
                 cwd: "/tmp".into(),
                 session_id: "b".into(),
@@ -997,6 +1092,7 @@ mod tests {
                 id: c.clone(),
                 status: TaskStatus::Queued,
                 reason: None,
+                output: None,
                 prompt: "p".into(),
                 cwd: "/tmp".into(),
                 session_id: "c".into(),
@@ -1015,6 +1111,7 @@ mod tests {
                 id: d.clone(),
                 status: TaskStatus::Executing,
                 reason: None,
+                output: None,
                 prompt: "p".into(),
                 cwd: "/tmp".into(),
                 session_id: "d".into(),
@@ -1033,6 +1130,7 @@ mod tests {
                 id: e.clone(),
                 status: TaskStatus::Completed,
                 reason: None,
+                output: None,
                 prompt: "p".into(),
                 cwd: "/tmp".into(),
                 session_id: "e".into(),
@@ -1105,6 +1203,7 @@ mod tests {
                 id: task_id.clone(),
                 status: TaskStatus::Executing,
                 reason: None,
+                output: None,
                 prompt: "p".into(),
                 cwd: "/tmp".into(),
                 session_id: "grace".into(),
@@ -1131,6 +1230,7 @@ mod tests {
                 id: task_id.clone(),
                 status: TaskStatus::Executing,
                 reason: None,
+                output: None,
                 prompt: "p".into(),
                 cwd: "/tmp".into(),
                 session_id: "grace".into(),

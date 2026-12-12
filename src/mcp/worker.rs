@@ -788,8 +788,22 @@ pub async fn run_job_with_engine(
                 } else {
                     session_res.final_text.clone()
                 };
+            // Persist the worker's full final report alongside the short
+            // reason line: async `wait`/`status` readers get the complete
+            // response even when the model wrote outside a structured
+            // summary field.
+            let output = if session_res.final_text.is_empty() {
+                None
+            } else {
+                Some(session_res.final_text.clone())
+            };
             let _ = registry
-                .transition(&spec.task_id, terminal_status, Some(reason))
+                .transition_with_output(
+                    &spec.task_id,
+                    terminal_status,
+                    Some(reason),
+                    output,
+                )
                 .await;
             // The RAII guard releases the slot on scope exit; sweep any
             // other stale slot this worker left behind.
@@ -1299,7 +1313,7 @@ mod tests {
     /// The standing `Security & Authority` invariant must be present in the
     /// static (low-churn) persona block: it makes tool denials *binding*,
     /// forbids the `bash`/path bypass, and defines the escalation path to the
-    /// Lead Architect / user. This is the normative half of the denial protocol
+    /// cloud peer / operator. This is the normative half of the denial protocol
     /// (the other half is the directive carried by each denial message).
     #[test]
     fn system_prompt_defines_binding_denial_authority() {
@@ -1315,7 +1329,7 @@ mod tests {
             "Never route around",
             "`bash`/`cat`/`cp`/`mv`/`tee`",
             "report the constraint",
-            "Lead Architect / user",
+            "your cloud peer or the operator",
         ] {
             assert!(
                 prompt.contains(needle),

@@ -72,7 +72,7 @@ pub enum SandboxError {
 ///      policy only blocks *destructive* commands, not path reads, so the
 ///      bypass would actually succeed).
 ///   3. Give the *correct* action: stop, and surface the constraint in the
-///      final report to the Lead Architect / user, with the exact target and the
+///      final report to the cloud peer / operator, with the exact target and the
 ///      root/permission that would unblock it.
 ///
 /// Kept as a single source of truth so every sandbox denial carries identical
@@ -86,7 +86,7 @@ This refusal is a binding sandbox policy decision, not a transient failure. \
 Do NOT attempt to bypass it with `bash` (or `cat`/`cp`/`mv`/`tee`), alternative paths, \
 or any other tool. \
 If this file or resource is essential to the task, stop and report the constraint \
-in your final report to the Lead Architect / user, naming the exact target and the \
+in your final report to the cloud peer / operator, naming the exact target and the \
 allowed root or permission that would unblock it.";
 
 // ---------------------------------------------------------------------------

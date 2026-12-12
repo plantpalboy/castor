@@ -2,17 +2,17 @@
 
 Canonical engineering contract for humans and agents working on `usecastor/castor`.
 
-Precedence: `AGENTS.md` > `CLAUDE.md` / `GEMINI.md` > `CONTRIBUTING.md` > `README.md`.
-For the Lead Architect ↔ Coworker delegation protocol, see `CLAUDE.md` / `GEMINI.md` (kept strictly byte-identical; not duplicated here).
+Precedence: `AGENTS.md` > `CONTRIBUTING.md` > `README.md`.
+The peer-to-peer dispatch protocol lives in `src/contracts/cloud.rs` (`LEAD_ARCHITECT_PROTOCOL`) and is rendered by `castor contracts`.
 
 ---
 
 ## 1. Architecture
 
-Castor is a local-first, hardened agent-first harness written in Rust (2024 edition). A cloud Lead Architect calls three MCP tools (`castor_coworker`, `castor_task`, `castor_server`); a local OpenAI-compatible engine performs sandboxed file, shell, AST, and search work.
+Castor is a local-first, hardened agent-first harness written in Rust (2024 edition). A cloud peer calls three MCP tools (`castor_coworker`, `castor_task`, `castor_server`); a local OpenAI-compatible peer engineer performs sandboxed file, shell, AST, and search work on the same codebase. Both sides are peers: the cloud side plans, decomposes, and reviews; the local side executes and is expected to push back on flawed premises, flag architectural risks, and surface ambiguities rather than silently guessing.
 
 ```
-Lead Architect (cloud)
+Cloud peer (planning / review)
     |  MCP over stdio
     v
 castor  (Rust MCP server; :18021 wait/status — GET /task/{id}/wait, GET /task/{id}/status, POST /tasks/cancel_all; :18030 trace)
@@ -96,6 +96,5 @@ File-only keys: `extra_body` (extra top-level JSON merged into chat requests wit
 
 - Rust 2024, 4-space indent, `cargo fmt` and `clippy -D warnings` clean. LF line endings (only `*.bat`/`*.cmd` use CRLF).
 - Present-state docs only; relative or env-driven paths; fail fast without masking errors.
-- `CLAUDE.md` and `GEMINI.md` must stay byte-identical to `cloud::LEAD_ARCHITECT_PROTOCOL` (enforced by `test_persona_contracts_byte_identical` and `castor contracts --check`; re-sync with `castor install --rules`).
 - **Release triple lock:** `Cargo.toml` version, `package.json` version, and git tag `vX.Y.Z` must match exactly. Publish npm via GitHub OIDC (`--provenance`).
 - **Never:** commit `.scratch/` or `*.log`, let tools escape the workspace root, weaken tests, interrupt a running engine during default tests, or bypass the coworker with cloud shell/file tools.
