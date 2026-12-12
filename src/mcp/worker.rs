@@ -408,7 +408,7 @@ pub async fn run_job_with_engine(
             match crate::mcp::dgi::evaluate_configured_model_probe_with_metrics(
                 config,
                 &spec.prompt,
-                &http,
+                http,
             )
             .await
             {

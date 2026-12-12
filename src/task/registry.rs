@@ -142,7 +142,7 @@ pub enum DiskRead {
     /// The file exists but is corrupt/unparseable (with the parse error).
     Corrupt(String),
     /// A healthy, parsed record.
-    Ok(TaskRecord),
+    Ok(Box<TaskRecord>),
 }
 
 /// In-memory task registry with a per-task disk mirror.
@@ -334,7 +334,7 @@ impl TaskRegistry {
             Err(e) => return DiskRead::Corrupt(e.to_string()),
         };
         match serde_json::from_str::<TaskRecord>(&raw) {
-            Ok(rec) => DiskRead::Ok(rec),
+            Ok(rec) => DiskRead::Ok(Box::new(rec)),
             Err(e) => DiskRead::Corrupt(e.to_string()),
         }
     }

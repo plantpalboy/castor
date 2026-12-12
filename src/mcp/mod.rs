@@ -487,7 +487,7 @@ impl CastorMcpServer {
                     if let Ok(Ok(_)) = tokio::time::timeout(sync_dur, child.wait()).await {
                         let rec = registry.get(&task_id).await.or_else(|| {
                             match registry.read_disk(&task_id) {
-                                crate::task::registry::DiskRead::Ok(r) => Some(r),
+                                crate::task::registry::DiskRead::Ok(r) => Some(*r),
                                 _ => None,
                             }
                         });

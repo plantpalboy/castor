@@ -1311,11 +1311,11 @@ pub async fn run_session(
             // so the conversation KV prefix stays byte-stable and cache-hot.
             if max_context > 0 {
                 let used = in_flight_context_tokens(&messages, accounted_msgs, last_prompt_tokens);
-                if let Some(note) = context_budget_note(used, max_context) {
-                    if let Some(last) = messages.last_mut() {
-                        last.content.push('\n');
-                        last.content.push_str(&note);
-                    }
+                if let Some(note) = context_budget_note(used, max_context)
+                    && let Some(last) = messages.last_mut()
+                {
+                    last.content.push('\n');
+                    last.content.push_str(&note);
                 }
             }
 
