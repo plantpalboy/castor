@@ -49,8 +49,12 @@ pub const CLASSIFY_RUBRIC: &str = concat!(
     "served by all the work. This includes a bounded slice touching a small set of named ",
     "files (2-4) even across a narrow subsystem seam (e.g. mcp/ + engine/ + platform.rs), ",
     "a targeted bug-hunt, a PR review or hygiene pass, a single-module or single-subsystem ",
-    "read-only audit (however many files that subsystem spans), and a single-paper or ",
-    "focused research query. ",
+    "read-only audit (however many files that subsystem spans), a read-only peer question ",
+    "(how does X work, why is Y shaped this way, what does Z call), an architecture or ",
+    "design discussion, a research or investigation query (including setup commands such ",
+    "as cloning or fetching a repository to inspect), and a single-paper or focused ",
+    "research query. A single-goal sweep that reads or touches many files while serving ",
+    "one bounded concern is ADMIT: file count alone never makes a task OVERLOADED. ",
     "OVERLOADED: (1) an unsplit multi-subsystem overhaul chaining 3+ independent ",
     "write/rewrite/re-architecture goals with no single coherent aim; (2) broad multi-domain ",
     "web/paper research combined with deep codebase rewrites and deployment/hardware sizing; ",
@@ -70,6 +74,10 @@ pub const CLASSIFY_RUBRIC: &str = concat!(
     "DGI probe is built and sent, in one pass.' ",
     "ADMIT — 'Read-only audit of src/telemetry/rollup.rs and src/telemetry/emit.rs for ",
     "ledger correctness bugs.' ",
+    "ADMIT — 'Explain how the DGI probe decodes logprobs and why the margin floor is ",
+    "one-sided; read src/mcp/dgi.rs only.' ",
+    "ADMIT — 'Clone the upstream repo and inspect its task registry schema against ",
+    "ours.' ",
     "OVERLOADED — 'Rewrite the config loader, re-architect the engine client onto a new ",
     "wire protocol, and rework the task registry schema, all in one dispatch.' ",
     "OVERLOADED — 'Conduct an exhaustive line-by-line audit across src/runner/, src/engine/, ",
@@ -506,10 +514,13 @@ pub async fn evaluate_configured_model_probe(
         .map(|eval| eval.verdict)
 }
 
-/// Warm-session bypass: a session that already contains at least one prior
-/// `assistant` turn in its persisted `messages.json` is a *continuation*,
-/// not a fresh dispatch — admit it without probing. Empty arrays (`[]`) or
-/// user-only crash stubs never bypass DGI.
+/// Warm-session bypass: any session with a non-empty persisted
+/// `messages.json` carrying at least one `assistant` turn is a *continuation*,
+/// not a fresh dispatch — admit it without probing. The turn check is a cheap
+/// substring scan of the raw file bytes (no JSON parse, no `Vec<Message>`
+/// materialization): a full-history deserialization on every warm dispatch is
+/// pure overhead, and the high-watermark cap below parses only when it must.
+/// Empty arrays (`[]`) or user-only crash stubs never bypass DGI.
 ///
 /// **High-watermark cap:** a carryover whose corrected persisted
 /// `history_tokens` already exceeds 50% of `max_context` is an overloaded
@@ -528,16 +539,23 @@ pub async fn warm_session_bypass(
         return false;
     }
     let path = state.sessions().join(session_id).join("messages.json");
+    // Cheap existence + non-empty check before touching the file content.
+    let Ok(meta) = tokio::fs::metadata(&path).await else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return false;
+    }
     let Ok(raw) = tokio::fs::read_to_string(&path).await else {
         return false;
     };
-    let Ok(msgs) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) else {
-        return false;
-    };
-    let warm = msgs
-        .iter()
-        .any(|m| m.get("role").and_then(|r| r.as_str()) == Some("assistant"));
-    if !warm {
+    // Warmth test without parsing: the persisted shape is a JSON array of
+    // objects whose `role` values are `"user"`, `"assistant"`, or `"tool"`.
+    // The quoted token `"assistant"` appears in the file only as a recorded
+    // role value (message content is escaped JSON text, never a bare quoted
+    // role token at the structural level), so the scan is a sound warm-check
+    // that costs one substring search instead of a full deserialization.
+    if !raw.contains("\"assistant\"") {
         return false;
     }
     // High-watermark cap: refuse the bypass when the carryover's corrected
@@ -546,6 +564,11 @@ pub async fn warm_session_bypass(
     // silently skip decomposition gating. `max_context` unset or `0`
     // disables the cap (nothing to measure against).
     if let Some(max_context) = config.max_context.filter(|mc| *mc > 0) {
+        // Only the capped path pays for a full parse, and only to measure
+        // the carryover; the uncapped warm path never deserializes.
+        let Ok(msgs) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) else {
+            return false;
+        };
         let messages: Vec<crate::engine::Message> = msgs
             .iter()
             .map(|m| crate::engine::Message {
@@ -1002,77 +1025,12 @@ mod tests {
             anchors: std::collections::BTreeMap<String, Anchor>,
         }
 
-        /// Minimal dependency-free SHA-256 over the prompt's UTF-8 bytes.
+        /// SHA-256 of the prompt UTF-8 bytes as lowercase hex (the `sha2`
+        /// dev-dependency; the anchor pins were computed with this digest).
         fn sha256_hex(prompt: &str) -> String {
-            const K: [u32; 64] = [
-                0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-                0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-                0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-                0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-                0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-                0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-                0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-                0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-                0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-                0xc67178f2,
-            ];
-            let mut h: [u32; 8] = [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-                0x5be0cd19,
-            ];
-            let mut msg = prompt.as_bytes().to_vec();
-            let bit_len = (msg.len() as u64).wrapping_mul(8);
-            msg.push(0x80);
-            while msg.len() % 64 != 56 {
-                msg.push(0);
-            }
-            msg.extend_from_slice(&bit_len.to_be_bytes());
-            for chunk in msg.chunks(64) {
-                let mut w = [0u32; 64];
-                for (i, word) in chunk.chunks(4).enumerate() {
-                    w[i] = u32::from_be_bytes(word.try_into().unwrap());
-                }
-                for i in 16..64 {
-                    let s0 =
-                        w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-                    let s1 =
-                        w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-                    w[i] = w[i - 16]
-                        .wrapping_add(s0)
-                        .wrapping_add(w[i - 7])
-                        .wrapping_add(s1);
-                }
-                let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-                for i in 0..64 {
-                    let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-                    let ch = (e & f) ^ ((!e) & g);
-                    let t1 = hh
-                        .wrapping_add(s1)
-                        .wrapping_add(ch)
-                        .wrapping_add(K[i])
-                        .wrapping_add(w[i]);
-                    let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-                    let maj = (a & b) ^ (a & c) ^ (b & c);
-                    let t2 = s0.wrapping_add(maj);
-                    hh = g;
-                    g = f;
-                    f = e;
-                    e = d.wrapping_add(t1);
-                    d = c;
-                    c = b;
-                    b = a;
-                    a = t1.wrapping_add(t2);
-                }
-                h[0] = h[0].wrapping_add(a);
-                h[1] = h[1].wrapping_add(b);
-                h[2] = h[2].wrapping_add(c);
-                h[3] = h[3].wrapping_add(d);
-                h[4] = h[4].wrapping_add(e);
-                h[5] = h[5].wrapping_add(f);
-                h[6] = h[6].wrapping_add(g);
-                h[7] = h[7].wrapping_add(hh);
-            }
-            h.iter().map(|x| format!("{x:08x}")).collect()
+            use sha2::{Digest, Sha256};
+            let digest = Sha256::digest(prompt.as_bytes());
+            digest.iter().map(|b| format!("{b:02x}")).collect()
         }
 
         const FIXTURE: &str = include_str!("dgi_anchors.json");

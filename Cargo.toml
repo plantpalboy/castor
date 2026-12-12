@@ -38,6 +38,7 @@ path = "src/main.rs"
 # shipped binary or a downstream consumer.
 [dev-dependencies]
 castor = { path = ".", features = ["castor-test-support"] }
+sha2 = "0.10"
 
 [dependencies]
 # Optional under the `ast` feature (structural AST surgery tools).
