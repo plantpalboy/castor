@@ -523,7 +523,10 @@ pub fn derive_stats(state_dir: &Path, opts: &StatsOptions) -> Stats {
         fs::read_to_string(&cache_path)
             .ok()
             .and_then(|raw| serde_json::from_str::<TelemetryCache>(&raw).ok())
-            .filter(|c| c.version == TELEMETRY_CACHE_VERSION)
+            .filter(|c| {
+                c.version == TELEMETRY_CACHE_VERSION
+                    && c.v2_cutoff == V2_ENGINE_CUTOFF
+            })
             .unwrap_or_default()
     } else {
         TelemetryCache::default()
@@ -542,6 +545,7 @@ pub fn derive_stats(state_dir: &Path, opts: &StatsOptions) -> Stats {
         let telemetry_dir = state_dir.join("telemetry");
         let _ = fs::create_dir_all(&telemetry_dir);
         cache.version = TELEMETRY_CACHE_VERSION;
+        cache.v2_cutoff = V2_ENGINE_CUTOFF.to_string();
         if let Ok(raw) = serde_json::to_string(&cache) {
             let _ = crate::tools::fs::atomic_write(&cache_path, &raw)
                 .map_err(|e| std::io::Error::other(e.to_string()));
@@ -1571,12 +1575,17 @@ fn parse_task_record(path: &Path) -> Option<(String, Option<u64>, Option<u64>)> 
 
 /// Bumped when the cached value shape changes, so stale cache entries are
 /// discarded instead of deserialized into the new shape.
-pub(super) const TELEMETRY_CACHE_VERSION: u32 = 11;
+pub(super) const TELEMETRY_CACHE_VERSION: u32 = 12;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct TelemetryCache {
     #[serde(default)]
     pub(super) version: u32,
+    /// The [`V2_ENGINE_CUTOFF`] this cache was derived under. Session rollups
+    /// fold the cutoff into the certified-cohort headline, so a cache saved
+    /// under a different cutoff is discarded and re-derived.
+    #[serde(default)]
+    pub(super) v2_cutoff: String,
     #[serde(default)]
     pub(super) sessions: BTreeMap<String, CachedSession>,
     #[serde(default)]
@@ -1587,6 +1596,7 @@ impl Default for TelemetryCache {
     fn default() -> Self {
         Self {
             version: TELEMETRY_CACHE_VERSION,
+            v2_cutoff: V2_ENGINE_CUTOFF.to_string(),
             sessions: BTreeMap::new(),
             tasks: BTreeMap::new(),
         }
@@ -2120,6 +2130,53 @@ mod tests {
             s1.total_cache_eligible_prompt_tokens
         );
         assert_eq!(s2.total_tasks_completed, s1.total_tasks_completed);
+
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    /// A cache saved under a different `V2_ENGINE_CUTOFF` is discarded and
+    /// re-derived: the cohort headline folds the cutoff, so a stale cache
+    /// must never carry forward rollups computed under the old cutoff.
+    #[test]
+    fn cache_under_stale_v2_cutoff_is_invalidated() {
+        let (state, _guard) = tmp_state();
+        write(
+            &state.join("sessions/s1/events.jsonl"),
+            concat!(
+                "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-12-12T00:00:00.000Z\",\"metrics\":{\"prompt_tokens\":1000,\"completion_tokens\":100}}\n",
+                "{\"type\":\"final\",\"status\":\"completed\",\"duration_ms\":500,\"timestamp\":\"2026-12-12T00:00:01.000Z\"}\n"
+            ),
+        );
+
+        // Cold derivation populates the cache under the current cutoff.
+        let s1 = derive_stats(&state, &Default::default());
+        let cache_file = state.join("telemetry/.stats_cache.json");
+        assert!(cache_file.exists());
+        let raw = fs::read_to_string(&cache_file).expect("read cache");
+        let mut cache: TelemetryCache = serde_json::from_str(&raw).expect("parse cache");
+        assert_eq!(cache.v2_cutoff, V2_ENGINE_CUTOFF);
+
+        // Same cutoff on disk: the warm derivation serves the cached rollup.
+        let s_warm = derive_stats(&state, &Default::default());
+        assert_eq!(s_warm.total_turns, s1.total_turns);
+
+        // A cache saved under an old cutoff is invalid: the derivation must
+        // re-scan the ledgers and stamp the current cutoff back.
+        cache.v2_cutoff = "2026-01-01T00:00:00.000Z".to_string();
+        fs::write(&cache_file, serde_json::to_string(&cache).unwrap()).expect("write cache");
+        let s_stale = derive_stats(&state, &Default::default());
+        assert_eq!(
+            s_stale.total_turns,
+            s1.total_turns,
+            "the re-derived rollup must still see the session"
+        );
+        let raw_after = fs::read_to_string(&cache_file).expect("read cache");
+        let cache_after: TelemetryCache =
+            serde_json::from_str(&raw_after).expect("parse cache");
+        assert_eq!(
+            cache_after.v2_cutoff, V2_ENGINE_CUTOFF,
+            "the rewritten cache must carry the current cutoff"
+        );
 
         let _ = fs::remove_dir_all(&state);
     }

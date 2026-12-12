@@ -1323,9 +1323,12 @@ async fn seppia_probe_stats(client: &EngineClient, response_id: Option<&str>) ->
     SeppiaEnrich::Stats(last.clone())
 }
 
-/// Probe `GET {base_url}/logs`, scanning lines in reverse for the one
-/// carrying this completion's `response_id`, and parse its exact
-/// `prefilled=` / `generated=` / `prefill_s=` / `decode_s=` fields.
+/// Probe `GET {base_url}/logs` for this completion's exact per-request
+/// timing record. The surface answers with a JSON envelope
+/// `{"logs":[{"seq":…,"time":…,"level":…,"msg":"…"}, …]}`; the
+/// per-request record rides in each entry's `msg`, so the envelope is
+/// unwrapped before the reverse scan. A plain-text surface is tolerated: a
+/// body that is not JSON is scanned line by line.
 async fn seppia_probe_logs(client: &EngineClient, response_id: &str) -> Option<SeppiaTiming> {
     let url = format!(
         "{}/logs",
@@ -1342,49 +1345,77 @@ async fn seppia_probe_logs(client: &EngineClient, response_id: &str) -> Option<S
     if !resp.status().is_success() {
         return None;
     }
-    let text = resp.text().await.ok()?;
-    // Newest line first: the matching request is the most recent one.
-    for line in text.lines().rev() {
-        if !line.contains(response_id) {
+    let body = resp.text().await.ok()?;
+    let messages: Vec<String> = match serde_json::from_str::<Value>(&body) {
+        Ok(v) => v
+            .get("logs")
+            .and_then(Value::as_array)
+            .map(|logs| {
+                logs.iter()
+                    .filter_map(|e| e.get("msg").and_then(Value::as_str))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        Err(_) => body.lines().map(str::to_string).collect(),
+    };
+    // Newest entry first: the matching request is the most recent one.
+    for msg in messages.iter().rev() {
+        if !msg.contains(response_id) {
             continue;
         }
-        let field = |key: &str| -> Option<f64> {
-            let start = line.find(&format!("{key}="))? + key.len() + 1;
-            let rest = &line[start..];
-            let end = rest
-                .find([' ', ',', '\n', '\r'])
-                .unwrap_or(rest.len());
-            rest[..end].trim().parse::<f64>().ok()
-        };
-        let uint_field = |key: &str| -> Option<u64> { field(key).map(|v| v.max(0.0) as u64) };
-        return Some(SeppiaTiming {
-            prompt_tokens: uint_field("prefilled")?,
-            reused_tokens: uint_field("reused").unwrap_or(0),
-            generated_tokens: uint_field("generated")?,
-            prefill_s: field("prefill_s")?,
-            decode_s: field("decode_s")?,
-        });
+        if let Some(t) = seppia_timing_from_log_msg(msg) {
+            return Some(t);
+        }
     }
     None
 }
 
+/// Parse the space-separated `key=value` fields of one Seppia per-request
+/// log record: `request id=… reuse=… reused=… prefilled=… generated=…
+/// prefill_s=… decode_s=…`. `prefilled` is the fresh-token count and `reused` the cached prefix, so
+/// the record's total prompt is their sum. Any missing numeric field yields `None`.
+fn seppia_timing_from_log_msg(msg: &str) -> Option<SeppiaTiming> {
+    let field = |key: &str| -> Option<f64> {
+        let start = msg.find(&format!("{key}="))? + key.len() + 1;
+        let rest = &msg[start..];
+        let end = rest
+            .find([' ', ',', '\n', '\r'])
+            .unwrap_or(rest.len());
+        rest[..end].trim().parse::<f64>().ok()
+    };
+    let uint_field = |key: &str| -> Option<u64> { field(key).map(|v| v.max(0.0) as u64) };
+    let prefilled = uint_field("prefilled")?;
+    let reused = uint_field("reused").unwrap_or(0);
+    Some(SeppiaTiming {
+        prompt_tokens: prefilled.saturating_add(reused),
+        reused_tokens: reused,
+        generated_tokens: uint_field("generated")?,
+        prefill_s: field("prefill_s")?,
+        decode_s: field("decode_s")?,
+    })
+}
+
 /// Merge an exact Seppia timing record into the engine timing block, gated
 /// on exact attribution against the usage counts this completion reported.
+/// Returns whether the record was applied: `false` means the record does not
+/// attribute to this completion (a concurrent request won the slot), so the
+/// caller may retry the probe.
 fn apply_seppia_timing(
     timing: &mut EngineTiming,
     t: &SeppiaTiming,
     prompt_tokens: Option<u64>,
     completion_tokens: Option<u64>,
-) {
+) -> bool {
     if let Some(p) = prompt_tokens
         && t.prompt_tokens != p
     {
-        return;
+        return false;
     }
     if let Some(c) = completion_tokens
         && t.generated_tokens != c
     {
-        return;
+        return false;
     }
     let fresh = t.prompt_tokens.saturating_sub(t.reused_tokens);
     if fresh > 0 && t.prefill_s > 0.0 {
@@ -1396,6 +1427,7 @@ fn apply_seppia_timing(
         timing.decode_ms = Some(t.decode_s * 1000.0);
     }
     timing.source = TimingSource::Seppia;
+    true
 }
 
 /// Enrich a completion's engine timing from Seppia's exact per-request
@@ -1417,23 +1449,42 @@ async fn enrich_engine_timing_seppia(
     if SEPPIA_UNSUPPORTED_BASE_URLS.lock().unwrap().contains(&base) {
         return;
     }
-    match seppia_probe_stats(client, response_id).await {
-        SeppiaEnrich::Stats(last) => {
-            if let Some(t) = seppia_timing_from_value(&last) {
-                apply_seppia_timing(timing, &t, prompt_tokens, completion_tokens);
+    // A completed completion is not committed to `/v1/stats` or `/v1/logs`
+    // the instant `[DONE]` reaches the stream: the first probe can observe
+    // a pre-commit snapshot (stale `last_request`, missing log record). The
+    // check retries with short backoff and returns on the first exact match.
+    const FLUSH_RACE_RETRIES: usize = 3;
+    const FLUSH_RACE_BACKOFF: [Duration; 3] = [
+        Duration::from_millis(15),
+        Duration::from_millis(30),
+        Duration::from_millis(60),
+    ];
+    for (attempt, backoff) in (0..FLUSH_RACE_RETRIES).zip(FLUSH_RACE_BACKOFF) {
+        match seppia_probe_stats(client, response_id).await {
+            SeppiaEnrich::Stats(last) => {
+                if let Some(t) = seppia_timing_from_value(&last)
+                    && apply_seppia_timing(timing, &t, prompt_tokens, completion_tokens)
+                {
+                    return;
+                }
             }
-        }
-        SeppiaEnrich::StatsMismatch => {
-            if let Some(id) = response_id
-                && let Some(t) = seppia_probe_logs(client, id).await
-            {
-                apply_seppia_timing(timing, &t, prompt_tokens, completion_tokens);
+            SeppiaEnrich::StatsMismatch => {
+                if let Some(id) = response_id
+                    && let Some(t) = seppia_probe_logs(client, id).await
+                    && apply_seppia_timing(timing, &t, prompt_tokens, completion_tokens)
+                {
+                    return;
+                }
             }
+            SeppiaEnrich::Unsupported => {
+                SEPPIA_UNSUPPORTED_BASE_URLS.lock().unwrap().insert(base);
+                return;
+            }
+            SeppiaEnrich::Failed => {}
         }
-        SeppiaEnrich::Unsupported => {
-            SEPPIA_UNSUPPORTED_BASE_URLS.lock().unwrap().insert(base);
+        if attempt + 1 < FLUSH_RACE_RETRIES {
+            tokio::time::sleep(backoff).await;
         }
-        SeppiaEnrich::Failed => {}
     }
 }
 
@@ -3401,6 +3452,19 @@ data: [DONE]
         ]
     }
 
+    /// The live `/v1/logs` JSON envelope: `{"logs":[{"seq","time","level",
+    /// "msg"}, ...]}`.
+    fn seppia_logs_envelope(msgs: &[&str]) -> Value {
+        let logs: Vec<Value> = msgs
+            .iter()
+            .enumerate()
+            .map(|(i, msg)| {
+                json!({"seq": i, "time": "00:00:00.000", "level": "info", "msg": msg})
+            })
+            .collect();
+        json!({"logs": logs})
+    }
+
     /// SSE response built from owned, pre-serialized frames.
     fn sse_response_frames(frames: &[String]) -> axum::response::Response {
         let borrowed: Vec<&str> = frames.iter().map(String::as_str).collect();
@@ -3469,7 +3533,7 @@ data: [DONE]
 
     /// A `last_request` whose `response_id` does not attribute to this
     /// completion falls back to `/v1/logs`, keyed on the streamed
-    /// `chatcmpl-*` id, and parses the exact key=value fields.
+    /// `chatcmpl-*` id inside each envelope entry's `msg` field.
     #[tokio::test]
     async fn seppia_stats_mismatch_falls_back_to_logs_by_response_id() {
         let app = Router::new()
@@ -3497,15 +3561,11 @@ data: [DONE]
             .route(
                 "/logs",
                 get(|| async move {
-                    let body = concat!(
-                        "2026-12-11T04:00:00Z INFO request done response_id=chatcmpl-old prefilled=10 generated=10 prefill_s=0.1 decode_s=0.1\n",
-                        "2026-12-11T04:28:00Z INFO request done response_id=chatcmpl-fallback prefilled=1200 reused=1000 generated=100 prefill_s=0.25 decode_s=1.5\n",
-                        "2026-12-11T04:29:00Z INFO unrelated line\n",
-                    );
-                    (
-                        [(axum::http::header::CONTENT_TYPE, "text/plain")],
-                        body,
-                    )
+                    axum::Json(seppia_logs_envelope(&[
+                        "chat id=chatcmpl-old prompt=9 completion=9 finish=length queued_s=0.000 ttft_s=0.1 tok_s=10.0",
+                        "request id=chatcmpl-fallback reuse=extend reused=1000 prefilled=200 generated=100 prefill_s=0.25 decode_s=1.5",
+                        "unrelated line",
+                    ]))
                 }),
             );
         let base = start(app).await;
@@ -3517,6 +3577,153 @@ data: [DONE]
         assert_eq!(eng.prompt_ms, Some(250.0));
         assert_eq!(eng.decode_tokens, Some(100));
         assert_eq!(eng.decode_ms, Some(1500.0));
+    }
+
+    /// Immediately after `[DONE]`, the engine can still have not committed
+    /// the completed request: `/v1/stats` keeps reporting the previous
+    /// request and `/v1/logs` its record is missing. The enrichment must
+    /// retry with short backoff and land on the first attempt where the
+    /// record is visible, instead of dropping to `TimingSource::Unavailable`.
+    #[tokio::test]
+    async fn seppia_post_done_flush_race_retries_until_committed() {
+        let stats_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = stats_calls.clone();
+        let app = Router::new()
+            .route(
+                "/chat/completions",
+                post(|| async move {
+                    sse_response_frames(&seppia_stream_frames("chatcmpl-race"))
+                }),
+            )
+            .route(
+                "/stats",
+                get(move || {
+                    let counter = counter.clone();
+                    async move {
+                        let call = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if call == 0 {
+                            // Pre-commit snapshot: the previous request's slot.
+                            axum::Json(json!({
+                                "last_request": {
+                                    "response_id": "chatcmpl-previous",
+                                    "prompt_tokens": 7,
+                                    "reused_tokens": 0,
+                                    "generated_tokens": 3,
+                                    "prefill_s": 0.01,
+                                    "decode_s": 0.02
+                                }
+                            }))
+                        } else {
+                            // Committed: this completion's exact record.
+                            axum::Json(json!({
+                                "last_request": {
+                                    "response_id": "chatcmpl-race",
+                                    "prompt_tokens": 1200,
+                                    "reused_tokens": 1000,
+                                    "generated_tokens": 100,
+                                    "prefill_s": 0.5,
+                                    "decode_s": 2.0
+                                }
+                            }))
+                        }
+                    }
+                }),
+            );
+        let base = start(app).await;
+        let client = EngineClient::from_config(&test_config(&base)).unwrap();
+        let out = client.chat(&[msg()], &[], true, None).await.unwrap();
+        let eng = &out.metrics.engine;
+        assert_eq!(eng.source, TimingSource::Seppia);
+        assert_eq!(eng.prompt_tokens, Some(200));
+        assert_eq!(eng.prompt_ms, Some(500.0));
+        assert_eq!(eng.decode_tokens, Some(100));
+        assert_eq!(eng.decode_ms, Some(2000.0));
+        assert!(
+            stats_calls.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "the flush race must force at least a second /stats probe"
+        );
+    }
+
+    /// A 100%-KV-cached turn (`reused == prompt`, zero fresh tokens) records
+    /// its exact decode timing under `TimingSource::Seppia`; only the prefill
+    /// pair stays empty because there is nothing to prefill.
+    #[tokio::test]
+    async fn seppia_fully_cached_turn_records_decode_timing() {
+        let app = Router::new()
+            .route(
+                "/chat/completions",
+                post(|| async move {
+                    sse_response_frames(&seppia_stream_frames("chatcmpl-cached"))
+                }),
+            )
+            .route(
+                "/stats",
+                get(|| async move {
+                    axum::Json(json!({
+                        "last_request": {
+                            "response_id": "chatcmpl-cached",
+                            "prompt_tokens": 1200,
+                            "reused_tokens": 1200,
+                            "generated_tokens": 100,
+                            "prefill_s": 0.0,
+                            "decode_s": 1.25
+                        }
+                    }))
+                }),
+            );
+        let base = start(app).await;
+        let client = EngineClient::from_config(&test_config(&base)).unwrap();
+        let out = client.chat(&[msg()], &[], true, None).await.unwrap();
+        let eng = &out.metrics.engine;
+        assert_eq!(eng.source, TimingSource::Seppia);
+        assert_eq!(eng.prompt_ms, None, "fresh == 0 leaves no prefill pair");
+        assert_eq!(eng.decode_tokens, Some(100));
+        assert_eq!(eng.decode_ms, Some(1250.0));
+    }
+
+    /// The live `/v1/logs` body is a JSON envelope; entry `msg` fields carry
+    /// the exact key=value record. Unit-check the envelope parse and the
+    /// fully-cached log record directly.
+    #[test]
+    fn seppia_log_envelope_parses_msg_records() {
+        let envelope = json!({
+            "logs": [
+                {"seq": 33961, "time": "20:00:37.287", "level": "info",
+                 "msg": "chat id=chatcmpl-a prompt=95820 completion=476 finish=tool_calls queued_s=0.000 ttft_s=0.225 tok_s=242.6"},
+                {"seq": 33962, "time": "20:00:37.287", "level": "info",
+                 "msg": "request id=chatcmpl-a reuse=parked reused=94931 prefilled=889 generated=476 prefill_s=0.225 decode_s=1.958"}
+            ]
+        });
+        let body = serde_json::to_string(&envelope).unwrap();
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        let messages: Vec<String> = parsed
+            .get("logs")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(|e| e.get("msg").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(messages.len(), 2);
+        let t = seppia_timing_from_log_msg(&messages[1]).expect("request record parses");
+        // `prefilled` + `reused` is the record's total prompt, matching the
+        // sibling `chat` line's `prompt=95820`.
+        assert_eq!(t.prompt_tokens, 889 + 94931);
+        assert_eq!(t.reused_tokens, 94931);
+        assert_eq!(t.generated_tokens, 476);
+        assert!((t.prefill_s - 0.225).abs() < 1e-9);
+        assert!((t.decode_s - 1.958).abs() < 1e-9);
+
+        // A fully-cached log record: zero fresh tokens still yields exact
+        // decode timing.
+        let cached = seppia_timing_from_log_msg(
+            "request id=chatcmpl-b reuse=extend reused=5000 prefilled=0 generated=120 prefill_s=0.0 decode_s=0.9",
+        )
+        .expect("cached record parses");
+        assert_eq!(cached.prompt_tokens, 5000);
+        assert_eq!(cached.reused_tokens, 5000);
+        assert_eq!(cached.generated_tokens, 120);
+        assert!((cached.decode_s - 0.9).abs() < 1e-9);
     }
 
     /// A 404 from `/stats` is memoized per `base_url`: the probe runs once
