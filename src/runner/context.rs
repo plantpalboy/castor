@@ -124,8 +124,8 @@ pub(crate) fn approx_tokens(text: &str) -> usize {
 }
 
 /// Conservative token accounting for message content: the same chars/3
-/// sizing [`uncounted_tail_tokens`] uses for code/JSON (tokenizes closer to
-/// ~3 chars/token than the historical chars/4).
+/// sizing [`uncounted_tail_tokens`] uses for code/JSON (content tokenizes
+/// closer to ~3 chars/token than chars/4).
 fn message_content_tokens(text: &str) -> usize {
     text.chars().count().div_ceil(3)
 }
@@ -149,16 +149,16 @@ fn tool_calls_tokens(tool_calls: &[ToolCall]) -> usize {
 /// `history_tokens` deliberately *includes* this baseline (the system prompt
 /// is not persisted in `messages.json`) so a resumed/carryover history is
 /// measured the way the engine actually counts it — a multi-KB system prompt
-/// plus schemas is hundreds of tokens the old chars/4 content-only count
-/// silently dropped, letting the 6.7x-undercounted history sail past the
-/// Tier-1 mask watermark when Strata 404s `/tokenize`.
+/// plus schemas is hundreds of tokens a content-only chars/4 count would
+/// drop, letting an undercounted history sail past the Tier-1 mask watermark
+/// when the engine does not serve `/tokenize`.
 pub const PROMPT_BASELINE_TOKENS: usize = 512;
 
 /// Corrected whole-history token estimate: message content + assistant
 /// `tool_calls` (names, arguments, framing) + the system-prompt/tool-schema
 /// baseline ([`PROMPT_BASELINE_TOKENS`]). This is the number the resume
 /// watermark, the DGI warm-session high-watermark, and the `observation_mask`
-/// telemetry all consume — never the old content-only chars/4 undercount.
+/// telemetry all consume — never a content-only chars/4 undercount.
 pub(crate) fn history_tokens(messages: &[Message]) -> usize {
     let content: usize = messages
         .iter()
@@ -672,10 +672,10 @@ mod tests {
         }
     }
 
-    /// The corrected `history_tokens` counts assistant `tool_calls`
-    /// (names + arguments + framing) and the system-prompt/tool-schema
-    /// baseline — not just content chars/4 — so a history heavy on
-    /// `write_file` arguments is measured the way the engine counts it.
+    /// `history_tokens` counts assistant `tool_calls` (names + arguments +
+    /// framing) and the system-prompt/tool-schema baseline — not just content
+    /// chars/4 — so a history heavy on `write_file` arguments is measured the
+    /// way the engine counts it.
     #[test]
     fn history_tokens_counts_tool_calls_and_baseline() {
         let content_only: Vec<Message> = vec![
@@ -703,7 +703,7 @@ mod tests {
         // and tool schemas are always on the wire).
         assert_eq!(history_tokens(&[]), PROMPT_BASELINE_TOKENS);
 
-        // The count is materially larger than the old content-only chars/4
+        // The count is materially larger than a content-only chars/4
         // undercount for the same history (the 6.7x regression guard).
         let old_style_chars4: usize = with_tool_calls
             .iter()
@@ -1016,9 +1016,8 @@ mod tests {
 
     #[test]
     fn watermark_helpers_match_85_85_90_percent() {
-        // RED (audit fix #4): the Tier-1 mask watermark must sit at 85% —
-        // the 60% trigger fired at ~155K on 262K contexts and nuked the KV
-        // prefix 9 times across the v2-* trace corpus.
+        // The Tier-1 mask watermark sits at 85%: a lower trigger fires
+        // mid-context on large windows and needlessly nukes the KV prefix.
         assert_eq!(mask_watermark_tokens(1_000), 850);
         assert_eq!(compaction_watermark_tokens(1_000), 850);
         assert_eq!(in_flight_ceiling_tokens(1_000), 900);

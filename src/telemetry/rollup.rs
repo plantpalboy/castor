@@ -1558,8 +1558,8 @@ fn parse_task_record(path: &Path) -> Option<(String, Option<u64>, Option<u64>)> 
     Some((status, ts, exec))
 }
 
-/// Bumped when the cached value shape changes (v7 excludes cancelled zombie tasks
-/// from `total_execution_ms`).
+/// Bumped when the cached value shape changes, so stale cache entries are
+/// discarded instead of deserialized into the new shape.
 pub(super) const TELEMETRY_CACHE_VERSION: u32 = 11;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

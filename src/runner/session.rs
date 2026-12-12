@@ -349,7 +349,7 @@ fn record_verification_state(
 
 /// Pure decision: does this `bash` tool call run the dispatch-supplied
 /// `test_command`? With no `test_command` configured, any `bash` call counts
-/// (the historical latch semantics). With one configured, the call's parsed
+/// (the latch applies to any `bash` call). With one configured, the call's parsed
 /// JSON `command` argument must *contain* the exact command string; a
 /// different shell invocation does not verify.
 fn bash_runs_test_command(tc: &ToolCall, test_command: Option<&str>) -> bool {
@@ -490,7 +490,7 @@ async fn chat_turn_with_sse_retry(
                 max_tokens,
                 max_turn_reasoning_tokens: Some(wd_max_reasoning),
             };
-            // Audit fix (Step 10a): the retry runs under the same
+            // The retry runs under the same
             // wall-clock ceiling as the primary call. A bare await here let a
             // stalled retry freeze the session forever even when
             // `turn_timeout_secs` was configured.
@@ -662,7 +662,7 @@ pub async fn run_session(
     let mut verification_nudge_sent = false;
     // The dispatch-supplied verification command (from `test_command`): when
     // set, only a `bash` call running this exact command disarms the latch
-    // and the nudges name it explicitly. `None` preserves the historical
+    // and the nudges name it explicitly. `None` preserves the
     // any-`bash`-counts semantics.
     let test_command = options
         .and_then(|o| o.test_command.as_deref())
@@ -744,7 +744,7 @@ pub async fn run_session(
                     // that tripped the watermark — the real engine
                     // `usage.prompt_tokens` when Strata serves it, else the
                     // corrected `history_tokens` (tool_calls + baseline) —
-                    // instead of the old undercounted chars/4 value.
+                    // instead of a content-only chars/4 value.
                     let pre_mask_tokens = last_prompt_tokens
                         .unwrap_or_else(|| crate::runner::context::history_tokens(&messages));
                     tracing::info!(

@@ -1,9 +1,10 @@
-//! Adversarial test suite for 3-Phase Tool Batching and Heuristics Elimination.
+//! Adversarial test suite for 3-Phase Tool Batching.
 //!
 //! Validates:
 //! 1. 3-Phase concurrency & barrier ordering (Phase 1 concurrent reads, Phase 2 writes, Phase 3 bash barrier).
 //! 2. Deterministic index-sorted result ordering (prefix cache preservation).
-//! 3. Absence of announcement regex stalls (elimination of `is_announced_intent` and English prompt nudges).
+//! 3. No announcement-phrase regex stalls: assistant text is never pattern-matched
+//!    against conversational phrasing, and no English prompt nudges are injected.
 //! 4. Consolidated turn advisories (at most ONCE at turn end when code is modified without bash, ZERO when bash is present).
 
 use async_trait::async_trait;
@@ -431,7 +432,7 @@ async fn adversarial_no_announcement_regex_stalls() {
     let state = tmp_state();
     let logger = EventLogger::new(&state, "test_no_regex_stalls");
 
-    // Announcement phrase that triggers the legacy `is_announced_intent`:
+    // A conversational announcement phrase — must never stall the engine:
     let announcement_text = "I will now inspect the project files and run verification tests.";
 
     let engine = ScriptedEngine::new(vec![comp(announcement_text, vec![])]);

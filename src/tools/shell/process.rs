@@ -23,7 +23,7 @@ const POST_KILL_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 /// Bounded grace period for the pipe-reader drain after a command exits
 /// normally with code 0. A backgrounded grandchild that inherited the piped
 /// stdout/stderr can keep both pipes open indefinitely; without this bound the
-/// join on the reader tasks would hang the tool call forever (issue #32). The
+/// join on the reader tasks would hang the tool call forever. The
 /// process tree is already terminated at this point, so the pipes close on
 /// their own once any straggler descendants die; only genuinely stuck readers
 /// are aborted, and the abort is reported in the output.
@@ -457,7 +457,7 @@ pub async fn execute(cmd: &str, cwd: &Path, timeout: Duration) -> Result<ShellOu
         .raw_handle()
         .and_then(crate::platform::ProcessJob::attach);
     let pid = child.id().unwrap_or(0);
-    // Issue #32 hardening: the Job Object carries `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`,
+    // The Job Object carries `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`,
     // so closing this handle terminates the ENTIRE process tree — including any
     // `setsid`-escaped or pipe-holding grandchild — even when the direct child
     // already exited normally. `_job` is passed mutably into
@@ -508,7 +508,7 @@ pub async fn execute(cmd: &str, cwd: &Path, timeout: Duration) -> Result<ShellOu
             // grandchildren) is killed by the kernel and the pipes close on
             // their own. The drain is then bounded by `NORMAL_EXIT_DRAIN_GRACE`;
             // a reader still stuck after the grace window is aborted and the
-            // abort is reported concisely (issue #32).
+            // abort is reported concisely.
             #[cfg(windows)]
             terminate_process_tree(&mut child, &mut _job, pid).await;
             #[cfg(not(windows))]
@@ -548,7 +548,7 @@ pub async fn execute(cmd: &str, cwd: &Path, timeout: Duration) -> Result<ShellOu
         None => {
             // Timeout: kill the ENTIRE process tree (process group on POSIX,
             // Job Object on Windows) so detached / session-escaped children
-            // cannot outlive the call (issue #32).
+            // cannot outlive the call.
             #[cfg(windows)]
             terminate_process_tree(&mut child, &mut _job, pid).await;
             #[cfg(not(windows))]
@@ -588,7 +588,7 @@ pub async fn execute(cmd: &str, cwd: &Path, timeout: Duration) -> Result<ShellOu
     })
 }
 
-/// Terminate the spawned child's ENTIRE process tree (issue #32).
+/// Terminate the spawned child's ENTIRE process tree.
 ///
 /// * POSIX: `killpg(SIGKILL)` on the child's process group (the child was
 ///   spawned with `process_group(0)`, so it leads the group) reaps every

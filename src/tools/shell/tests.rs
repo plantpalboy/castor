@@ -1106,17 +1106,17 @@ mod utf8_regression {
 }
 
 // ---------------------------------------------------------------------------
-// GitHub issue #32 regression tests: orphaned grandchildren holding pipes,
+// Orphaned-grandchild regression tests: grandchildren holding pipes,
 // detached-process timeout escapes, and scanner refusal of session-escape
 // utilities (nohup / setsid / disown).
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod issue32_tests {
+mod orphaned_grandchild_tests {
     use super::*;
 
     fn tmp_dir(tag: &str) -> (PathBuf, crate::platform::TempDirGuard) {
-        let guard = crate::platform::TempDirGuard::new(&format!("castor_shell_issue32_{tag}"));
+        let guard = crate::platform::TempDirGuard::new(&format!("castor_shell_orphan_gc_{tag}"));
         (guard.path().to_path_buf(), guard)
     }
 
@@ -1144,7 +1144,7 @@ mod issue32_tests {
         )
         .await
         .expect(
-            "run_async must return promptly when a grandchild holds the pipes open (issue #32)",
+            "run_async must return promptly when a grandchild holds the pipes open",
         );
         let out = res.unwrap();
         assert_eq!(out.exit_code, 0);
@@ -1225,7 +1225,7 @@ mod issue32_tests {
             "x=$(setsid sleep 5); echo done",
             "sudo nohup echo x",
             "env FOO=1 disown",
-            // Path-qualified spellings (adversarial audit, Step 10a): the
+            // Path-qualified spellings: the
             // command name resolves through PATH, so an absolute or relative
             // path to the detachment utility is an equally valid command
             // position and must not slip past the bare-name ban.

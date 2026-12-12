@@ -12,7 +12,7 @@ use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
-/// The default OpenAI-compatible engine endpoint for the local N=1 era.
+/// The default OpenAI-compatible engine endpoint.
 const DEFAULT_BASE_URL: &str = "http://127.0.0.1:18020/v1";
 /// The default out-of-the-box concurrency (`N=1`).
 const DEFAULT_MAX_CONCURRENT_TASKS: u32 = 1;
@@ -93,8 +93,7 @@ pub struct Config {
     /// Default `0.0` — empirically calibrated against the live Strata probe
     /// (`evals/dgi/calibration_results.json`): every ADMIT-class dispatch
     /// scores strictly below -2 log-odds and every anchor clears the threshold
-    /// at 0.0, while the old `0.75` hysteresis band only cost recall (false
-    /// negatives on genuine monoliths) with zero false-reject benefit.
+    /// at 0.0.
     /// Env: `CASTOR_DGI_REJECT_MARGIN`.
     pub dgi_reject_margin: f64,
     /// DGI warm-session bypass: skip the probe for continuations that already
@@ -504,8 +503,8 @@ pub fn load_with(get_env: impl Fn(&str) -> Option<String>) -> Result<LoadedConfi
     );
     let (max_context, src_max_context) =
         pick_opt_u32(env_max_context, file.and_then(|f| f.max_context));
-    // Concurrency defaults to `N=1` for the local era; `max_context` is
-    // deliberately left `None` to delegate to dynamic engine discovery.
+    // Concurrency defaults to 1; `max_context` is deliberately left `None`
+    // to delegate to dynamic engine discovery.
     let (max_concurrent_tasks, src_max_concurrent_tasks) = pick_u32(
         env_max_concurrent,
         file.and_then(|f| f.max_concurrent_tasks),
@@ -1673,8 +1672,8 @@ mod tests {
 
     #[test]
     fn v2_defaults_for_local_era() {
-        // The out-of-the-box config (no file, no env) is the local N=1
-        // baseline: concurrency 1, the default `base_url`, engine/model/context
+        // The out-of-the-box config (no file, no env): concurrency 1, the
+        // default `base_url`, engine/model/context
         // left to dynamic discovery, and `launch_command` / `stop_command`
         // unset (Castor connects to an already-running server; it never
         // invents a fallback launcher).

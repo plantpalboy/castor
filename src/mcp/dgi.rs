@@ -982,8 +982,7 @@ mod tests {
     /// genuine multi-subsystem monoliths (must be REJECTed). This test asserts
     /// fixture *integrity* only — it parses the file, checks the label
     /// taxonomy, confirms the 12/12 split, and verifies each prompt's SHA-256
-    /// digest matches the recorded pin (immune to the brittle character-length
-    /// drift of the old `expected_len` scheme).
+    /// digest matches the recorded pin (immune to character-length drift).
     #[test]
     fn dgi_anchors_fixture_integrity() {
         #[derive(serde::Deserialize)]

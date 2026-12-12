@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 
 /// One recorded engine call: the message history, the tool schemas, and
 /// the stream flag (the flag lets tests verify the salvage call runs
-/// non-streaming, i.e. the low-effort extraction).
+/// streaming like every other dispatch).
 #[derive(Default, Clone)]
 struct RecordedCall {
     messages: Vec<Message>,
@@ -711,7 +711,7 @@ async fn reasoning_ceiling_salvage_preserves_history_and_writes_report() {
     // calls: 0=turn1(tool), 1=turn2(tool), 2=ceiling turn, 3=salvage.
     let salvage_call = &calls[3];
     // (3) The salvage call has full tools enabled and runs streaming.
-    //     Issue #37: salvage streams like a normal dispatch — never blocks on
+    //     Salvage streams like a normal dispatch — never blocks on
     //     a non-streaming request, and never downgrades `reasoning_effort`
     //     (that would invalidate the KV-cache prefix).
     assert_eq!(
@@ -721,7 +721,7 @@ async fn reasoning_ceiling_salvage_preserves_history_and_writes_report() {
     );
     assert!(
         salvage_call.stream,
-        "salvage must run streaming (Issue #37: never a blocking non-stream request)"
+        "salvage must run streaming (never a blocking non-stream request)"
     );
     // The normal loop turns ran streaming (consistency).
     assert!(calls[0].stream, "turn 1 must be streaming");
@@ -2317,8 +2317,8 @@ async fn tier1_observation_masking_at_85_percent_keeps_running_without_ceiling()
     let state_root = state.root().to_path_buf();
     let logger = logger_for(&state);
 
-    // max_context = 2_000 -> mask watermark 1_700 (85%, audit fix #4: was
-    // 1_200 at 60%), compaction watermark 1_700, ceiling 1_800.
+    // max_context = 2_000 -> mask watermark 1_700 (85%), compaction
+    // watermark 1_700, ceiling 1_800.
     // Turn 1 produces a large (~5,500-byte, below the 8,192-byte spill
     // threshold) read_file output (~1,840 tokens). Turns 2-5 add small tails;
     // Turn 5 reports prompt_tokens = 1_900 (>= 1_800 ceiling). At the top of
@@ -2405,11 +2405,10 @@ async fn tier1_observation_masking_at_85_percent_keeps_running_without_ceiling()
     let _ = std::fs::remove_dir_all(&state_root);
 }
 
-/// RED (audit fix #4 regression): at 65%-80% context usage the destructive
-/// Tier-1 observation mask must NOT fire. The v2-* trace corpus showed the
-/// old 60% trigger nuking the KV prefix at ~155K on 262K contexts (9 events,
-/// each a 13-17s reprefill). 80% of 2_000 = 1_600 tokens: above the old
-/// 1_200 watermark, below the new 1_700 watermark — no mask, no compaction.
+/// At 65%-80% context usage the destructive Tier-1 observation mask must
+/// NOT fire: a too-low trigger nukes the KV prefix mid-context, forcing
+/// expensive reprefills. 80% of 2_000 = 1_600 tokens: above the 1_700
+/// mask watermark — no mask, no compaction.
 #[tokio::test]
 async fn tier1_observation_mask_does_not_fire_between_65_and_80_percent() {
     let (state, _guard) = tmp_state();
@@ -2623,7 +2622,7 @@ async fn tier2_in_flight_compaction_at_85_percent_runs_up_to_twice_and_continues
     let _ = std::fs::remove_dir_all(&state_root);
 }
 
-/// Regression (adversarial audit, Step 10a): the transient-SSE retry in
+/// Invariant: the transient-SSE retry in
 /// `chat_turn_with_sse_retry` must run under the same wall-clock ceiling as
 /// the primary call. Before the fix the retry was a bare
 /// `engine.chat_with_options(...).await?` with no timeout: when the retry

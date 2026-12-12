@@ -560,7 +560,7 @@ mod tests {
         let _ = fs::remove_dir_all(state.root());
     }
 
-    /// Adversarial audit (Step 10a): a release must never unlink a slot file
+    /// Invariant: a release must never unlink a slot file
     /// owned by a *different* slot instance of the same tenant pid. PIDs are
     /// reused on every OS; a stale guard from a crashed/restarted worker whose
     /// pid now matches the new owner must not delete the live owner's claim.

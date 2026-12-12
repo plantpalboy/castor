@@ -488,14 +488,9 @@ impl EngineLifecycle {
             // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP: no console window
             // and a detached process group the tree can be signalled by.
             c.creation_flags(0x0800_0200);
-            // The spawned tree must never inherit this process's std handles:
-            // when the caller piped stdout/stderr (e.g. `cargo test`'s harness
-            // or a shell pipe), those pipe write-ends are inheritable by
-            // default, and `CreateProcessW(bInheritHandles = TRUE)` would leak
-            // them into the detached engine — keeping the caller's pipes open
-            // after this process exits so its output is never observed as EOF.
-            // Clearing `HANDLE_FLAG_INHERIT` on the std handles severs that
-            // leak; the child's explicit redirects above stay inheritable.
+            // Sever std-handle inheritance before spawning (see
+            // `crate::platform::clear_std_handle_inherit`); the child's
+            // explicit redirects above stay inheritable.
             crate::platform::clear_std_handle_inherit();
         }
         #[cfg(unix)]

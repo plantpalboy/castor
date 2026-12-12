@@ -88,6 +88,95 @@ mod tests {
         }
     }
 
+    /// Comment-hygiene gate: every comment line under `src/` and `tests/`
+    /// must state present-state facts. Ticket/audit tags, stale-work markers,
+    /// and the retired brand word are banned so drift cannot regress. The
+    /// banned patterns are assembled from fragments at runtime and this
+    /// function's own body is skipped, so the gate never matches itself.
+    #[test]
+    fn comments_carry_no_drift_markers() {
+        const HASH: char = '#';
+        fn join(parts: &[&str]) -> String {
+            parts.join("")
+        }
+        let banned: Vec<String> = [
+            join(&["micro", "kernel"]),
+            join(&["Issue", " ", &HASH.to_string()]),
+            join(&["issue", " ", &HASH.to_string()]),
+            join(&["Audit", " ", "fix"]),
+            join(&["Step", " ", "10a"]),
+            join(&["adversarial", " ", "audit"]),
+            join(&["old", " ", "behavior"]),
+            join(&["TO", "DO:"]),
+            join(&["FIX", "ME:"]),
+            join(&["HA", "CK:"]),
+        ]
+        .into_iter()
+        .map(|p| p.to_lowercase())
+        .collect();
+        const GATE_FN: &str = "comments_carry_no_drift_markers";
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut violations: Vec<String> = Vec::new();
+        let mut stack = vec![root.join("src"), root.join("tests")];
+        while let Some(d) = stack.pop() {
+            for entry in std::fs::read_dir(&d)
+                .unwrap_or_else(|e| panic!("cannot read {}: {e}", d.display()))
+            {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|x| x != "rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path)
+                    .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+                let lines: Vec<&str> = text.lines().collect();
+                // Locate the gate function body so its own source is exempt.
+                let gate_start = lines
+                    .iter()
+                    .position(|l| l.contains(GATE_FN) && l.contains("fn "))
+                    .unwrap_or(usize::MAX);
+                let gate_end = lines[gate_start.min(lines.len().saturating_sub(1))..]
+                    .iter()
+                    .position(|l| l.trim() == "}")
+                    .map(|p| gate_start + p)
+                    .unwrap_or(usize::MAX);
+                for (i, line) in lines.iter().enumerate() {
+                    if i >= gate_start && i <= gate_end {
+                        continue;
+                    }
+                    let trimmed = line.trim_start();
+                    let is_comment = trimmed.starts_with("//")
+                        || trimmed.starts_with("/*")
+                        || trimmed.starts_with('*');
+                    if !is_comment {
+                        continue;
+                    }
+                    let lower = line.to_lowercase();
+                    for pat in &banned {
+                        if lower.contains(pat.as_str()) {
+                            violations.push(format!(
+                                "{}:{}: '{}' in '{}'",
+                                path.strip_prefix(root).unwrap_or(&path).display(),
+                                i + 1,
+                                pat,
+                                line.trim()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "comment hygiene violations (present-state comments only):\n{}",
+            violations.join("\n")
+        );
+    }
+
     #[test]
     fn bound_constants_match_live_values() {
         let entries = all_contracts();

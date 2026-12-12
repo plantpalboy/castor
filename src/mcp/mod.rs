@@ -452,14 +452,9 @@ impl CastorMcpServer {
             // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP: no console window
             // and a detached process group.
             cmd.creation_flags(0x0800_0200);
-            // Sever std-handle inheritance BEFORE spawning: `std::process`
-            // uses `CreateProcessW(bInheritHandles = TRUE)`, and this
-            // process's std handles are inheritable by default. When the MCP
-            // server (or a `cargo test` harness) runs with piped stdout, an
-            // inheriting detached worker would hold the pipe write-end open
-            // after the spawner exits, so upstream readers never see EOF and
-            // block forever (`cargo test | tail` hang). The child's explicit
-            // NUL/log-file redirects above are unaffected.
+            // Sever std-handle inheritance before spawning (see
+            // `crate::platform::clear_std_handle_inherit`); the child's
+            // explicit NUL/log-file redirects above are unaffected.
             crate::platform::clear_std_handle_inherit();
         }
 
@@ -1108,7 +1103,7 @@ pub fn format_live_turn_status(
                     .and_then(|v| v.as_f64())
                     .filter(|v| v.is_finite() && *v >= 0.0)
                 {
-                    // Audit fix #3: the ledger writer emits fractional f64
+                    // The ledger writer emits fractional f64
                     // (e.g. 916.5416); `as_u64()` returns None for non-integral
                     // floats, which made live status print `ttft_ms=-` on every
                     // real turn. Accept both int and float shapes.

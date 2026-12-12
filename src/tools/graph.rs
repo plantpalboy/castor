@@ -118,9 +118,8 @@ impl CodePropertyGraph {
         self.rev_adj.resize_with(new_total, Vec::new);
         self.nodes.extend(file_symbols);
 
-        // Record each symbol in the name table at its absolute index. A
-        // positional enumerate (not an `iter().position()` scan) keeps this
-        // O(n) per file instead of O(n^2).
+        // Record each symbol in the name table at its absolute index. The
+        // positional enumerate keeps this O(n) per file instead of O(n^2).
         for (offset, sym) in self.nodes[start_idx..].iter().enumerate() {
             let idx = start_idx + offset;
             self.name_to_nodes
@@ -140,8 +139,7 @@ impl CodePropertyGraph {
     ///
     /// `content.lines()` is split exactly once per file (the caller supplies it)
     /// rather than once per symbol, and each symbol's body is located by a
-    /// positional offset (`start_idx + offset`) rather than an `iter().position()`
-    /// scan.
+    /// positional offset (`start_idx + offset`).
     ///
     /// In [`build_from_workspace`] this runs *after* every file has been
     /// indexed, so a symbol in file A correctly links to a symbol defined in a

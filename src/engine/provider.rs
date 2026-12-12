@@ -1295,7 +1295,7 @@ fn assemble(
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
             {
-                // Audit fix #1: engines like Strata stream real `reasoning_content`
+                // Engines like Strata stream real `reasoning_content`
                 // deltas yet report a placeholder `reasoning_tokens: 1` in usage.
                 // Never let a parsed value below the streamed char estimate win:
                 // take the max of both (the /3 divisor matches
@@ -1324,7 +1324,7 @@ fn assemble(
             }
         }
     };
-    // Audit fix #2: report true decode velocity, not the TTFT-diluted
+    // Report true decode velocity, not the TTFT-diluted
     // whole-request rate. Prefer engine-measured decode timing when present;
     // otherwise fall back to client-side (total - ttft), floored at 1 ms.
     let decode_window_ms = match (engine_timing.decode_tokens, engine_timing.decode_ms) {
@@ -1539,7 +1539,7 @@ mod tests {
         assert_eq!(out.metrics.completion_tokens, Some(5));
     }
 
-    /// RED (audit fix #1): Strata streams real `reasoning_content` deltas but
+    /// Strata streams real `reasoning_content` deltas but
     /// reports a placeholder `completion_tokens_details.reasoning_tokens: 1`.
     /// 600 streamed reasoning chars at the budget-consistent /3 divisor must
     /// dominate the bogus parsed value: `reasoning_tokens >= 180`, never `1`.
@@ -1588,7 +1588,7 @@ mod tests {
         );
     }
 
-    /// RED (audit fix #2): `tokens_per_sec` must reflect true decode velocity,
+    /// `tokens_per_sec` must reflect true decode velocity,
     /// not the TTFT-diluted whole-request rate. Engine timings: 100 tokens in
     /// 2,000 ms decode => 50 tok/s, while total_ms (~2,050 ms incl. prefill)
     /// would dilute the headline to ~48.8 tok/s.

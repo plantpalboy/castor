@@ -194,9 +194,9 @@ pub fn build_worker_system_prompt(
     )
 }
 
-/// Build the **variable** Turn-1 augmentation block that is attached to the
-/// **user message** (never the system prompt), so the system prompt stays a
-/// byte-identical warm KV prefix.
+/// Build the **variable** Turn-1 augmentation block attached to the **user
+/// message** (never the system prompt), keeping the system prompt a stable
+/// KV prefix (see [`build_worker_system_prompt`]).
 ///
 /// The block contains the CPG/PPR retrieved-code context — prompt-specific, so
 /// it must never land in the system prompt. It is computed only when the
@@ -520,9 +520,8 @@ pub async fn run_job_with_engine(
     );
 
     // Build the variable Turn-1 augmentation (CPG/PPR retrieved-code context).
-    // It attaches to the user message - never the system prompt - so the prompt
-    // above stays a 100% deterministic warm KV prefix (byte-identical across
-    // prompts and resumed sessions).
+    // It attaches to the user message - never the system prompt - so the
+    // system prompt stays a stable KV prefix.
     //
     // Bounded: the CPG walk is CPU-bound and can crawl on a network or WSL-UNC
     // workspace (9p over hvsocket). A slow filesystem must never wedge the
@@ -726,10 +725,10 @@ pub async fn run_job_with_engine(
     // verification latch: modifying code without running `test_command` keeps
     // the nudge armed and the nudge names the exact command.
     options.test_command = spec.test_command.clone();
-    // 8. Run session loop. The system prompt is the byte-identical warm KV
-    //    prefix; the (variable) user message carries the CPG/PPR + DGI
-    //    augmentation, so a resumed continuation reuses the exact same system
-    //    prompt bytes and its prior conversation KV prefix stays intact.
+    // 8. Run session loop. The system prompt is a stable KV prefix; the
+    //    (variable) user message carries the CPG/PPR + DGI augmentation, so a
+    //    resumed continuation reuses the same system prompt bytes and its
+    //    prior conversation KV prefix stays intact.
     //    When a `timeout_ms` is configured it is a hard wall-clock ceiling on
     //    the whole session: on expiry the future is dropped, the task record
     //    flips terminal `Failed` with a clear timeout reason, and the RAII

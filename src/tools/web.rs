@@ -932,8 +932,8 @@ fn has_nul_byte(bytes: &[u8]) -> bool {
 /// bound), this reads the body as a stream of [`reqwest::Response::chunk`]s and
 /// aborts with a typed [`WebError::SizeExceeded`] as soon as the accumulated
 /// total would exceed [`MAX_FETCH_BYTES`] (10 MiB). A hostile or misbehaving
-/// endpoint that streams gigabytes of content can no longer force the process
-/// to allocate it all before we get a chance to refuse.
+/// endpoint streaming gigabytes of content cannot force the process to
+/// allocate it all before the request is refused.
 ///
 /// Transport-level failures (connection reset mid-stream, etc.) map to
 /// [`WebError::Http`] with status `0`.

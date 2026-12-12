@@ -101,9 +101,8 @@ fn now_iso() -> String {
     iso_from_ms(crate::platform::now_epoch_ms())
 }
 
-/// The certified v2 serving-engine cohort: dispatch turns whose event
-/// timestamp is at or after [`V2_ENGINE_CUTOFF`] (2026-12-05T00:00:00Z), when
-/// the current certified Qwen4-Strata engine went live. Headline performance
+/// The certified serving-engine cohort: dispatch turns whose event
+/// timestamp is at or after [`V2_ENGINE_CUTOFF`]. Headline performance
 /// metrics (decode / prefill throughput, KV cache hit rate) are quoted from
 /// this cohort only, so a legacy engine's timings can never dilute them; the
 /// lifetime cumulative fields on [`Stats`] remain the volume/economics ledger.
@@ -175,9 +174,8 @@ pub struct ExtremesSummary {
 
 /// Derived statistics over the session + task ledgers.
 ///
-/// Field names mirror the JS `DEFAULT_STATS` object so the two stay
-/// comparable. Averages are `None` when no ledger reported a finite value
-/// for that field (never zero-filled).
+/// Averages are `None` when no ledger reported a finite value for that
+/// field (never zero-filled).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Stats {
     pub total_completion_tokens: u64,

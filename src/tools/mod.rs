@@ -136,7 +136,7 @@ impl CompositeExecutor {
     /// depends on async spawn timing, we sort the extension slice by
     /// `schema.name` deterministically so the full schema list (and therefore
     /// the Turn-1 prompt) is byte-for-byte stable across sessions — a warm KV
-    /// prefix that lets 96%+ of the prefix cache hit.
+    /// prefix that resumed sessions reuse for cache hits.
     pub fn tool_schemas(&self) -> Vec<ToolSchema> {
         let mut schemas = builtin_tool_schemas();
         if let Some(ref ext) = self.extensions {

@@ -484,8 +484,8 @@ pub fn html_validation_text(content: &str) -> String {
     // safe: every `bytes[i] == b'&'` sits on a char boundary. Everything else is
     // flushed in whole char-boundary slices (`&content[last..]`) so multi-byte
     // sequences (accented, CJK, emoji) are copied intact and never mangled into
-    // per-byte Latin-1 mojibake (the old `out.push(bytes[i] as char)` did
-    // exactly that, turning e.g. `Café` into `CafÃ©`).
+    // per-byte Latin-1 mojibake (a per-byte `as char` cast would turn e.g.
+    // `Café` into `CafÃ©`).
     let mut out = String::with_capacity(content.len());
     let mut i = 0usize;
     let mut last = 0usize;

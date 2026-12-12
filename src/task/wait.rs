@@ -813,12 +813,8 @@ fn spawn_detached(state: &StateDir, port: u16) -> Option<std::process::Child> {
         // Do not combine with DETACHED_PROCESS (0x00000008), which is mutually
         // exclusive with CREATE_NO_WINDOW on CreateProcessW.
         cmd.creation_flags(0x0800_0200);
-        // Sever std-handle inheritance BEFORE spawning: `std::process` uses
-        // `CreateProcessW(bInheritHandles = TRUE)`, and this process's std
-        // handles are inheritable by default. Without this, a self-spawned
-        // status daemon under a piped-stdout caller (e.g. `cargo test`)
-        // holds the pipe write-end open after the parent exits, so upstream
-        // readers never see EOF and block forever.
+        // Sever std-handle inheritance before spawning (see
+        // `crate::platform::clear_std_handle_inherit`).
         crate::platform::clear_std_handle_inherit();
     }
     match cmd.spawn() {
@@ -1321,10 +1317,9 @@ mod tests {
 
     #[tokio::test]
     async fn background_reaper_converges_orphan_to_terminal() {
-        // The per-request reaper was removed (the 30 s background reaper and
-        // the boot reaper own orphan reconciliation). A wait no longer mutates
-        // state; an orphan resolves to an honest terminal state once the
-        // durable reaper runs.
+        // Orphan reconciliation is owned by the 30 s background reaper and
+        // the boot reaper; a wait never mutates state. An orphan resolves to
+        // an honest terminal state once the durable reaper runs.
         let (state, _guard) = tmp_state();
         let server = StatusServer::new(&state);
         let reg = server.inner.registry.clone();
@@ -1528,11 +1523,10 @@ mod tests {
     /// (no global state): candidate 1 answers 404,
     /// candidate 2 (a second ephemeral `127.0.0.1:0` server) answers 200.
     /// The helper must *continue* past the 404 and return candidate 2's
-    /// body. If the loop had bailed out on the 404 (the old `break`), the
-    /// result would be `None` and the assertions fail — this is the
-    /// discrimination the old `run_wait_cli`-level test was attempting
-    /// through a global fetch log (which deadlocked on the non-reentrant
-    /// `Mutex` and contaminated other tests).
+    /// body. Bailing out on the 404 would yield `None` and fail the
+    /// assertions — testing the helper directly (rather than through a
+    /// global fetch log) keeps the discrimination local and side-effect
+    /// free.
     ///
     /// Two other branches are pinned for completeness: every candidate 404
     /// ⇒ `None` (the caller then falls back to disk polling), and a

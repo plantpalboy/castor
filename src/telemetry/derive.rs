@@ -592,8 +592,8 @@ mod tests {
         assert_eq!(agg.cached_tokens, 1900);
     }
 
-    /// A turn that reports no cache count contributes nothing; the old
-    /// previous-prompt / 0.939 heuristics no longer fabricate hits.
+    /// A turn that reports no cache count contributes nothing; cache hits
+    /// are never synthesized from heuristics.
     #[test]
     fn cache_counts_are_never_synthesized() {
         let ledger = concat!(

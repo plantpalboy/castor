@@ -125,7 +125,7 @@ const DESTRUCTIVE: &[&str] = &[
 const TRANSPARENT: &[&str] = &["sudo", "doas", "nice", "xargs"];
 /// Process-detachment utilities that are refused outright: a child wrapped in
 /// any of these (or backgrounded alongside one) can survive the tool call,
-/// hold output pipes open, and escape process-tree termination (issue #32).
+/// hold output pipes open, and escape process-tree termination.
 const DETACHED: &[&str] = &["nohup", "setsid", "disown"];
 const WIN_FLAGS: &[&str] = &["/f", "/s", "/q", "/p", "/a", "/c", "/e", "/t", "/y", "/i"];
 
@@ -943,7 +943,7 @@ fn analyze_segment(cmd: &str, cwd: &str, home: &str, depth: usize) -> Result<(),
             break;
         }
     }
-    // Detachment-escape scan (issue #32): a token is a refusal candidate only
+    // Detachment-escape scan: a token is a refusal candidate only
     // in a *command position*. After the wrapper / env-assignment prefix walk
     // above, `tokens[i]` is the segment's head command; every later token that
     // directly follows a control operator (`|`, `&&`, `||`, `;`, `&`,
@@ -961,7 +961,7 @@ fn analyze_segment(cmd: &str, cwd: &str, home: &str, depth: usize) -> Result<(),
     // substitution bodies recurse through `analyze_command` →
     // `split_segments` → `analyze_segment`, so nested positions are covered.
     //
-    // Path-qualified heads (adversarial audit, Step 10a): `/usr/bin/nohup`,
+    // Path-qualified heads: `/usr/bin/nohup`,
     // `./setsid`, or `C:\tools\setsid.exe` resolve through PATH like their
     // bare names, so they must be flagged too. They are *not* covered by the
     // loop below when they sit directly after an operator: `split_segments`

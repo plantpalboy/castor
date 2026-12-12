@@ -31,7 +31,7 @@ pub(crate) fn extract_finish_summary(arguments: &str) -> Option<String> {
 pub(crate) const REASONING_CEILING_FINISH: &str = "length";
 
 /// Explicit bounded `max_tokens` ceiling for the reasoning-ceiling salvage
-/// call (Issue #37): salvage must never spin unboundedly, so every salvage
+/// call: salvage must never spin unboundedly, so every salvage
 /// dispatch carries this hard cap instead of an uncapped request.
 pub(crate) const SALVAGE_MAX_TOKENS: u32 = 2048;
 
@@ -93,12 +93,12 @@ pub(crate) struct SalvageOutcome {
 /// Wall-clock ceiling (seconds) for a single salvage dispatch. When the
 /// session carries a `turn_timeout_secs`, that value bounds the salvage call;
 /// otherwise this default applies so a hung salvage can never freeze the
-/// terminal pass indefinitely (Issue #37).
+/// terminal pass indefinitely.
 pub(crate) const SALVAGE_TIMEOUT_SECS: u64 = 120;
 
 /// One bounded salvage dispatch: streaming (`stream: true`) with an explicit
 /// `max_tokens` cap and a wall-clock timeout, preserving the exact active
-/// session `reasoning_effort` so the KV-cache prefix stays valid (Issue #37).
+/// session `reasoning_effort` so the KV-cache prefix stays valid.
 /// Never downgrades `effort` — a mid-session effort change mutates the
 /// token-0 chat-template headers and invalidates the entire cached prefix.
 async fn bounded_salvage_call(
@@ -158,7 +158,7 @@ pub(crate) async fn run_reasoning_ceiling_salvage(
     // 3. Call the engine with full tools enabled to give the peer
     //    engineer full agency to inspect scratchpad files or check
     //    logs before reporting.
-    //    KV-cache prefix invariance (Issue #37): the salvage dispatch
+    //    KV-cache prefix invariance: the salvage dispatch
     //    preserves the EXACT active session `reasoning_effort` — never
     //    downgraded to `low` / `none` / `None`, which would mutate the
     //    token-0 chat-template headers and invalidate the entire cached
@@ -314,7 +314,7 @@ pub(crate) async fn run_reasoning_ceiling_salvage(
                     // salvage tool outputs when no `finish(summary)` was emitted.
                     // Same KV-invariant bounded dispatch as the primary
                     // salvage call: streaming, capped, effort-preserving
-                    // (Issue #37).
+                    //.
                     match bounded_salvage_call(
                         engine,
                         messages,
@@ -344,7 +344,7 @@ pub(crate) async fn run_reasoning_ceiling_salvage(
             }));
             // Emit a live `dispatch` event so the Trace UI updates during the
             // salvage pass instead of freezing on the last regular turn
-            // (Issue #37): same shape as a regular turn dispatch, carrying the
+            // same shape as a regular turn dispatch, carrying the
             // engine's per-turn token usage and timing.
             let _ = logger.append(serde_json::json!({
                 "type": "dispatch",
@@ -501,7 +501,7 @@ mod tests {
 
     /// A scripted engine that records every salvage call's stream flag,
     /// reasoning effort, and options so the tests can assert the KV-cache
-    /// prefix invariance contract (Issue #37).
+    /// prefix invariance contract.
     #[derive(Default)]
     struct RecordingSalvageEngine {
         responses: tokio::sync::Mutex<std::collections::VecDeque<Completion>>,
@@ -602,7 +602,7 @@ mod tests {
         )
     }
 
-    /// Issue #37: the salvage call must stream (`stream: true`), never block on
+    /// The salvage call must stream (`stream: true`), never block on
     /// a non-streaming request.
     #[tokio::test]
     async fn salvage_call_streams_not_blocks() {
@@ -637,7 +637,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(state.root());
     }
 
-    /// Issue #37 architectural invariant: the salvage call must preserve the
+    /// Architectural invariant: the salvage call must preserve the
     /// exact active session `reasoning_effort` — downgrading it mid-session
     /// invalidates the KV-cache prefix and forces a catastrophic cold prefill.
     #[tokio::test]
@@ -694,7 +694,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(state.root());
     }
 
-    /// Issue #37: the salvage call must set an explicit bounded `max_tokens`
+    /// The salvage call must set an explicit bounded `max_tokens`
     /// cap so it can never spin unboundedly.
     #[tokio::test]
     async fn salvage_sets_explicit_bounded_max_tokens() {
@@ -732,7 +732,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(state.root());
     }
 
-    /// Issue #37: the salvage pass must emit a live `dispatch` event with real
+    /// The salvage pass must emit a live `dispatch` event with real
     /// token metrics so the Trace UI updates instead of freezing on Turn 1.
     #[tokio::test]
     async fn salvage_emits_dispatch_event_with_metrics() {
