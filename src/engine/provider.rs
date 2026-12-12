@@ -2495,10 +2495,10 @@ mod tests {
         assert_eq!(tcs.len(), 1);
         assert_eq!(tcs[0].name, "edit_file");
         let parsed: Value = serde_json::from_str(&tcs[0].arguments).unwrap();
-        // Path, target_content, and replacement_content must remain strings!
+        // Path, old_string, and new_string must remain strings!
         assert_eq!(parsed["path"], "404.html");
-        assert_eq!(parsed["target_content"], "true");
-        assert_eq!(parsed["replacement_content"], "123");
+        assert_eq!(parsed["old_string"], "true");
+        assert_eq!(parsed["new_string"], "123");
         // Overwrite must be boolean false
         assert_eq!(parsed["overwrite"], false);
         // Start_line must be integer 42

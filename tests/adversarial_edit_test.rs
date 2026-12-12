@@ -65,8 +65,8 @@ async fn test_adversarial_indentation_shift() {
             "edit_file",
             &json!({
                 "path": "service.rs",
-                "target_content": target,
-                "replacement_content": replacement,
+                "old_string": target,
+                "new_string": replacement,
                 "replace_all": false,
             })
             .to_string(),
@@ -111,8 +111,8 @@ async fn test_adversarial_tab_space_mismatch() {
             "edit_file",
             &json!({
                 "path": "calculator.rs",
-                "target_content": target,
-                "replacement_content": replacement,
+                "old_string": target,
+                "new_string": replacement,
                 "replace_all": false,
             })
             .to_string(),
@@ -156,8 +156,8 @@ async fn test_adversarial_trailing_whitespace_drift() {
             "edit_file",
             &json!({
                 "path": "handler.rs",
-                "target_content": target,
-                "replacement_content": replacement,
+                "old_string": target,
+                "new_string": replacement,
                 "replace_all": false,
             })
             .to_string(),
@@ -211,8 +211,8 @@ fn gamma() {
             "edit_file",
             &json!({
                 "path": "duplicate.rs",
-                "target_content": target,
-                "replacement_content": replacement,
+                "old_string": target,
+                "new_string": replacement,
                 "replace_all": false,
             })
             .to_string(),
@@ -254,8 +254,8 @@ async fn test_adversarial_invalid_syntax_rejected_by_ast_gate() {
             "edit_file",
             &json!({
                 "path": "lib.rs",
-                "target_content": target,
-                "replacement_content": replacement,
+                "old_string": target,
+                "new_string": replacement,
                 "replace_all": false,
             })
             .to_string(),

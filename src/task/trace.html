@@ -3278,7 +3278,7 @@
         el('diffFileLabel').textContent = path;
         if (activeCall.name === 'edit_file') {
           el('diffModeLabel').textContent = 'Edit File Diff';
-          rawDiff = buildUnifiedDiff(path, args.target_content || '', args.replacement_content || '', 500);
+          rawDiff = buildUnifiedDiff(path, args.old_string || '', args.new_string || '', 500);
         } else if (activeCall.name === 'ast_replace') {
           el('diffModeLabel').textContent = `AST Replace (${args.lang || 'auto'})`;
           rawDiff = buildUnifiedDiff(path, args.pattern || '', args.replacement || '', 500);

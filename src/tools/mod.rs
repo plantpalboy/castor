@@ -224,12 +224,12 @@ pub fn builtin_tool_schemas() -> Vec<ToolSchema> {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Target file path" },
-                    "target_content": { "type": "string", "description": "Exact text to find and replace" },
-                    "replacement_content": { "type": "string", "description": "Exact replacement text" },
+                    "old_string": { "type": "string", "description": "Exact text to find and replace" },
+                    "new_string": { "type": "string", "description": "Exact replacement text" },
                     "replace_all": { "type": "boolean", "description": "Replace all occurrences if true (default: false)" },
                     "edits": {
                         "type": "array",
-                        "description": "Optional batch form: an array of {old_string, new_string} objects applied atomically (all targets must match uniquely; no write happens unless every edit applies). Takes precedence over target_content/replacement_content when present. Each item must carry an explicit new_string (\"\" is an intentional deletion); unknown keys are rejected.",
+                        "description": "Optional batch form: an array of {old_string, new_string} objects applied atomically (all targets must match uniquely; no write happens unless every edit applies). Takes precedence over the single-edit old_string/new_string form when present. Each item must carry an explicit new_string (\"\" is an intentional deletion); unknown keys are rejected.",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -763,7 +763,7 @@ mod tests {
         let edit_res = executor
             .execute(
                 "edit_file",
-                r#"{"path": "hello.txt", "target_content": "world", "replacement_content": "rust"}"#,
+                r#"{"path": "hello.txt", "old_string": "world", "new_string": "rust"}"#,
             )
             .await
             .unwrap();
@@ -804,7 +804,7 @@ mod tests {
         let edit_err = executor
             .execute(
                 "edit_file",
-                r#"{"path": "hello.txt", "target_content": "not_there", "replacement_content": "x"}"#,
+                r#"{"path": "hello.txt", "old_string": "not_there", "new_string": "x"}"#,
             )
             .await
             .unwrap_err();

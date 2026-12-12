@@ -48,8 +48,8 @@ const MAX_SEARCH_FILES: usize = 20_000;
 /// error, never as a silently ignored argument).
 const EDIT_FILE_TOP_LEVEL_KEYS: &[&str] = &[
     "path",
-    "target_content",
-    "replacement_content",
+    "old_string",
+    "new_string",
     "replace_all",
     "edits",
 ];
@@ -58,19 +58,20 @@ const EDIT_FILE_TOP_LEVEL_KEYS: &[&str] = &[
 const EDIT_FILE_EDIT_ITEM_KEYS: &[&str] = &["old_string", "new_string"];
 
 /// Common top-level aliases seen on failed `edit_file` calls, mapped to the
-/// canonical parameter. Powers the "use '...'" hint on unknown-key rejection.
+/// canonical parameter. Powers the "use '...'" hint on unknown-key rejection;
+/// aliases are hints only and are never silently accepted as arguments.
 const EDIT_FILE_TOP_LEVEL_ALIASES: &[(&str, &str)] = &[
-    ("new_text", "replacement_content"),
-    ("old_text", "target_content"),
-    ("old_str", "target_content"),
-    ("new_str", "replacement_content"),
-    ("target", "target_content"),
-    ("replacement", "replacement_content"),
+    ("new_text", "new_string"),
+    ("old_text", "old_string"),
+    ("old_str", "old_string"),
+    ("new_str", "new_string"),
+    ("target", "old_string"),
+    ("replacement", "new_string"),
     ("replace", "replace_all"),
-    ("content", "replacement_content"),
-    ("find", "target_content"),
-    ("old_string", "target_content"),
-    ("new_string", "replacement_content"),
+    ("content", "new_string"),
+    ("find", "old_string"),
+    ("target_content", "old_string"),
+    ("replacement_content", "new_string"),
 ];
 
 /// Common `edits[]`-item aliases mapped to the canonical item keys.
@@ -703,7 +704,7 @@ impl FsExecutor {
         replace_all: bool,
     ) -> Result<String, FsError> {
         if target.is_empty() {
-            return Err(FsError::EditError("target_content cannot be empty".into()));
+            return Err(FsError::EditError("old_string cannot be empty".into()));
         }
         let resolved = self.resolve_write(path)?;
         if !resolved.exists() {
@@ -806,7 +807,7 @@ impl FsExecutor {
                     .map(|idx| (original[..*idx].matches('\n').count() + 1).to_string())
                     .collect();
                 return Err(FsError::EditError(format!(
-                    "AmbiguousTargetError: target_content found {count} times in file: {path} (candidate lines: {}). \
+                    "AmbiguousTargetError: old_string found {count} times in file: {path} (candidate lines: {}). \
                      Provide a longer unique target or pass replace_all: true. No write performed.",
                     candidate_lines.join(", ")
                 )));
@@ -840,7 +841,7 @@ impl FsExecutor {
             // Tier 2 & Tier 3: Resilient line-based matching (trailing whitespace & relative indentation alignment)
             let target_lines: Vec<&str> = target.lines().collect();
             if target_lines.is_empty() {
-                return Err(FsError::EditError("target_content cannot be empty".into()));
+                return Err(FsError::EditError("old_string cannot be empty".into()));
             }
 
             struct FileLine {
@@ -959,7 +960,7 @@ impl FsExecutor {
                     .map(|c| c.start_line.to_string())
                     .collect();
                 return Err(FsError::EditError(format!(
-                    "AmbiguousTargetError: target_content found {} times in file: {path} (candidate lines: {}). \
+                    "AmbiguousTargetError: old_string found {} times in file: {path} (candidate lines: {}). \
                      Provide a longer unique target or pass replace_all: true. No write performed.",
                     candidates.len(),
                     candidate_lines.join(", ")
@@ -1630,8 +1631,8 @@ impl FsExecutor {
     }
 
     /// Single-edit syntax-gate attribution: flags whether the replacement
-    /// was an intentional deletion (empty `replacement_content`) so the
-    /// caller can tell a deletion-induced break from a substitution one.
+    /// was an intentional deletion (empty `new_string`) so the caller can
+    /// tell a deletion-induced break from a substitution one.
     #[cfg(feature = "ast")]
     fn single_edit_offender_note(
         _updated: &str,
@@ -1639,7 +1640,7 @@ impl FsExecutor {
         _effective_pairs: &[(String, String)],
     ) -> String {
         if replacement.is_empty() {
-            " The replacement deletes lines (empty replacement_content); ".to_string()
+            " The replacement deletes lines (empty new_string); ".to_string()
         } else {
             String::new()
         }
@@ -1660,7 +1661,7 @@ impl FsExecutor {
                     .map(|(_, canonical)| format!(" (use '{canonical}')"))
                     .unwrap_or_default();
                 return Err(FsError::InvalidArgs(format!(
-                    "Unknown parameter '{key}'{hint} for edit_file. Accepted parameters: path, target_content, replacement_content, replace_all, edits."
+                    "Unknown parameter '{key}'{hint} for edit_file. Accepted parameters: path, old_string, new_string, replace_all, edits."
                 )));
             }
             if key == "edits" {
@@ -1777,11 +1778,11 @@ impl FsExecutor {
                     }
                 }
                 let target = args
-                    .get("target_content")
+                    .get("old_string")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 let replacement = args
-                    .get("replacement_content")
+                    .get("new_string")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 let replace_all = args
@@ -3302,7 +3303,7 @@ mod tests {
 
         let args = serde_json::json!({
             "path": "a.txt",
-            "target_content": "world",
+            "old_string": "world",
             "new_text": "there",
         });
         let err = ex
@@ -3310,7 +3311,7 @@ mod tests {
             .expect_err("unknown key must be rejected");
         let msg = err.to_string();
         assert!(msg.contains("Unknown parameter 'new_text'"), "{msg}");
-        assert!(msg.contains("use 'replacement_content'"), "{msg}");
+        assert!(msg.contains("use 'new_string'"), "{msg}");
         // The file is untouched: no silent deletion.
         assert_eq!(fs::read_to_string(&file).unwrap(), "hello world\n");
     }
