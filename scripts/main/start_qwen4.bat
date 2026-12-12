@@ -1,3 +1,0 @@
-@echo off
-echo Starting Qwen4-35B-A3B (Strata q4_lite, 4x64K slots)...
-wsl -d Ubuntu -- bash ~/qwen-serving/launchers/start_qwen4.sh

@@ -1,3 +1,0 @@
-@echo off
-echo Starting Qwen3.8-27B (vLLM+DFlash2, CTX=fast, 57k context) - rarely needed, prefer start.bat...
-wsl -d Ubuntu -- bash ~/qwen-serving/launchers/start_fast.sh

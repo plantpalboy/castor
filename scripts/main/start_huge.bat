@@ -1,3 +1,0 @@
-@echo off
-echo Starting Qwen3.8-27B (vLLM+DFlash2+KVarN, CTX=huge, 245k context) - default config...
-wsl -d Ubuntu -- bash ~/qwen-serving/launchers/start_huge.sh
