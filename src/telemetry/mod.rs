@@ -193,7 +193,16 @@ pub struct Stats {
     #[serde(default)]
     pub cloud_cache_write_tokens: u64,
     pub total_turns: u64,
-    pub total_sessions: u64,
+    /// Sessions with a ledger still on disk (the live sessions dir). The
+    /// headline session figure: task records only exist for live sessions,
+    /// so this is the count that can sit beside `Tasks` without contradicting
+    /// it. Archived baseline sessions are reported separately.
+    #[serde(default)]
+    pub live_sessions: u64,
+    /// Sessions folded in from the archived historical baseline. They carry
+    /// no task records, so they never enter the headline session figure.
+    #[serde(default)]
+    pub historical_sessions: u64,
     /// Pure completions: tasks that finished cleanly with no salvage. Tasks
     /// that ended via the reasoning-budget-exhausted salvage pass are counted
     /// in `total_tasks_salvaged` (not here), so this figure is never inflated
@@ -308,9 +317,6 @@ pub struct Stats {
     pub last_recorded_session: Option<String>,
     /// ISO-8601 UTC at which these stats were derived.
     pub last_updated: String,
-    /// Earlier sessions folded in from the historical baseline.
-    #[serde(default)]
-    pub historical_sessions: u64,
     /// Per-UTC-day aggregates (key `YYYY-MM-DD`), populated only when derived
     /// with `by_day`. `None` means daily bucketing was not requested, in
     /// which case the field is omitted from JSON entirely.
@@ -352,7 +358,8 @@ impl Default for Stats {
             cloud_cache_read_tokens: 0,
             cloud_cache_write_tokens: 0,
             total_turns: 0,
-            total_sessions: 0,
+            live_sessions: 0,
+            historical_sessions: 0,
             total_tasks_completed: 0,
             total_tasks_salvaged: 0,
             total_tasks_rejected_decomposition: 0,
@@ -392,7 +399,6 @@ impl Default for Stats {
             first_recorded_session: None,
             last_recorded_session: None,
             last_updated: String::new(),
-            historical_sessions: 0,
             daily: None,
             extremes: None,
             v2_cohort: None,

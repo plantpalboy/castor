@@ -770,7 +770,8 @@ impl CastorMcpServer {
                      - total_completion_tokens: {}\n\
                      - total_reasoning_tokens: {}\n\
                      - total_cached_tokens: {}\n\
-                     - total_sessions: {}\n\
+                     - live_sessions: {}\n\
+                     - historical_sessions: {}\n\
                      - total_turns: {}\n\
                      - total_tasks_completed: {}\n\
                      - total_tasks_salvaged: {}\n\
@@ -786,13 +787,13 @@ impl CastorMcpServer {
                      - net_savings_usd: {:.2}\n\
                      - benchmark_model: {}\n\
                      - avg_decode_tps: {}\n\
-                     - engine_prefill_tps: {}\n\
-                     - historical_sessions: {}\n",
+                     - engine_prefill_tps: {}\n",
                     stats.total_prompt_tokens,
                     stats.total_completion_tokens,
                     stats.total_reasoning_tokens,
                     stats.total_cached_tokens,
-                    stats.total_sessions,
+                    stats.live_sessions,
+                    stats.historical_sessions,
                     stats.total_turns,
                     stats.total_tasks_completed,
                     stats.total_tasks_salvaged,
@@ -814,8 +815,7 @@ impl CastorMcpServer {
                     stats
                         .engine_prefill_tps
                         .map(|v| format!("{v:.1}"))
-                        .unwrap_or_else(|| "unavailable".into()),
-                    stats.historical_sessions
+                        .unwrap_or_else(|| "unavailable".into())
                 );
                 CallToolResult::success(vec![ContentBlock::text(text)])
             }

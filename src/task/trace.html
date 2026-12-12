@@ -1943,7 +1943,7 @@
                 <span class="agg-label">Agg decode</span>
                 <span class="agg-value emerald" id="headerDecodeSpeed">-- tok/s</span>
               </div>
-              <div class="agg-cell" title="Aggregate prefill throughput: sum uncached engine prompt tokens / sum engine prefill time">
+              <div class="agg-cell" title="Prefill throughput: uncached engine prompt tokens over engine prefill time; falls back to effective ingestion (all prompt tokens over client TTFT) when the engine reports no prefill timing">
                 <span class="agg-label">Prefill</span>
                 <span class="agg-value cyan" id="headerPrefillSpeed">-- tok/s</span>
               </div>
@@ -2650,6 +2650,7 @@
       let sumTotalMs = 0, sumDecodeMs = 0, sumComp = 0;
       let sumPrompt = 0, sumReason = 0, sumPrefillMs = 0, sumPrefillTokens = 0;
       let sumCached = 0;
+      let sumPromptTokensForIngest = 0, sumTtftMs = 0;
       for (const t of turns) {
         const m = t.dispatch?.metrics;
         if (!m) continue;
@@ -2669,13 +2670,24 @@
           sumPrefillMs += engineMs;
           sumPrefillTokens += engineTokens;
         }
+        // Effective ingestion fallback: all prompt tokens over client TTFT
+        // when the engine published no prefill timing.
+        if (ttftMs > 0) {
+          sumPromptTokensForIngest += m.prompt_tokens || 0;
+          sumTtftMs += ttftMs;
+        }
       }
 
       const aggDecode = (sumDecodeMs >= 50 && sumComp > 0) ? sumComp / (sumDecodeMs / 1000.0) : null;
-      const aggPrefill = (sumPrefillMs > 0 && sumPrefillTokens > 0) ? sumPrefillTokens / (sumPrefillMs / 1000.0) : null;
-      const cacheHitPct = sumPrompt > 0 ? (sumCached / sumPrompt) * 100 : null;
-
-      const task = state.activeTaskData?.task;
+      // Engine-measured fresh-prefill rate; without engine prompt timing,
+      // fall back to effective ingestion (all prompt tokens over client
+      // TTFT) so the header reports a real rate instead of `-- tok/s`.
+      const aggPrefill = (sumPrefillMs > 0 && sumPrefillTokens > 0)
+        ? sumPrefillTokens / (sumPrefillMs / 1000.0)
+        : ((sumPromptTokensForIngest > 0 && sumTtftMs > 0)
+          ? sumPromptTokensForIngest / (sumTtftMs / 1000.0)
+          : null);
+      const cacheHitPct = sumPrompt > 0 ? (sumCached / sumPrompt) * 100 : null;= state.activeTaskData?.task;
       const started = getTaskField(task, 'startedAt', 'started_at') || getTaskField(task, 'createdAt', 'created_at');
       const ended = getTaskField(task, 'endedAt', 'ended_at');
       let aggMs = sumTotalMs;
@@ -3644,7 +3656,7 @@
       const v2 = (s.v2_cohort && Number(s.v2_cohort.sessions || 0) > 0) ? s.v2_cohort : null;
 
       el('fleetHeroHeadline').textContent = `$${netSavings.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} net savings vs cloud peer API`;
-      el('fleetHeroSub').textContent = `${(s.total_sessions || 0).toLocaleString()} sessions and ${(s.total_turns || 0).toLocaleString()} turns run locally, consuming ${Number(s.estimated_energy_kwh || 0).toFixed(1)} kWh ($${elecCost.toFixed(2)} electricity).`;
+      el('fleetHeroSub').textContent = `${((s.live_sessions || 0) + (s.historical_sessions || 0)).toLocaleString()} sessions and ${(s.total_turns || 0).toLocaleString()} turns run locally, consuming ${Number(s.estimated_energy_kwh || 0).toFixed(1)} kWh ($${elecCost.toFixed(2)} electricity).`;
 
       const fmtTps = (n) => (n == null || !isFinite(n) || n <= 0 ? '--' : `${fmtTokens(n)} tok/s`);
       // Compact rate for large ingestion figures: "152k tok/s" — never raw digits.

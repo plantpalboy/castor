@@ -20,7 +20,11 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct SessionRollup {
-    total_sessions: u64,
+    /// Sessions with a ledger still on disk under the state sessions dir.
+    live_sessions: u64,
+    /// Sessions folded in from the archived historical baseline (no live
+    /// ledger remains).
+    historical_sessions: u64,
     total_turns: u64,
     total_prompt_tokens: u64,
     total_cached_tokens: u64,
@@ -65,7 +69,8 @@ pub(super) struct SessionRollup {
 
 impl SessionRollup {
     fn merge(&mut self, other: SessionRollup) {
-        self.total_sessions += other.total_sessions;
+        self.live_sessions += other.live_sessions;
+        self.historical_sessions += other.historical_sessions;
         self.total_turns += other.total_turns;
         self.total_prompt_tokens += other.total_prompt_tokens;
         self.total_cached_tokens += other.total_cached_tokens;
@@ -146,7 +151,7 @@ pub(super) fn add_session_to_rollup(
     session: &SessionAgg,
     opts: &StatsOptions,
 ) {
-    rollup.total_sessions += 1;
+    rollup.live_sessions += 1;
     rollup.total_turns += session.turns;
     rollup.total_prompt_tokens += session.prompt_tokens;
     rollup.total_cached_tokens += session.cached_tokens;
@@ -526,11 +531,9 @@ pub fn derive_stats(state_dir: &Path, opts: &StatsOptions) -> Stats {
 
     let (mut session_rollup, sessions_updated) =
         load_session_rollups_cached(&session_dirs, opts, num_threads, &mut cache.sessions);
-    let folded_history = !opts.live_only && opts.since_ms.is_none();
-    let mut historical_baseline: Option<ArchivedBaseline> = None;
-    if folded_history {
-        historical_baseline = read_archived_baseline(state_dir);
-        fold_archived_baseline(historical_baseline.as_ref(), &mut session_rollup);
+    if !opts.live_only && opts.since_ms.is_none() {
+        let baseline = read_archived_baseline(state_dir);
+        fold_archived_baseline(baseline.as_ref(), &mut session_rollup);
     }
     let (task_metrics, tasks_updated) =
         load_task_metrics_cached(&task_files, opts.since_ms, num_threads, &mut cache.tasks);
@@ -547,7 +550,8 @@ pub fn derive_stats(state_dir: &Path, opts: &StatsOptions) -> Stats {
 
     let mut stats = Stats {
         total_turns: session_rollup.total_turns,
-        total_sessions: session_rollup.total_sessions,
+        live_sessions: session_rollup.live_sessions,
+        historical_sessions: session_rollup.historical_sessions,
         total_tasks_completed: task_metrics.completed,
         total_tasks_salvaged: task_metrics.salvaged,
         total_tasks_rejected_decomposition: task_metrics.rejected_decomposition,
@@ -585,12 +589,6 @@ pub fn derive_stats(state_dir: &Path, opts: &StatsOptions) -> Stats {
         },
         ..Stats::default()
     };
-    stats.historical_sessions = if folded_history {
-        historical_baseline.as_ref().map_or(0, |b| b.sessions)
-    } else {
-        0
-    };
-
     // Derived averages / cost.
     stats.avg_duration_ms =
         (stats.duration_count > 0).then(|| stats.duration_sum as f64 / stats.duration_count as f64);
@@ -820,17 +818,20 @@ struct ArchivedBaseline {
     duration_ms: u64,
     tool_calls_by_name: BTreeMap<String, u64>,
     tool_errors_by_name: BTreeMap<String, u64>,
-    /// Engine-measured decode tokens folded from migrated history.
+    // The baseline engine-timing totals are parsed for on-disk format
+    // stability only: retired hardware must not drag current-config velocity,
+    // so [`fold_archived_baseline`] never folds them.
     #[serde(default)]
+    #[allow(dead_code)]
     engine_decode_tokens: u64,
-    /// Engine-reported decode time (ms) folded from migrated history.
     #[serde(default)]
+    #[allow(dead_code)]
     engine_decode_ms: f64,
-    /// Engine-measured fresh (uncached) prompt tokens folded from migrated history.
     #[serde(default)]
+    #[allow(dead_code)]
     engine_prompt_tokens: u64,
-    /// Engine-reported prefill time (ms) folded from migrated history.
     #[serde(default)]
+    #[allow(dead_code)]
     engine_prompt_ms: f64,
 }
 
@@ -850,7 +851,7 @@ fn read_archived_baseline(state_dir: &Path) -> Option<ArchivedBaseline> {
 
 fn fold_archived_baseline(base: Option<&ArchivedBaseline>, rollup: &mut SessionRollup) {
     let Some(base) = base else { return };
-    rollup.total_sessions += base.sessions;
+    rollup.historical_sessions += base.sessions;
     rollup.total_turns += base.turns;
     rollup.total_prompt_tokens += base.prompt_tokens;
     rollup.total_cached_tokens += base.cached_tokens;
@@ -869,10 +870,11 @@ fn fold_archived_baseline(base: Option<&ArchivedBaseline>, rollup: &mut SessionR
     rollup.total_tool_errors += base.tool_errors;
     rollup.duration_sum += base.duration_ms;
     rollup.duration_count += base.sessions;
-    rollup.engine_decode_tokens += base.engine_decode_tokens;
-    rollup.engine_decode_ms += base.engine_decode_ms;
-    rollup.engine_prompt_tokens += base.engine_prompt_tokens;
-    rollup.engine_prompt_ms += base.engine_prompt_ms;
+    // The archived baseline is a volume/economics ledger only: its engine
+    // timing totals came from retired serving hardware, so they never fold
+    // into the velocity accumulators (`engine_decode_*` / `engine_prompt_*`)
+    // that back the headline decode / prefill speeds. Historical runs must
+    // not drag current-config velocity down.
     if let Some(fms) = base.first_ms {
         rollup.first_ms = Some(rollup.first_ms.map_or(fms, |prev| prev.min(fms)));
     }
@@ -1107,7 +1109,7 @@ pub fn format_stats_card_styled(stats: &Stats, color: bool) -> String {
     ));
     let sessions_note = if stats.historical_sessions > 0 {
         format!(
-            "  {}incl. {} historical{}",
+            "  {}+{} archived{}",
             p.dim,
             fmt_grouped(stats.historical_sessions),
             p.reset
@@ -1118,7 +1120,7 @@ pub fn format_stats_card_styled(stats: &Stats, color: bool) -> String {
     out.push_str(&format!(
         "  {:<22} {:>14}{}\n",
         "Sessions",
-        fmt_grouped(stats.total_sessions),
+        fmt_grouped(stats.live_sessions),
         sessions_note
     ));
 
@@ -1222,40 +1224,23 @@ pub fn format_stats_card_styled(stats: &Stats, color: bool) -> String {
         out.push_str(&format!("{}{}{}\n", p.bold, heading, p.reset));
         if let Some(tps) = card_decode {
             out.push_str(&format!(
-                "  {:<22} {:>14}  {}tokens/s, token-weighted{}\n",
+                "  {:<22} {:>14}\n",
                 "Decode Speed",
                 format!("{:.1} t/s", tps),
-                p.dim,
-                p.reset
             ));
         }
         if let Some(prefill) = card_prefill {
-            let ctx = stats
-                .avg_prefill_ms
-                .map(|ms| {
-                    if ms >= 1000.0 {
-                        format!(" (avg prefill: {:.2}s)", ms / 1000.0)
-                    } else {
-                        format!(" (avg prefill: {:.0}ms)", ms)
-                    }
-                })
-                .unwrap_or_default();
             out.push_str(&format!(
-                "  {:<22} {:>14}  {}fresh tokens/s, cache reads excluded{}{}\n",
+                "  {:<22} {:>14}\n",
                 "Prefill Speed",
                 format!("{} t/s", fmt_rate(prefill)),
-                p.dim,
-                ctx,
-                p.reset
             ));
         }
         if let Some(eff) = stats.effective_ingestion_tps {
             out.push_str(&format!(
-                "  {:<22} {:>14}  {}prompt tokens incl. cache reads (not prefill speed){}\n",
+                "  {:<22} {:>14}\n",
                 "Effective Ingestion",
                 format!("{} t/s", fmt_rate(eff)),
-                p.dim,
-                p.reset
             ));
         }
         out.push('\n');
@@ -1305,14 +1290,12 @@ pub fn format_stats_card_styled(stats: &Stats, color: bool) -> String {
         let r_pct = (stats.total_reasoning_tokens as f64
             / stats.total_completion_tokens.max(1) as f64)
             * 100.0;
-        let ratio = stats.reasoning_ratio.unwrap_or(r_pct / 100.0);
         out.push_str(&format!(
-            "  {:<22} {:>14}  {}{:.1}% of generation ({:.2}x deliberation){}\n",
+            "  {:<22} {:>14}  {}{:.1}% of generation{}\n",
             "Reasoning Tokens",
             fmt_scaled(stats.total_reasoning_tokens),
             p.dim,
             r_pct,
-            ratio,
             p.reset
         ));
     }
@@ -1460,7 +1443,7 @@ pub fn format_stats_card_styled(stats: &Stats, color: bool) -> String {
     if !stats.tool_calls.is_empty() {
         let edit_ratio_hdr = if let Some(r) = stats.edit_write_ratio {
             format!(
-                "  {}Edit/Write Ratio: {:.2}x (edit_file / write_file calls){}\n",
+                "  {}Edit/Write Ratio: {:.2}x{}\n",
                 p.dim, r, p.reset
             )
         } else {
@@ -1646,7 +1629,7 @@ mod tests {
         );
 
         let s = derive_stats(&state, &Default::default());
-        assert_eq!(s.total_sessions, 2);
+        assert_eq!(s.live_sessions, 2);
         assert_eq!(s.total_turns, 3);
         assert_eq!(s.total_prompt_tokens, 110_000);
         assert_eq!(s.total_completion_tokens, 55_000);
@@ -1679,7 +1662,7 @@ mod tests {
     fn empty_state_is_zeroed() {
         let (state, _guard) = tmp_state();
         let s = derive_stats(&state, &Default::default());
-        assert_eq!(s.total_sessions, 0);
+        assert_eq!(s.live_sessions, 0);
         assert_eq!(s.total_turns, 0);
         assert_eq!(s.total_prompt_tokens, 0);
         assert_eq!(s.total_completion_tokens, 0);
@@ -1711,7 +1694,7 @@ mod tests {
         );
         let s = derive_stats(&state, &Default::default());
         // The two corrupt lines are dropped; the two valid ones count.
-        assert_eq!(s.total_sessions, 1);
+        assert_eq!(s.live_sessions, 1);
         assert_eq!(s.total_turns, 1);
         assert_eq!(s.total_prompt_tokens, 7);
         assert_eq!(s.total_tool_calls, 1);
@@ -1725,7 +1708,7 @@ mod tests {
         let path = write_stats_json(&state, &s).unwrap();
         assert!(path.exists());
         let back: Stats = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(back.total_sessions, 0);
+        assert_eq!(back.live_sessions, 0);
         assert_eq!(back.benchmark_model, BENCHMARK_MODEL);
         let _ = fs::remove_dir_all(&state);
     }
@@ -1939,7 +1922,7 @@ mod tests {
         );
         assert_eq!(s_win.total_turns, 0);
         assert_eq!(s_win.total_tool_calls, 0);
-        assert_eq!(s_win.total_sessions, 0, "no in-window events → no session");
+        assert_eq!(s_win.live_sessions, 0, "no in-window events → no session");
 
         let _ = fs::remove_dir_all(&state);
     }
@@ -1980,7 +1963,7 @@ mod tests {
     fn styled_card_handles_color_and_plain() {
         let mut stats = Stats {
             total_turns: 1200,
-            total_sessions: 10,
+            live_sessions: 10,
             total_tasks_completed: 8,
             total_tasks_failed: 1,
             total_tasks_cancelled: 1,
@@ -2021,7 +2004,7 @@ mod tests {
     fn styled_card_displays_cached_tokens_and_power_rate() {
         let stats = Stats {
             total_turns: 50,
-            total_sessions: 2,
+            live_sessions: 2,
             total_tasks_completed: 2,
             total_prompt_tokens: 10_000_000,
             total_cache_eligible_prompt_tokens: 1_000_000,
@@ -2101,7 +2084,7 @@ mod tests {
 
         // First derivation: cold, populates cache
         let s1 = derive_stats(&state, &Default::default());
-        assert_eq!(s1.total_sessions, 1);
+        assert_eq!(s1.live_sessions, 1);
         assert_eq!(s1.total_prompt_tokens, 1000);
         assert_eq!(s1.total_cached_tokens, 900);
         assert_eq!(s1.total_cache_eligible_prompt_tokens, 1000);
@@ -2116,7 +2099,7 @@ mod tests {
 
         // Second derivation: warm, uses cached entry
         let s2 = derive_stats(&state, &Default::default());
-        assert_eq!(s2.total_sessions, s1.total_sessions);
+        assert_eq!(s2.live_sessions, s1.live_sessions);
         assert_eq!(s2.total_prompt_tokens, s1.total_prompt_tokens);
         assert_eq!(s2.total_cached_tokens, s1.total_cached_tokens);
         assert_eq!(
@@ -2206,14 +2189,14 @@ mod tests {
         );
 
         let s1 = derive_stats(&state, &Default::default());
-        assert_eq!(s1.total_sessions, 1);
+        assert_eq!(s1.live_sessions, 1);
         assert!(
             stats_path.exists(),
             "derive_stats must persist telemetry/stats.json"
         );
         let on_disk: Stats =
             serde_json::from_str(&fs::read_to_string(&stats_path).unwrap()).unwrap();
-        assert_eq!(on_disk.total_sessions, 1);
+        assert_eq!(on_disk.live_sessions, 1);
         assert_eq!(on_disk.total_prompt_tokens, 1000);
         assert_eq!(on_disk.total_completion_tokens, 100);
 
@@ -2223,10 +2206,10 @@ mod tests {
             "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-10-06T11:00:00.000Z\",\"metrics\":{\"prompt_tokens\":2000,\"completion_tokens\":200}}\n",
         );
         let s2 = derive_stats(&state, &Default::default());
-        assert_eq!(s2.total_sessions, 2);
+        assert_eq!(s2.live_sessions, 2);
         let on_disk2: Stats =
             serde_json::from_str(&fs::read_to_string(&stats_path).unwrap()).unwrap();
-        assert_eq!(on_disk2.total_sessions, 2);
+        assert_eq!(on_disk2.live_sessions, 2);
         assert_eq!(on_disk2.total_prompt_tokens, 3000);
 
         let _ = fs::remove_dir_all(&state);
@@ -2247,11 +2230,18 @@ mod tests {
         // Totals cover the whole recorded history by default.
         let stats = derive_stats(&state, &Default::default());
         assert_eq!(stats.historical_sessions, 10);
-        assert_eq!(stats.total_sessions, 11);
+        assert_eq!(stats.live_sessions, 1);
         assert_eq!(stats.total_turns, 201);
         assert_eq!(stats.total_prompt_tokens, 51000);
         assert_eq!(stats.total_completion_tokens, 2100);
         assert_eq!(stats.tool_calls.get("bash").copied(), Some(15));
+        // The baseline carries retired-hardware engine timings; they must
+        // never blend into the velocity accumulators. The live session
+        // published no engine timings, so no velocity may be derived.
+        assert_eq!(stats.avg_decode_tps, None);
+        assert_eq!(stats.engine_prefill_tps, None);
+        assert_eq!(stats.engine_decode_ms, 0.0);
+        assert_eq!(stats.engine_prefill_ms, 0.0);
 
         let live = derive_stats(
             &state,
@@ -2260,7 +2250,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(live.total_sessions, 1);
+        assert_eq!(live.live_sessions, 1);
         assert_eq!(live.total_turns, 1);
         assert_eq!(live.historical_sessions, 0);
 
@@ -2271,8 +2261,89 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(windowed.total_sessions, 1);
+        assert_eq!(windowed.live_sessions, 1);
         assert_eq!(windowed.total_turns, 1);
+
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    /// The `ACTIVITY & RUNTIME` block stays internally consistent: the
+    /// Sessions headline counts live ledgers only (the population task
+    /// records exist for), the archived baseline is a separate dim suffix,
+    /// and the velocity / tool rows carry no disclaimer parentheticals.
+    #[test]
+    fn stats_card_sessions_and_tasks_stay_consistent_and_clean() {
+        let stats = Stats {
+            total_turns: 4_000,
+            live_sessions: 1_155,
+            historical_sessions: 432,
+            total_tasks_completed: 900,
+            total_tasks_failed: 200,
+            total_tool_calls: 5_000,
+            total_reasoning_tokens: 10_000,
+            total_completion_tokens: 100_000,
+            avg_decode_tps: Some(268.0),
+            engine_prefill_tps: Some(1_400.0),
+            effective_ingestion_tps: Some(15_000.0),
+            ..Default::default()
+        };
+        let card = format_stats_card(&stats);
+
+        // Sessions headline is the live count; the archived baseline is a
+        // separate suffix that never inflates the headline past Tasks.
+        assert!(card.contains("Sessions"), "card: {card}");
+        assert!(card.contains("1,155"), "card: {card}");
+        assert!(card.contains("+432 archived"), "card: {card}");
+        assert!(!card.contains("1,587"), "headline must not blend cohorts: {card}");
+        assert!(!card.contains("incl."), "old historical note is gone: {card}");
+
+        // No disclaimer parentheticals survive anywhere on the card.
+        for banned in [
+            "tokens/s, token-weighted",
+            "fresh tokens/s",
+            "cache reads excluded",
+            "not prefill speed",
+            "edit_file / write_file calls",
+            "deliberation)",
+            "avg prefill:",
+        ] {
+            assert!(!card.contains(banned), "banned disclaimer {banned:?} on card: {card}");
+        }
+        // The crisp rows still render.
+        assert!(card.contains("Decode Speed"), "card: {card}");
+        assert!(card.contains("268.0 t/s"), "card: {card}");
+        assert!(card.contains("Prefill Speed"), "card: {card}");
+        assert!(card.contains("Effective Ingestion"), "card: {card}");
+    }
+
+    /// A live session's engine-reported velocity survives the archived
+    /// baseline fold unchanged: the headline speeds come strictly from the
+    /// current cohort, never blended with archived hardware timings.
+    #[test]
+    fn archived_baseline_never_blends_into_headline_velocity() {
+        let (state, _guard) = tmp_state();
+        write(
+            &state.join("sessions/s1/events.jsonl"),
+            "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-12-06T10:00:00.000Z\",\"metrics\":{\"prompt_tokens\":1000,\"completion_tokens\":100,\"engine_prompt_tokens\":250,\"engine_prompt_ms\":500.0,\"engine_decode_tokens\":100,\"engine_decode_ms\":1000.0}}\n",
+        );
+        write(
+            &state.join("telemetry/archive/archived_baseline.json"),
+            r#"{"first_ms":1788562680000,"sessions":50,"turns":900,"prompt_tokens":900000,"cached_tokens":0,"completion_tokens":90000,"reasoning_tokens":0,"tool_calls":0,"tool_errors":0,"duration_ms":0,"engine_prompt_tokens":900000,"engine_prompt_ms":9000000.0,"engine_decode_tokens":90000,"engine_decode_ms":9000000.0}"#,
+        );
+
+        let stats = derive_stats(&state, &Default::default());
+        // Live cohort only: 250 fresh tokens / 0.5 s = 500 t/s prefill,
+        // 100 decode tokens / 1 s = 100 t/s decode. The archived 0.01 t/s
+        // hardware must not drag either figure down.
+        assert_eq!(stats.engine_prefill_tps, Some(500.0));
+        assert_eq!(stats.avg_decode_tps, Some(100.0));
+        assert_eq!(stats.avg_prefill_ms, Some(500.0));
+        assert_eq!(stats.engine_prefill_ms, 500.0);
+        assert_eq!(stats.engine_decode_ms, 1000.0);
+        // The archived volume still folds into the lifetime ledger.
+        assert_eq!(stats.total_turns, 901);
+        assert_eq!(stats.historical_sessions, 50);
+        assert_eq!(stats.live_sessions, 1);
 
         let _ = fs::remove_dir_all(&state);
     }
@@ -2601,7 +2672,7 @@ mod tests {
     fn styled_card_displays_engine_velocity_once() {
         let stats = Stats {
             total_turns: 100,
-            total_sessions: 5,
+            live_sessions: 5,
             avg_decode_tps: Some(111.2),
             engine_prefill_tps: Some(914.0),
             avg_prefill_ms: Some(420.0),
@@ -2611,7 +2682,13 @@ mod tests {
         let card = format_stats_card_styled(&stats, false);
         assert!(card.contains("SERVING ENGINE VELOCITY"), "card: {card}");
         assert!(card.contains("111.2 t/s"), "card: {card}");
-        assert!(card.contains("fresh tokens/s"), "card: {card}");
+        assert!(card.contains("Decode Speed"), "card: {card}");
+        assert!(
+            !card.contains("token-weighted")
+                && !card.contains("fresh tokens/s")
+                && !card.contains("cache reads excluded"),
+            "velocity rows must stay free of disclaimers: {card}"
+        );
         // One decode row and no speculative/peak duplicate survives.
         assert_eq!(card.matches("Decode Speed").count(), 1, "card: {card}");
         assert!(!card.contains("DFlash"), "card: {card}");
@@ -2660,8 +2737,12 @@ mod tests {
         assert!(card.contains("15.6k t/s"), "card: {card}");
         assert!(!card.contains("9.9k t/s"), "card: {card}");
         assert!(
-            card.contains("not prefill speed"),
-            "ingestion label must not read as prefill speed: {card}"
+            card.contains("Effective Ingestion"),
+            "ingestion row must keep its bare label: {card}"
+        );
+        assert!(
+            !card.contains("not prefill speed"),
+            "the disclaimer parenthetical must be gone: {card}"
         );
     }
 
@@ -2817,7 +2898,7 @@ mod tests {
         assert_eq!(cohort.decode_peak_tps, Some(450.0));
         assert_eq!(cohort.median_ttft_ms, Some(300.0));
         // Lifetime totals keep the legacy session's volume.
-        assert_eq!(stats.total_sessions, 2);
+        assert_eq!(stats.live_sessions, 2);
         assert_eq!(stats.total_prompt_tokens, 105050);
         assert_eq!(stats.total_turns, 5);
         let _ = fs::remove_dir_all(&state);

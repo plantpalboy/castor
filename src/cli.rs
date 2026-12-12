@@ -647,7 +647,7 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     println!(
                         "stats verify: OK ({} turns, {} sessions, {} tasks, ${:.2} list price)",
                         cached.total_turns,
-                        cached.total_sessions,
+                        cached.live_sessions,
                         cached
                             .task_statuses
                             .values()

@@ -968,11 +968,37 @@ pub fn extract_engine_timing(v: &Value) -> Option<EngineTiming> {
                 .and_then(Value::as_u64)
                 .or_else(|| t.get(k).and_then(Value::as_f64).map(|x| x.max(0.0) as u64))
         };
+        let prompt_ms = num("prompt_ms").filter(|x| *x > 0.0);
+        let cached = uint("cache_n");
+        let prompt_tokens = uint("prompt_n");
+        // A cache-dominated turn can arrive with the fresh-token count absent
+        // or zero while the engine still reports its prefill window. The
+        // tokens actually evaluated are the usage prompt tokens minus the
+        // cache reads, so a prefill rate stays computable instead of dropping
+        // to "no engine timing".
+        let usage_fresh = v.get("usage").and_then(Value::as_object).map(|u| {
+            let prompt = u
+                .get("prompt_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let cached_read = u
+                .get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(Value::as_u64)
+                .or_else(|| u.get("cache_read_input_tokens").and_then(Value::as_u64))
+                .or_else(|| u.get("cached_prompt_tokens").and_then(Value::as_u64))
+                .or_else(|| u.get("cache_read_tokens").and_then(Value::as_u64))
+                .unwrap_or(0);
+            prompt.saturating_sub(cached_read)
+        });
         let timing = EngineTiming {
             source: TimingSource::LlamaCpp,
-            prompt_tokens: uint("prompt_n"),
-            prompt_ms: num("prompt_ms").filter(|x| *x > 0.0),
-            cached_tokens: uint("cache_n"),
+            prompt_tokens: match (prompt_tokens, usage_fresh) {
+                (Some(0) | None, Some(fallback)) if fallback > 0 => Some(fallback),
+                (n, _) => n,
+            },
+            prompt_ms,
+            cached_tokens: cached,
             decode_tokens: uint("predicted_n"),
             decode_ms: num("predicted_ms").filter(|x| *x > 0.0),
         };
@@ -1029,10 +1055,35 @@ pub fn extract_engine_timing(v: &Value) -> Option<EngineTiming> {
         };
         let timing = EngineTiming {
             source: TimingSource::Sglang,
-            prompt_tokens: match (prompt_tokens, cached_tokens) {
-                (Some(p), Some(c)) => p.checked_sub(c),
-                (Some(p), None) => Some(p),
-                _ => None,
+            prompt_tokens: {
+                // Mirror the llama.cpp arm: a cache-saturated prompt can omit
+                // the fresh-token count while the engine still reports its
+                // prefill window; usage prompt tokens minus cache reads
+                // recover the evaluated count.
+                let usage_fresh = v.get("usage").and_then(Value::as_object).map(|u| {
+                    let prompt = u
+                        .get("prompt_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let cached_read = u
+                        .get("prompt_tokens_details")
+                        .and_then(|d| d.get("cached_tokens"))
+                        .and_then(Value::as_u64)
+                        .or_else(|| u.get("cache_read_input_tokens").and_then(Value::as_u64))
+                        .or_else(|| u.get("cached_prompt_tokens").and_then(Value::as_u64))
+                        .or_else(|| u.get("cache_read_tokens").and_then(Value::as_u64))
+                        .unwrap_or(0);
+                    prompt.saturating_sub(cached_read)
+                });
+                // `meta_info.prompt_tokens` is the gross prompt count, so
+                // the cache hits are subtracted from it. The usage-derived
+                // fallback is already net of cache reads and must NOT be
+                // subtracted again — that would erase the prefill numerator
+                // on cache-dominated turns.
+                match prompt_tokens {
+                    Some(gross) if gross > 0 => gross.checked_sub(cached_tokens.unwrap_or(0)),
+                    _ => usage_fresh,
+                }
             },
             prompt_ms: prompt_ms.filter(|x| *x > 0.0),
             cached_tokens,
@@ -1770,6 +1821,68 @@ mod tests {
         assert!((t.prompt_ms.unwrap() - 1121.23).abs() < 0.1);
         assert!((t.decode_ms.unwrap() - 985.69).abs() < 0.1);
         assert!((t.decode_tps().unwrap() - 128.84).abs() < 0.1);
+    }
+
+    /// A cache-dominated llama.cpp turn can report its prefill window with
+    /// the fresh-token count absent or zero. The evaluated-token count is
+    /// recovered from usage (prompt tokens minus cache reads) so the prefill
+    /// rate stays computable instead of collapsing to "no engine timing".
+    #[test]
+    fn extract_llama_cpp_recovers_fresh_tokens_from_usage_when_cache_dominates() {
+        let v = json!({
+            "timings": {"cache_n": 4000, "prompt_ms": 25.0, "predicted_n": 10, "predicted_ms": 100.0},
+            "usage": {"prompt_tokens": 4100, "completion_tokens": 10,
+                      "prompt_tokens_details": {"cached_tokens": 4000}}
+        });
+        let t = extract_engine_timing(&v).expect("llama.cpp timings");
+        assert_eq!(t.prompt_tokens, Some(100));
+        assert_eq!(t.cached_tokens, Some(4000));
+        assert_eq!(t.prefill_tps(), Some(4000.0));
+
+        // An explicit zero prompt_n takes the same recovery path.
+        let v = json!({
+            "timings": {"prompt_n": 0, "cache_n": 900, "prompt_ms": 10.0},
+            "usage": {"prompt_tokens": 1000,
+                      "prompt_tokens_details": {"cached_tokens": 900}}
+        });
+        let t = extract_engine_timing(&v).expect("llama.cpp timings");
+        assert_eq!(t.prompt_tokens, Some(100));
+        assert_eq!(t.prefill_tps(), Some(10000.0));
+
+        // A nonzero prompt_n is authoritative: usage never overrides it.
+        let v = json!({
+            "timings": {"prompt_n": 50, "cache_n": 0, "prompt_ms": 10.0},
+            "usage": {"prompt_tokens": 5000, "prompt_tokens_details": {"cached_tokens": 0}}
+        });
+        let t = extract_engine_timing(&v).expect("llama.cpp timings");
+        assert_eq!(t.prompt_tokens, Some(50));
+    }
+
+    /// The SGLang `meta_info` arm mirrors the llama.cpp recovery: a
+    /// cache-saturated turn with no fresh-token count still yields a prefill
+    /// rate from usage-derived evaluated tokens.
+    #[test]
+    fn extract_sglang_recovers_fresh_tokens_from_usage_when_cache_dominates() {
+        let v = json!({
+            "meta_info": {
+                "prompt_tokens": 0,
+                "cached_tokens": 9000,
+                "completion_tokens": 40,
+                "e2e_latency": 1.0,
+                "request_received_ts": 1000.0,
+                "request_scheduled_ts": 1000.0,
+                "prefill_finished_ts": 1000.1
+            },
+            "usage": {"prompt_tokens": 9200,
+                      "prompt_tokens_details": {"cached_tokens": 9000}}
+        });
+        let t = extract_engine_timing(&v).expect("sglang meta_info");
+        // 9200 - 9000 = 200 fresh tokens over ~100 ms of prefill (the
+        // timestamp delta carries float noise, so the rate is compared
+        // with a tolerance).
+        assert_eq!(t.prompt_tokens, Some(200));
+        let tps = t.prefill_tps().expect("prefill rate");
+        assert!((tps - 2000.0).abs() < 1.0, "prefill rate {tps}");
     }
 
     /// A plain OpenAI-compatible payload exposes usage but no engine timings;

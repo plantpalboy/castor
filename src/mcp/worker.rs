@@ -1104,7 +1104,7 @@ mod tests {
         );
         let stats: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&stats_path).unwrap()).unwrap();
-        assert_eq!(stats["total_sessions"], 1);
+        assert_eq!(stats["live_sessions"], 1);
         assert_eq!(stats["total_tasks_completed"], 1);
 
         let _ = std::fs::remove_dir_all(&dir);

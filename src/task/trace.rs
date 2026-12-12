@@ -989,6 +989,37 @@ mod tests {
         );
     }
 
+    /// The header Prefill cell must never strand at `-- tok/s` when the
+    /// engine published no prefill timing: the aggregate falls back to
+    /// effective ingestion (all prompt tokens over client TTFT) so a real
+    /// rate still renders.
+    #[test]
+    fn test_prefill_header_falls_back_to_effective_ingestion() {
+        let idx = TRACE_HTML
+            .find("function computeDispatchAggregates")
+            .expect("computeDispatchAggregates missing");
+        let window = &TRACE_HTML[idx..idx + 2400];
+        assert!(
+            window.contains("sumPromptTokensForIngest"),
+            "aggregate must accumulate prompt tokens for the ingestion fallback"
+        );
+        assert!(
+            window.contains("sumTtftMs"),
+            "aggregate must accumulate client TTFT for the ingestion fallback"
+        );
+        // The fallback chain: engine prefill timing first, ingestion second.
+        let fallback = window
+            .find("sumPromptTokensForIngest / (sumTtftMs / 1000.0)")
+            .expect("ingestion fallback expression missing");
+        let engine = window
+            .find("sumPrefillTokens / (sumPrefillMs / 1000.0)")
+            .expect("engine prefill expression missing");
+        assert!(
+            engine < fallback,
+            "engine-measured prefill must take precedence over the ingestion fallback"
+        );
+    }
+
     /// Reasoning-token copy must be grammatically singular/plural, and a
     /// `<= 1` reasoning token with no substantive rationale renders a concise
     /// direct tool call notice instead of the verbose sentence.
