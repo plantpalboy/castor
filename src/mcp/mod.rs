@@ -1609,6 +1609,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stdio_initialize_over_closed_duplex() {
+        // Drives the server-side handshake over an in-memory duplex pair so
+        // the EOF path is deterministic and never touches process stdin: the
+        // client half is dropped immediately, so the server reads EOF while
+        // waiting for the `initialize` request and
+        // `serve_server` returns `ServerInitializeError::ConnectionClosed`.
+        use rmcp::transport::async_rw::AsyncRwTransport;
+        let (client_half, server_half) = tokio::io::duplex(64);
+        drop(client_half);
+        let transport = AsyncRwTransport::<rmcp::RoleServer, _, _>::new_server(
+            server_half,
+            tokio::io::duplex(64).1,
+        );
+        let err = serve_server(CastorMcpServer::new(DEFAULT_TOOL_PREFIX), transport)
+            .await
+            .expect_err("a closed stdin half must fail the initialize handshake");
+        assert!(
+            matches!(
+                err,
+                rmcp::service::ServerInitializeError::ConnectionClosed(_)
+            ),
+            "closed duplex half must yield ConnectionClosed, got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn stdio_purity_initialize_and_tools_list() {
         let (mut child, mut reader, mut stdin, _state_guard) =
             spawn_and_handshake(&[], &[("CASTOR_SYNC_TIMEOUT_SECS", "0")]).await;
