@@ -1294,6 +1294,110 @@ mod tests {
     }
 
     #[test]
+    fn validate_file_syntax_accepts_rust_2024_let_chains() {
+        // Rust 2024 let-chains (`if let ... && let ...`) are valid syntax;
+        // the bundled tree-sitter-rust grammar models them as `let_chain`
+        // nodes and must not trip the syntax gate.
+        let path = std::path::Path::new("src/lib.rs");
+        let content = concat!(
+            "fn main() {\n",
+            "    let x: Option<Option<u32>> = Some(Some(1));\n",
+            "    if let Some(a) = x && let Some(b) = a && b > 0 {\n",
+            "        println!(\"{b}\");\n",
+            "    }\n",
+            "}\n",
+        );
+        assert!(validate_file_syntax(path, content).is_ok());
+        assert_eq!(count_syntax_errors(path, content), Some(0));
+    }
+
+    #[test]
+    fn validate_file_syntax_accepts_let_chain_variants() {
+        // Further let-chain shapes used across the codebase: a let-chain
+        // mixed with a plain boolean condition, a let-chain in a `while`
+        // condition, and a let-chain with an `else` block.
+        let path = std::path::Path::new("src/lib.rs");
+        let shapes = [
+            concat!(
+                "fn f(a: Option<u32>, b: bool) {\n",
+                "    if let Some(x) = a && b {\n",
+                "        println!(\"{x}\");\n",
+                "    }\n",
+                "}\n",
+            ),
+            concat!(
+                "fn f(x: &mut Option<u32>) -> bool {\n",
+                "    while let Some(v) = x.take() && v > 0 {\n",
+                "        return true;\n",
+                "    }\n",
+                "    false\n",
+                "}\n",
+            ),
+            concat!(
+                "fn f(o: Option<Option<u32>>) {\n",
+                "    if let Some(a) = o && let Some(_b) = a {\n",
+                "        println!(\"y\");\n",
+                "    } else {\n",
+                "        println!(\"n\");\n",
+                "    }\n",
+                "}\n",
+            ),
+        ];
+        for content in shapes {
+            assert!(
+                validate_file_syntax(path, content).is_ok(),
+                "valid let-chain rejected: {content}"
+            );
+            assert_eq!(count_syntax_errors(path, content), Some(0));
+        }
+    }
+
+    #[test]
+    fn validate_file_syntax_accepts_every_workspace_rust_file() {
+        // Every `.rs` file under `src/` is a real-world corpus of valid Rust
+        // 2024 (let-chains, async, macros): the gate must accept all of
+        // them, which guards against grammar-level false positives.
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut checked = 0usize;
+        let mut stack = vec![src_dir];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read src dir") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let content = std::fs::read_to_string(&path).expect("read .rs file");
+                    let result = validate_file_syntax(&path, &content);
+                    assert!(
+                        result.is_ok(),
+                        "false-positive syntax rejection for {}: {result:?}",
+                        path.display()
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 10, "expected to check many .rs files, got {checked}");
+    }
+
+    #[test]
+    fn validate_file_syntax_rejects_introduced_parse_errors() {
+        // Genuine breakage must still be caught: an unclosed brace and a
+        // broken expression both yield ERROR nodes.
+        let path = std::path::Path::new("src/lib.rs");
+        let unclosed = "fn main() {\n    if true {\n        println!(\"x\");\n}\n";
+        assert!(validate_file_syntax(path, unclosed).is_err());
+        let broken = "fn main() {\n    let x = 1 +;\n}\n";
+        assert!(validate_file_syntax(path, broken).is_err());
+        // Error counts must rise on breakage so `edit_file`'s delta gate
+        // distinguishes worsening edits from neutral ones.
+        let clean = "fn main() {\n    let x = 1 + 1;\n}\n";
+        let base = count_syntax_errors(path, clean).unwrap();
+        assert_eq!(base, 0);
+        assert!(count_syntax_errors(path, broken).unwrap() > base);
+    }
+
+    #[test]
     fn validate_file_syntax_accepts_valid_typescript() {
         let path = std::path::Path::new("src/app.ts");
         let content = "function greet(name: string): string {\n  return `hi ${name}`;\n}\n";
