@@ -405,13 +405,13 @@ fn resolve_direct_program(program: &str) -> Option<std::path::PathBuf> {
     use std::path::PathBuf;
 
     let looks_like_path = program.contains('/') || program.contains('\\');
+    // Only Windows needs the native-.exe gate; POSIX resolves any executable
+    // on `PATH`, so no platform-specific binding exists on non-Windows targets.
     #[cfg(windows)]
     let is_native_exe = {
         let lower = program.to_ascii_lowercase();
         lower.ends_with(".exe")
     };
-    #[cfg(not(windows))]
-    let is_native_exe = true;
 
     if looks_like_path {
         let candidate = PathBuf::from(program);
