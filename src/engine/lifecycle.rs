@@ -2023,7 +2023,10 @@ mod tests {
             let mut c = std::process::Command::new("sleep");
             c.arg("60");
             #[cfg(unix)]
-            c.process_group(0);
+            {
+                use std::os::unix::process::CommandExt;
+                c.process_group(0);
+            }
             c.spawn().unwrap()
         };
         // The record must carry the same stamps a live `write_pid_record`
