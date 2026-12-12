@@ -21,6 +21,4 @@ export KV_MEM=${KV_MEM:-5261334938}
 export REQ_METRICS=1
 # Server-side reasoning default: xhigh effort when no per-request override is sent.
 export EXTRA_ARGS='--default-chat-template-kwargs {"reasoning_effort":"xhigh"}'
-# Universal Stateful UTF-8 & SSE Stream Sanitizer Proxy (port 18022 -> 18020)
-castor_spawn_proxy
 exec bash single-user/start_qwen.sh

@@ -3,7 +3,7 @@
 # Architecture: DFlash2 + KVarN 245k Context + Context Lookup Drafting
 # Measured Upstream: 131 tok/s single-user, up to 381 tok/s on context quoting
 set -e
-# Common setup: kill stale vLLM/EngineCore, resolve dirs, spawn `castor proxy`.
+# Common setup: kill stale vLLM/EngineCore, resolve dirs.
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib.sh"
 castor_kill_stale
 castor_resolve_dirs
@@ -24,5 +24,4 @@ export KV_MEM=${KV_MEM:-5261334938}
 export REQ_METRICS=1
 export EXTRA_ARGS='--default-chat-template-kwargs {"reasoning_effort":"xhigh"}'
 
-castor_spawn_proxy
 exec bash single-user/start_qwen.sh

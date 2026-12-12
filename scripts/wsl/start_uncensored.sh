@@ -25,6 +25,4 @@ if [ -z "${EXTRA_ARGS:-}" ]; then
   export EXTRA_ARGS='--default-chat-template-kwargs {"reasoning_effort":"xhigh"}'
 fi
 
-# Universal Stateful UTF-8 & SSE Stream Sanitizer Proxy (port 18022 -> 18020)
-castor_spawn_proxy
 exec bash single-user/start_qwen.sh

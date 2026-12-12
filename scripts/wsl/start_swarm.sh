@@ -3,7 +3,7 @@
 # Architecture: Qwen3.8-27B-W4A16-AutoRound-fast + MTP (k=3) + CTX=long (150k)
 # Measured Upstream: 280.9 tok/s aggregate @ C4 (~70 tok/s per stream)
 set -e
-# Common setup: kill stale vLLM/EngineCore, resolve dirs, spawn `castor proxy`.
+# Common setup: kill stale vLLM/EngineCore, resolve dirs.
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib.sh"
 castor_kill_stale
 castor_resolve_dirs
@@ -26,5 +26,4 @@ export VLLM_WSL2_ENABLE_PIN_MEMORY=1
 export REQ_METRICS=1
 export EXTRA_ARGS='--default-chat-template-kwargs {"reasoning_effort":"xhigh"}'
 
-castor_spawn_proxy
 exec bash single-user/start_qwen.sh

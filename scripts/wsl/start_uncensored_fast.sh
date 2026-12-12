@@ -17,5 +17,4 @@ if [ -z "${EXTRA_ARGS:-}" ]; then
   export EXTRA_ARGS='--default-chat-template-kwargs {"reasoning_effort":"xhigh"}'
 fi
 
-castor_spawn_proxy
 exec bash single-user/start_qwen.sh

@@ -58,13 +58,41 @@ if [ ! -L ~/.castor ]; then
 fi
 ln -sfn "$WIN_HOME/.castor" ~/.castor
 
-# WSL-specific MCP config pointing to Castor binary (break any symlink to Windows master)
+# WSL-specific MCP config pointing to Castor binary.
+#
+# NOTE on the shared home: ~/.gemini may be a symlink to (or shared with) the
+# Windows master home, where `castor install` writes a WINDOWS binary path.
+# This script replaces that entry with the WSL binary path on purpose — but
+# say so, because re-running `castor install` from Windows will replace it
+# back (the two sides clobber each other by design; run whichever registration
+# matches the client you actually launch).
 CASTOR_BIN="$REPO_ROOT/target/release/castor"
 if [ ! -f "$CASTOR_BIN" ]; then
   CASTOR_BIN="$REPO_ROOT/target/debug/castor"
 fi
-rm -f ~/.gemini/config/mcp_config.json
-cat << EOF > ~/.gemini/config/mcp_config.json
+MCP_CONFIG="$HOME/.gemini/config/mcp_config.json"
+if [ -f "$MCP_CONFIG" ]; then
+  EXISTING_CMD=$(python3 - "$MCP_CONFIG" << 'PYEOF' 2>/dev/null || true
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as fp:
+        data = json.load(fp)
+    print(data.get("mcpServers", {}).get("castor", {}).get("command", ""))
+except Exception:
+    pass
+PYEOF
+)
+  case "$EXISTING_CMD" in
+    *.exe|[A-Za-z]:*|/mnt/*)
+      echo "[setup_links] WARNING: replacing the existing castor MCP registration"
+      echo "[setup_links]   command '$EXISTING_CMD' (from the Windows side of the shared home)"
+      echo "[setup_links]   with the WSL binary '$CASTOR_BIN'. Running 'castor install'"
+      echo "[setup_links]   on Windows will replace it back."
+      ;;
+  esac
+fi
+mkdir -p "$(dirname "$MCP_CONFIG")"
+cat > "$MCP_CONFIG" << EOF
 {
   "mcpServers": {
     "castor": {
