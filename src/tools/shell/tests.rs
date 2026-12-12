@@ -1007,6 +1007,92 @@ mod run_tests {
 }
 
 // ---------------------------------------------------------------------------
+// Quote- and heredoc-aware scanning regression tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod quote_heredoc_tests {
+    use super::*;
+
+    #[test]
+    fn single_quoted_awk_program_is_not_an_unexpanded_reference() {
+        assert!(validate("awk '$1>900 && $1<1300' data.txt").is_ok());
+        assert!(validate("awk '{print $2}' file").is_ok());
+        assert!(validate("grep '$HOME' notes.txt").is_ok());
+    }
+
+    #[test]
+    fn quoted_delimiter_heredoc_body_is_opaque_data() {
+        for opener in [
+            "python3 - << 'EOF'",
+            "python3 - << \"EOF\"",
+            "python3 - << \\EOF",
+            "python3 - <<- 'EOF'",
+        ] {
+            let cmd = format!(
+                "{opener}\nlet x = ${{y}} + 1;\nrm /etc/passwd\necho $x\nEOF\necho done"
+            );
+            assert!(
+                validate(&cmd).is_ok(),
+                "quoted-delimiter heredoc must not be scanned: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn unquoted_delimiter_heredoc_body_stays_scannable() {
+        // No quotes on the delimiter: the body undergoes expansion, so the
+        // destructive operand inside it is still refused.
+        let cmd = "cat << EOF
+rm -rf /
+EOF";
+        assert!(matches!(
+            validate(cmd),
+            Err(ShellPolicyError::ProtectedRoot(_, _))
+        ));
+    }
+
+    #[test]
+    fn latex_and_prose_in_quotes_are_not_protected_paths() {
+        assert!(validate("echo 'see /etc/passwd for details'").is_ok());
+        assert!(validate("echo \"the path /usr/lib is protected\"").is_ok());
+        assert!(validate("cat << 'NOTE'
+write to /etc/hosts carefully
+NOTE").is_ok());
+    }
+
+    #[test]
+    fn genuine_policy_still_enforced_around_quotes() {
+        // Unquoted destructive verbs are refused regardless of nearby quotes.
+        assert!(matches!(
+            validate("rm -rf /"),
+            Err(ShellPolicyError::ProtectedRoot(_, _))
+        ));
+        assert!(matches!(
+            validate("rm -rf $HOME"),
+            Err(ShellPolicyError::UnexpandedReference(_))
+        ));
+        assert!(matches!(
+            validate("echo $(rm -rf /)"),
+            Err(ShellPolicyError::ProtectedRoot(_, _))
+        ));
+        assert!(matches!(
+            validate("nohup sleep 30"),
+            Err(ShellPolicyError::DetachedProcess(_))
+        ));
+        // A quoted heredoc does not shield a real command outside it.
+        let cmd = "python3 - << 'EOF'
+print(1)
+EOF
+rm -rf /";
+        assert!(matches!(
+            validate(cmd),
+            Err(ShellPolicyError::ProtectedRoot(_, _))
+        ));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // UTF-8 regression tests
 // ---------------------------------------------------------------------------
 

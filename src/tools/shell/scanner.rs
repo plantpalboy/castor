@@ -174,24 +174,280 @@ fn pattern_level_block(cmd: &str) -> Option<&'static str> {
 // Tokenizer and segment splitter
 // ---------------------------------------------------------------------------
 
-fn tokenize(cmd: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    for ch in cmd.chars() {
-        match quote {
-            Some(q) if ch == q => quote = None,
-            None if ch == '"' || ch == '\'' => quote = Some(ch),
-            None if ch == ' ' || ch == '\t' => {
-                if !cur.is_empty() {
-                    tokens.push(std::mem::take(&mut cur));
+/// Heredoc operator spellings: `-` marks delimiter-strip forms (`<<-`,
+/// `<<- 'EOF'`) whose leading tabs the shell strips from each body line.
+fn heredoc_operator_at(s: &str, i: usize) -> Option<(bool, usize)> {
+    let bytes = s.as_bytes();
+    if i + 1 >= bytes.len() || bytes[i] != b'<' || bytes[i + 1] != b'<' {
+        return None;
+    }
+    let strip = bytes.get(i + 2) == Some(&b'-');
+    Some((strip, if strip { i + 3 } else { i + 2 }))
+}
+
+/// Parses the heredoc delimiter word starting at `j` (just past the
+/// operator). A leading quote or backslash escapes the delimiter, making
+/// the body opaque literal data. Returns the delimiter text, the escape
+/// character (when present), and the byte index after the delimiter.
+fn parse_heredoc_delimiter(s: &str, j: usize) -> Option<(String, Option<char>, usize)> {
+    let bytes = s.as_bytes();
+    let mut k = j;
+    while k < bytes.len() && (bytes[k] as char).is_whitespace() {
+        k += 1;
+    }
+    let quote = match bytes.get(k) {
+        Some(&q @ (b'\'' | b'"' | b'\\')) => {
+            Some(q as char)
+        }
+        _ => None,
+    };
+    if quote.is_some() {
+        k += 1;
+    }
+    let start = k;
+    while k < bytes.len() && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_') {
+        k += 1;
+    }
+    if k == start {
+        return None;
+    }
+    let delim = s[start..k].to_string();
+    // A quote character must be closed by its matching quote (`<<'EOF'`);
+    // a backslash escape (`<<` + BS + `EOF`) needs no closing character.
+    if quote == Some('\'') || quote == Some('"') {
+        if bytes.get(k) != Some(&(quote.unwrap() as u8)) {
+            return None;
+        }
+        k += 1;
+    }
+    Some((delim, quote, k))
+}
+
+/// Consumes one heredoc body starting at `start` (the offset just past the
+/// operator line's newline) for delimiter `delim`. `strip` removes leading
+/// tabs from each body line, matching `<<-`. Returns the byte index of the
+/// delimiter's terminating line. An unterminated body ends at end-of-input.
+fn consume_heredoc_body(s: &str, start: usize, delim: &str, strip: bool) -> usize {
+    let mut line_start = start;
+    loop {
+        let mut e = line_start;
+        while e < s.len() && !matches!(s.as_bytes()[e], b'\n' | b'\r') {
+            e += 1;
+        }
+        let raw = &s[line_start..e];
+        let probe = if strip {
+            raw.trim_start_matches('\t')
+        } else {
+            raw
+        };
+        if probe == delim {
+            return line_start;
+        }
+        if e >= s.len() {
+            return s.len();
+        }
+        let mut cur = e + 1;
+        while cur < s.len() && matches!(s.as_bytes()[cur], b'\n' | b'\r') {
+            cur += 1;
+        }
+        line_start = cur;
+    }
+}
+
+/// Splits a command string into `(text, kind)` spans at top level. Kind
+/// semantics: `false` = scanner-visible text (separators, operators,
+/// expansions, and heredoc bodies whose delimiter was NOT quoted); `true` =
+/// double-quoted span — still scanner-visible, but its quote characters are
+/// stripped by [`tokenize`]; `2` = fully opaque literal data the scanner
+/// never inspects: single-quoted strings, unterminated quotes (the remainder
+/// of input), and heredoc bodies whose delimiter was quoted (`<<'EOF'`,
+/// `<<"EOF"`, `<<\EOF`). Heredoc detection is line-based: an unquoted
+/// `<<DELIM` operator arms the delimiter for the line that follows the
+/// operator, and the body starting on that line is classified by the
+/// delimiter's own quoting.
+fn split_scannable(cmd: &str) -> Vec<(String, u8)> {
+    let mut spans: Vec<(String, u8)> = Vec::new();
+    let bytes = cmd.as_bytes();
+    let mut text = String::new();
+    let mut i = 0usize;
+    let mut armed: Option<(String, Option<char>, bool)> = None;
+
+    macro_rules! push_text {
+        () => {
+            if !text.is_empty() {
+                spans.push((std::mem::take(&mut text), 0));
+            }
+        };
+    }
+    macro_rules! push_span {
+        ($s:expr, $kind:expr) => {
+            if !$s.is_empty() {
+                spans.push(($s.to_string(), $kind));
+            }
+        };
+    }
+
+    while i < bytes.len() {
+        // Heredoc body region: begins once a delimiter is armed. The body
+        // runs from here to its delimiter line; a quoted delimiter makes the
+        // body opaque literal data, an unquoted one keeps it scannable.
+        if let Some((delim, quote, strip)) = &armed {
+            // The operator line's terminating newline is not part of the
+            // body, but it IS a command separator: preserve it in the text
+            // so the operator line and the body never glue together.
+            if i < bytes.len() && matches!(bytes[i], b'\n' | b'\r') {
+                text.push('\n');
+                if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                    i += 2;
+                } else {
+                    i += 1;
                 }
             }
-            _ => cur.push(ch),
+            let body_start = i;
+            let end = consume_heredoc_body(cmd, body_start, delim, *strip);
+            if quote.is_some() {
+                push_text!();
+                push_span!(&cmd[body_start..end], 2);
+            } else if end > body_start {
+                // Unquoted delimiter: the body undergoes expansion, so it
+                // stays scanner-visible text — but as its own span, keeping
+                // the line break that separates it from the operator line.
+                push_text!();
+                text.push_str(&cmd[body_start..end]);
+                if !text.ends_with('\n') && !text.ends_with('\r') {
+                    text.push('\n');
+                }
+            }
+            armed = None;
+            // Resume on the line after the delimiter's terminating line.
+            i = end;
+            while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        let ch = bytes[i];
+        match ch {
+            b'\n' | b'\r' => {
+                text.push('\n');
+                i += 1;
+                if i < bytes.len() && bytes[i] == b'\n' && matches!(ch, b'\r') {
+                    i += 1;
+                }
+            }
+            b'\'' => match cmd[i + 1..].find('\'') {
+                Some(off) => {
+                    let end = i + 1 + off + 1;
+                    push_text!();
+                    push_span!(&cmd[i..end], 2);
+                    i = end;
+                }
+                None => {
+                    // Unterminated quote: the remainder is literal data.
+                    push_text!();
+                    push_span!(&cmd[i..], 2);
+                    i = bytes.len();
+                }
+            },
+            b'"' => {
+                let mut j = i + 1;
+                while j < bytes.len() {
+                    match bytes[j] {
+                        b'\\' => {
+                            // Skip the escaped byte without slicing
+                            // mid-character: step one byte, then one
+                            // full character.
+                            j += 1;
+                            if j < bytes.len() {
+                                let c = cmd[j..].chars().next().unwrap();
+                                j += c.len_utf8();
+                            }
+                        }
+                        b'"' => {
+                            j += 1;
+                            break;
+                        }
+                        _ => j += 1,
+                    }
+                }
+                let end = j.min(bytes.len());
+                // The span stays scanner-visible (quote characters included,
+                // so `bash -c "..."` unwrap logic matches) but tokenizes as a
+                // single quote-stripped word.
+                push_text!();
+                push_span!(&cmd[i..end], 1);
+                i = end;
+            }
+            b'\\' if i + 1 < bytes.len() => {
+                text.push_str(&cmd[i..(i + 2).min(bytes.len())]);
+                i += 2;
+            }
+            b'<' if matches!(bytes.get(i + 1), Some(&b'<')) => {
+                if let Some((strip, k)) = heredoc_operator_at(cmd, i)
+                    && let Some((delim, quote, after)) = parse_heredoc_delimiter(cmd, k)
+                {
+                    // The operator and its line remain scannable text; the
+                    // body on the following lines is classified separately.
+                    let mut e = after;
+                    while e < bytes.len() && !matches!(bytes[e], b'\n' | b'\r') {
+                        e += 1;
+                    }
+                    text.push_str(&cmd[i..e]);
+                    i = e;
+                    armed = Some((delim, quote, strip));
+                } else {
+                    text.push('<');
+                    i += 1;
+                }
+            }
+            _ => {
+                let ch_str = cmd[i..].chars().next().unwrap();
+                text.push(ch_str);
+                i += ch_str.len_utf8();
+            }
         }
     }
-    if !cur.is_empty() {
-        tokens.push(cur);
+    push_text!();
+    spans
+}
+
+fn tokenize(cmd: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for (span, kind) in split_scannable(cmd) {
+        match kind {
+            // Opaque literal data never reaches the token stream.
+            2 => {}
+            // A double-quoted span is one word: quote characters are word
+            // delimiters, and the content between them — spaces included —
+            // is a single token. An empty quoted span contributes nothing.
+            1 => {
+                let inner = span.replace('"', "");
+                if !inner.is_empty() {
+                    tokens.push(inner);
+                }
+            }
+            // Scanner-visible text: whitespace-separated words, with quote
+            // characters acting as word delimiters (their content is carried
+            // by the quoted spans above).
+            _ => {
+                let mut cur = String::new();
+                for ch in span.chars() {
+                    if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '"' {
+                        if !cur.is_empty() {
+                            tokens.push(std::mem::take(&mut cur));
+                        }
+                    } else {
+                        cur.push(ch);
+                    }
+                }
+                if !cur.is_empty() {
+                    tokens.push(cur);
+                }
+            }
+        }
     }
     tokens
 }
@@ -241,58 +497,75 @@ fn is_structural_open_byte(s: &str, i: usize) -> bool {
 fn split_segments(cmd: &str) -> Vec<String> {
     let mut segments = Vec::new();
     let mut cur = String::new();
-    let bytes = cmd.as_bytes();
-    let mut quote: Option<u8> = None;
     let mut paren_depth: usize = 0;
     let mut brace_depth: usize = 0;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let ch = bytes[i];
-        if let Some(q) = quote {
-            if ch == q {
-                quote = None;
+    // Literal spans (single-quoted strings, quoted-heredoc bodies) are copied
+    // through verbatim: their contents never split, delimit, or terminate a
+    // segment. Only scanner-visible text is walked for separators.
+    for (span, kind) in split_scannable(cmd) {
+        if kind == 2 {
+            // Literal spans are data, not commands: replace the whole span
+            // with a single inert placeholder word. Its content (which may
+            // contain newlines, separators, or protected paths) never reaches
+            // the segment walker, so it can never be misread as a command.
+            // The span's trailing line structure is preserved so a command
+            // following the heredoc terminator stays on its own line.
+            if !cur.is_empty() && !cur.ends_with(' ') {
+                cur.push(' ');
             }
-            cur.push(ch as char);
-            i += 1;
+            cur.push_str("__literal__");
+            if span.contains('\n') || span.contains('\r') {
+                // The opaque span ended a line: close the current segment so
+                // any command that follows starts fresh.
+                flush_seg(&mut segments, &mut cur);
+            }
             continue;
         }
-        if ch == b'"' || ch == b'\'' {
-            quote = Some(ch);
-            cur.push(ch as char);
-            i += 1;
-            continue;
-        }
-        let closes_outer = ch == b')' && paren_depth > 0;
-        if ch == b'(' && is_structural_open_byte(cmd, i) {
-            paren_depth += 1;
-        } else if ch == b'{' && is_standalone_brace_byte(cmd, i, 1) {
-            brace_depth += 1;
-        } else if ch == b'}' && is_standalone_brace_byte(cmd, i, 1) {
-            brace_depth = brace_depth.saturating_sub(1);
-        }
-        let terminator = ch == b')'
-            && (closes_outer
-                || (i == 0 || is_delimiter_byte(bytes[i - 1])));
-        let at_top_level = paren_depth == 0 && brace_depth == 0;
-        if at_top_level
-            && (matches!(ch, b'&' | b'|' | b';' | b'\n' | b'\r') || terminator)
-        {
-            if matches!(ch, b'&' | b'|') && i + 1 < bytes.len() && bytes[i + 1] == ch {
-                i += 2;
-            } else {
-                i += 1;
-            }
-            if terminator {
+        let bytes = span.as_bytes();
+        let mut i = 0usize;
+        // Newlines inside a scanner-visible span are command separators too
+        // (heredoc bodies arrive as kind-0 text spans); flush at each one so
+        // line structure survives into the segment list.
+        while i < bytes.len() {
+            let ch = bytes[i];
+            if ch == b'\n' || ch == b'\r' {
                 cur.push(ch as char);
+                i += 1;
+                flush_seg(&mut segments, &mut cur);
+                continue;
             }
-            flush_seg(&mut segments, &mut cur);
-            continue;
+            let closes_outer = ch == b')' && paren_depth > 0;
+            if ch == b'(' && is_structural_open_byte(&span, i) {
+                paren_depth += 1;
+            } else if ch == b'{' && is_standalone_brace_byte(&span, i, 1) {
+                brace_depth += 1;
+            } else if ch == b'}' && is_standalone_brace_byte(&span, i, 1) {
+                brace_depth = brace_depth.saturating_sub(1);
+            }
+            let terminator = ch == b')'
+                && (closes_outer
+                    || (i == 0 && cur.is_empty() || is_delimiter_byte(bytes[i.saturating_sub(1)])));
+            let at_top_level = paren_depth == 0 && brace_depth == 0;
+            if at_top_level
+                && (matches!(ch, b'&' | b'|' | b';' | b'\n' | b'\r') || terminator)
+            {
+                if matches!(ch, b'&' | b'|') && i + 1 < bytes.len() && bytes[i + 1] == ch {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                if terminator {
+                    cur.push(ch as char);
+                }
+                flush_seg(&mut segments, &mut cur);
+                continue;
+            }
+            // Multibyte UTF-8: copy the whole character through (delimiters
+            // are ASCII, so a continuation byte never matches any test above).
+            let ch_str = span[i..].chars().next().unwrap();
+            cur.push(ch_str);
+            i += ch_str.len_utf8();
         }
-        // Multibyte UTF-8: copy the whole character through (delimiters are
-        // ASCII, so a continuation byte never matches any test above).
-        let ch_str = cmd[i..].chars().next().unwrap();
-        cur.push(ch_str);
-        i += ch_str.len_utf8();
     }
     flush_seg(&mut segments, &mut cur);
     segments
@@ -663,48 +936,49 @@ fn analyze_group(cmd: &str, cwd: &str, home: &str, depth: usize) -> Result<(), S
         return Ok(());
     }
 
-    let mut quote: Option<char> = None;
+    // Literal spans (single-quoted strings, quoted-heredoc bodies) and
+    // double-quoted spans never open or close a group — quoting suppresses
+    // group syntax — so only bare scanner-visible text counts toward the
+    // bracket state.
     let mut start: Option<(usize, char)> = None;
     let mut close: Option<usize> = None;
     let mut paren: usize = 0;
     let mut brace: usize = 0;
-    for (i, ch) in cmd.char_indices() {
-        if let Some(q) = quote {
-            if ch == q {
-                quote = None;
-            }
-            continue;
-        }
-        if ch == '"' || ch == '\'' {
-            quote = Some(ch);
-            continue;
-        }
-        match ch {
-            '(' => {
-                if start.is_none() && paren == 0 && brace == 0 {
-                    start = Some((i, '('));
+    let mut pos: usize = 0;
+    'scan: for (span, kind) in split_scannable(cmd) {
+        if kind == 0 {
+            for (i, ch) in span.char_indices() {
+                match ch {
+                    '(' => {
+                        if start.is_none() && paren == 0 && brace == 0 {
+                            start = Some((pos + i, '('));
+                        }
+                        paren += 1;
+                    }
+                    ')' => paren = paren.saturating_sub(1),
+                    '{' if is_standalone_brace_byte(cmd, pos + i, 1) => {
+                        if start.is_none() && paren == 0 && brace == 0 {
+                            start = Some((pos + i, '{'));
+                        }
+                        brace += 1;
+                    }
+                    '}' if is_standalone_brace_byte(cmd, pos + i, 1) => {
+                        brace = brace.saturating_sub(1)
+                    }
+                    _ => {}
                 }
-                paren += 1;
-            }
-            ')' => paren = paren.saturating_sub(1),
-            '{' if is_standalone_brace_byte(cmd, i, 1) => {
-                if start.is_none() && paren == 0 && brace == 0 {
-                    start = Some((i, '{'));
+                if let Some((_, k)) = start
+                    && match k {
+                        '(' => paren == 0,
+                        _ => brace == 0,
+                    }
+                {
+                    close = Some(pos + i);
+                    break 'scan;
                 }
-                brace += 1;
             }
-            '}' if is_standalone_brace_byte(cmd, i, 1) => brace = brace.saturating_sub(1),
-            _ => {}
         }
-        if let Some((_, k)) = start
-            && match k {
-                '(' => paren == 0,
-                _ => brace == 0,
-            }
-        {
-            close = Some(i);
-            break;
-        }
+        pos += span.len();
     }
 
     let (Some((s, _)), Some(c)) = (start, close) else {
@@ -769,53 +1043,50 @@ fn analyze_case(cmd: &str, cwd: &str, home: &str, depth: usize) -> Result<(), Sh
     }
     let region = &tail[..body_end];
 
-    let mut quote: Option<char> = None;
     let mut paren: usize = 0;
     let mut brace: usize = 0;
     let mut body_start: Option<usize> = None;
+    let flush_body = |s: usize, e: usize| -> Result<(), ShellPolicyError> {
+        let body = &region[s..e];
+        if !body.trim().is_empty() {
+            analyze_command(body, cwd, home, depth + 1)
+        } else {
+            Ok(())
+        }
+    };
+    // Literal spans (single-quoted strings, quoted-heredoc bodies) never
+    // delimit a case body; only scanner-visible text does.
     let mut i = 0;
-    while i < region.len() {
-        let ch = region[i..].chars().next().unwrap();
-        if let Some(q) = quote {
-            if ch == q {
-                quote = None;
+    for (span, kind) in split_scannable(region) {
+        if kind != 2 {
+            let mut j = 0;
+            while j < span.len() {
+                let ch = span[j..].chars().next().unwrap();
+                match ch {
+                    '(' if is_structural_open_byte(region, i + j) => paren += 1,
+                    ')' if paren > 0 => paren -= 1,
+                    '{' if is_standalone_brace_byte(region, i + j, 1) => brace += 1,
+                    '}' if is_standalone_brace_byte(region, i + j, 1) => {
+                        brace = brace.saturating_sub(1)
+                    }
+                    _ => {}
+                }
+                let at_top = paren == 0 && brace == 0;
+                if at_top && ch == ')' {
+                    if let Some(s) = body_start.take() {
+                        flush_body(s, i + j)?;
+                    }
+                    body_start = Some(i + j + 1);
+                } else if at_top && ch == ';' && region[i + j + 1..].starts_with(';') {
+                    if let Some(s) = body_start.take() {
+                        flush_body(s, i + j)?;
+                    }
+                    j += 1;
+                }
+                j += ch.len_utf8();
             }
-            i += ch.len_utf8();
-            continue;
         }
-        if ch == '"' || ch == '\'' {
-            quote = Some(ch);
-            i += 1;
-            continue;
-        }
-        match ch {
-            '(' if is_structural_open_byte(region, i) => paren += 1,
-            ')' if paren > 0 => paren -= 1,
-            '{' if is_standalone_brace_byte(region, i, 1) => brace += 1,
-            '}' if is_standalone_brace_byte(region, i, 1) => brace = brace.saturating_sub(1),
-            _ => {}
-        }
-        let at_top = paren == 0 && brace == 0;
-        let flush_body = |s: usize, e: usize| -> Result<(), ShellPolicyError> {
-            let body = &region[s..e];
-            if !body.trim().is_empty() {
-                analyze_command(body, cwd, home, depth + 1)
-            } else {
-                Ok(())
-            }
-        };
-        if at_top && ch == ')' {
-            if let Some(s) = body_start.take() {
-                flush_body(s, i)?;
-            }
-            body_start = Some(i + 1);
-        } else if at_top && ch == ';' && region[i + 1..].starts_with(';') {
-            if let Some(s) = body_start.take() {
-                flush_body(s, i)?;
-            }
-            i += 1;
-        }
-        i += ch.len_utf8();
+        i += span.len();
     }
     if let Some(s) = body_start {
         let body = &region[s..];
@@ -835,70 +1106,59 @@ fn analyze_substitutions(
     if depth >= MAX_GROUP_DEPTH {
         return Ok(());
     }
-    let mut quote: Option<char> = None;
-    let mut i = 0;
-    while i < cmd.len() {
-        let ch = cmd[i..].chars().next().unwrap();
-        if let Some(q) = quote {
-            if ch == q {
-                quote = None;
-            }
-            i += ch.len_utf8();
+    // Literal spans (single-quoted strings, quoted-heredoc bodies) never
+    // contain a live `$(...)` or backtick substitution; only scanner-visible
+    // text is walked.
+    for (span, kind) in split_scannable(cmd) {
+        if kind == 2 {
             continue;
         }
-        if ch == '"' || ch == '\'' {
-            quote = Some(ch);
-            i += 1;
-            continue;
-        }
-        if ch == '$' && cmd[i + 1..].starts_with('(') {
-            let mut paren = 1usize;
-            let mut j = i + 2;
-            while j < cmd.len() && paren > 0 {
-                let cj = cmd[j..].chars().next().unwrap();
-                if quote.is_none() {
-                    if cj == '"' || cj == '\'' {
-                        quote = Some(cj);
-                    } else if cj == '(' {
+        let mut i = 0;
+        while i < span.len() {
+            let ch = span[i..].chars().next().unwrap();
+            if ch == '$' && span[i + 1..].starts_with('(') {
+                let mut paren = 1usize;
+                let mut j = i + 2;
+                while j < span.len() && paren > 0 {
+                    let cj = span[j..].chars().next().unwrap();
+                    if cj == '(' {
                         paren += 1;
                     } else if cj == ')' {
                         paren -= 1;
                     }
-                } else if cj == quote.unwrap() {
-                    quote = None;
+                    j += cj.len_utf8();
                 }
-                j += cj.len_utf8();
-            }
-            if paren == 0 && j <= cmd.len() {
-                let body = &cmd[i + 2..j - 1];
-                if !body.trim().is_empty() {
-                    analyze_command(body, cwd, home, depth + 1)?;
+                if paren == 0 && j <= span.len() {
+                    let body = &span[i + 2..j - 1];
+                    if !body.trim().is_empty() {
+                        analyze_command(body, cwd, home, depth + 1)?;
+                    }
+                    i = j;
+                    continue;
                 }
-                i = j;
-                continue;
+                break;
             }
-            break;
+            if ch == '`' {
+                let mut j = i + 1;
+                while j < span.len() {
+                    let cj = span[j..].chars().next().unwrap();
+                    if cj == '`' {
+                        break;
+                    }
+                    j += cj.len_utf8();
+                }
+                if j < span.len() {
+                    let body = &span[i + 1..j];
+                    if !body.trim().is_empty() {
+                        analyze_command(body, cwd, home, depth + 1)?;
+                    }
+                    i = j + 1;
+                    continue;
+                }
+                break;
+            }
+            i += ch.len_utf8();
         }
-        if ch == '`' {
-            let mut j = i + 1;
-            while j < cmd.len() {
-                let cj = cmd[j..].chars().next().unwrap();
-                if cj == '`' {
-                    break;
-                }
-                j += cj.len_utf8();
-            }
-            if j < cmd.len() {
-                let body = &cmd[i + 1..j];
-                if !body.trim().is_empty() {
-                    analyze_command(body, cwd, home, depth + 1)?;
-                }
-                i = j + 1;
-                continue;
-            }
-            break;
-        }
-        i += ch.len_utf8();
     }
     Ok(())
 }
@@ -1097,8 +1357,12 @@ fn analyze_segment(cmd: &str, cwd: &str, home: &str, depth: usize) -> Result<(),
 }
 
 fn analyze_command(cmd: &str, cwd: &str, home: &str, depth: usize) -> Result<(), ShellPolicyError> {
-    if let Some(sig) = pattern_level_block(cmd) {
-        return Err(ShellPolicyError::ProhibitedPattern(sig.to_string()));
+    // Pattern-level blocks fire on scanner-visible text only: a quoted
+    // literal or quoted-heredoc body is data, never a command.
+    for (span, kind) in split_scannable(cmd) {
+        if kind != 2 && let Some(sig) = pattern_level_block(&span) {
+            return Err(ShellPolicyError::ProhibitedPattern(sig.to_string()));
+        }
     }
     for seg in split_segments(cmd) {
         analyze_segment(&seg, cwd, home, depth)?;

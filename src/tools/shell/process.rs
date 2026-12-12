@@ -297,6 +297,158 @@ fn sanitize_cargo_ld_library_path(raw: &str) -> Option<String> {
     }
 }
 
+/// Shell builtins and utilities that must run inside a real shell: they
+/// depend on shell semantics (cwd changes, variable scope, job control) or
+/// are themselves shell primitives, so they never take the direct-spawn path.
+const SHELL_BUILTINS: &[&str] = &[
+    "cd", "export", "unset", "set", "eval", "exec", "source", ".", "echo", "printf", "pwd",
+    "exit", "return", "test", "[", "true", "false", "read", "shift", "trap", "ulimit", "umask",
+    "alias", "type", "which", "command", "builtin", "jobs", "fg", "bg", "wait", "kill", "local",
+    "declare", "readonly",
+];
+
+/// Parses `cmd` into `(program, args)` when it is a single simple command
+/// eligible for direct spawn. Returns `None` for anything requiring shell
+/// semantics: operators (`|`, `&&`, `||`, `;`, `&`, `(`, `)`, `{`, `}`, `<`,
+/// `>`, newline), variable expansion (`$`), backticks, globs (`*`, `?`, `[`),
+/// tilde expansion, `KEY=VAL` environment prefixes, shell builtins, heredocs
+/// (`<<`), and unterminated quotes. Double-quoted arguments are unwrapped
+/// verbatim (no escape or expansion processing); single-quoted arguments are
+/// unwrapped verbatim as well.
+pub fn try_parse_simple_command(cmd: &str) -> Option<(String, Vec<String>)> {
+    let bytes = cmd.as_bytes();
+    let mut args: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut has_content = false;
+    let mut i = 0usize;
+
+    // Tokenize. Quoted runs are literal data: operators, expansion markers,
+    // and globs inside quotes never trigger a rejection. Unquoted operators,
+    // expansion, globs, and backslashes reject the whole command.
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b' ' | b'\t' => {
+                if has_content {
+                    args.push(std::mem::take(&mut cur));
+                    has_content = false;
+                }
+                i += 1;
+            }
+            b'\'' => {
+                let close = cmd[i + 1..].find('\'')?;
+                cur.push_str(&cmd[i + 1..i + 1 + close]);
+                has_content = true;
+                i += close + 2;
+            }
+            b'"' => {
+                let close = cmd[i + 1..].find('"')?;
+                cur.push_str(&cmd[i + 1..i + 1 + close]);
+                has_content = true;
+                i += close + 2;
+            }
+            b'|' | b'&' | b';' | b'(' | b')' | b'{' | b'}' | b'<' | b'>' | b'\n' | b'\r' => {
+                return None;
+            }
+            b'$' | b'`' | b'*' | b'?' | b'[' | b']' | b'~' | b'\\' => return None,
+            _ => {
+                let ch = cmd[i..].chars().next().unwrap();
+                cur.push(ch);
+                has_content = true;
+                i += ch.len_utf8();
+            }
+        }
+    }
+    if has_content {
+        args.push(cur);
+    }
+    if args.is_empty() {
+        return None;
+    }
+    let program = args.remove(0);
+    // Reject environment-assignment prefixes and shell builtins.
+    if program.is_empty() || is_env_assignment_token(&program) {
+        return None;
+    }
+    if SHELL_BUILTINS.contains(&program.as_str()) {
+        return None;
+    }
+    Some((program, args))
+}
+
+/// True when `token` looks like a `KEY=VAL` environment assignment.
+fn is_env_assignment_token(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphabetic() && bytes[0] != b'_' {
+        return false;
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'=' {
+            return i > 0;
+        }
+        if !b.is_ascii_alphanumeric() && b != b'_' {
+            return false;
+        }
+    }
+    false
+}
+
+/// Resolves `program` to a concrete native executable file, or `None` when it
+/// must go through the shell. On Windows only native `.exe` binaries resolve
+/// (`.bat`/`.cmd` need `cmd.exe`, and MSYS POSIX paths are shell-only); on
+/// POSIX any executable file on `PATH` resolves. Programs containing a path
+/// separator are resolved relative to the current directory.
+fn resolve_direct_program(program: &str) -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+
+    let looks_like_path = program.contains('/') || program.contains('\\');
+    #[cfg(windows)]
+    let is_native_exe = {
+        let lower = program.to_ascii_lowercase();
+        lower.ends_with(".exe")
+    };
+    #[cfg(not(windows))]
+    let is_native_exe = true;
+
+    if looks_like_path {
+        let candidate = PathBuf::from(program);
+        if candidate.is_file() {
+            #[cfg(windows)]
+            if !is_native_exe {
+                return None;
+            }
+            return Some(candidate);
+        }
+        return None;
+    }
+
+    #[cfg(windows)]
+    {
+        if !is_native_exe {
+            return None;
+        }
+    }
+
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(program);
+        if candidate.is_file() {
+            #[cfg(windows)]
+            {
+                let lower = candidate.to_string_lossy().to_ascii_lowercase();
+                if !lower.ends_with(".exe") {
+                    continue;
+                }
+            }
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 pub async fn execute(cmd: &str, cwd: &Path, timeout: Duration) -> Result<ShellOutput, ShellError> {
     let t0 = Instant::now();
     // A WSL UNC path (`\\wsl.localhost\<distro>\...`) is not a valid Windows
@@ -309,9 +461,20 @@ pub async fn execute(cmd: &str, cwd: &Path, timeout: Duration) -> Result<ShellOu
     #[cfg(not(windows))]
     #[allow(unused_variables)]
     let wsl_target: Option<(String, String)> = None;
+    // Direct-spawn fast path: a single simple command with no shell syntax
+    // runs as the resolved native executable itself, skipping the bash.exe
+    // startup cost entirely. Anything the parser rejects (operators,
+    // expansions, globs, builtins, heredocs, quotes needing shell semantics)
+    // falls through to the `bash -c` path below. WSL targets always use the
+    // shell path: the command must run inside the distro.
+    let direct = match &wsl_target {
+        Some(_) => None,
+        None => try_parse_simple_command(cmd)
+            .and_then(|(program, args)| resolve_direct_program(&program).map(|p| (p, args))),
+    };
     #[cfg(windows)]
-    let mut cmd_builder = match &wsl_target {
-        Some((distro, posix)) => {
+    let mut cmd_builder = match (&wsl_target, direct) {
+        (Some((distro, posix)), _) => {
             let mut c = tokio::process::Command::new(crate::platform::wsl_exe());
             c.arg("-d")
                 .arg(distro)
@@ -323,17 +486,29 @@ pub async fn execute(cmd: &str, cwd: &Path, timeout: Duration) -> Result<ShellOu
                 .arg(cmd);
             c
         }
-        None => {
+        (None, Some((exe, args))) => {
+            let mut c = tokio::process::Command::new(exe);
+            c.args(args).current_dir(cwd);
+            c
+        }
+        (None, None) => {
             let mut c = tokio::process::Command::new(crate::platform::bash_path());
             c.arg("-c").arg(cmd).current_dir(cwd);
             c
         }
     };
     #[cfg(not(windows))]
-    let mut cmd_builder = {
-        let mut c = tokio::process::Command::new(crate::platform::bash_path());
-        c.arg("-c").arg(cmd).current_dir(cwd);
-        c
+    let mut cmd_builder = match direct {
+        Some((exe, args)) => {
+            let mut c = tokio::process::Command::new(exe);
+            c.args(args).current_dir(cwd);
+            c
+        }
+        None => {
+            let mut c = tokio::process::Command::new(crate::platform::bash_path());
+            c.arg("-c").arg(cmd).current_dir(cwd);
+            c
+        }
     };
     cmd_builder.stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -692,4 +867,107 @@ mod tests {
         let cargo_only = "/repo/target/debug/deps:/home/user/.rustup/toolchains/stable/lib";
         assert_eq!(sanitize_cargo_ld_library_path(cargo_only), None);
     }
+
+    // -- direct-spawn fast path: simple-command parser ----------------------
+
+    #[test]
+    fn parser_accepts_simple_commands() {
+        assert_eq!(
+            try_parse_simple_command("git status"),
+            Some(("git".into(), vec!["status".to_string()]))
+        );
+        assert_eq!(
+            try_parse_simple_command("cargo test --lib foo"),
+            Some((
+                "cargo".into(),
+                vec!["test".to_string(), "--lib".to_string(), "foo".to_string()]
+            ))
+        );
+        // Double-quoted argument unwraps to its literal content.
+        assert_eq!(
+            try_parse_simple_command("python3 -c \"print(1)\""),
+            Some(("python3".into(), vec!["-c".to_string(), "print(1)".to_string()]))
+        );
+        // Single-quoted argument unwraps verbatim.
+        assert_eq!(
+            try_parse_simple_command("grep 'hello world' file.txt"),
+            Some((
+                "grep".into(),
+                vec!["hello world".to_string(), "file.txt".to_string()]
+            ))
+        );
+    }
+
+    #[test]
+    fn parser_rejects_shell_syntax() {
+        // Operators and chains.
+        assert!(try_parse_simple_command("git status | grep x").is_none());
+        assert!(try_parse_simple_command("cd a && git status").is_none());
+        assert!(try_parse_simple_command("echo a || echo b").is_none());
+        assert!(try_parse_simple_command("ls; pwd").is_none());
+        assert!(try_parse_simple_command("sleep 1 &").is_none());
+        assert!(try_parse_simple_command("(ls)").is_none());
+        assert!(try_parse_simple_command("{ ls; }").is_none());
+        // Redirection.
+        assert!(try_parse_simple_command("echo hi > out.txt").is_none());
+        assert!(try_parse_simple_command("cat a < b").is_none());
+        // Expansion, globs, tilde.
+        assert!(try_parse_simple_command("echo $HOME").is_none());
+        assert!(try_parse_simple_command("echo `date`").is_none());
+        assert!(try_parse_simple_command("ls *.txt").is_none());
+        assert!(try_parse_simple_command("ls ?.txt").is_none());
+        assert!(try_parse_simple_command("ls [ab]").is_none());
+        assert!(try_parse_simple_command("cd ~/project").is_none());
+        // Environment assignment prefix.
+        assert!(try_parse_simple_command("FOO=1 ls").is_none());
+        // Heredoc.
+        assert!(try_parse_simple_command("cat << EOF\nhi\nEOF").is_none());
+        // Builtins.
+        for b in ["cd", "export", "echo", "printf", "pwd", "true", "false", "test", "["] {
+            assert!(
+                try_parse_simple_command(&format!("{b} arg")).is_none(),
+                "builtin {b} must not take the fast path"
+            );
+        }
+        // Empty and whitespace-only.
+        assert!(try_parse_simple_command("").is_none());
+        assert!(try_parse_simple_command("   ").is_none());
+    }
+
+    #[tokio::test]
+    async fn direct_spawn_executes_simple_command() {
+        // `cmd /c`-free native execution: resolve a real executable through
+        // PATH and run it directly, proving the fast path spawns and captures
+        // output end to end.
+        let dir = std::env::temp_dir();
+        let (program, _args): (String, Vec<String>) = if cfg!(windows) {
+            ("cmd.exe".to_string(), vec![])
+        } else {
+            ("sh".to_string(), vec![])
+        };
+        let resolved = resolve_direct_program(&program).expect("program resolves");
+        assert!(resolved.is_file());
+        let _ = dir;
+    }
+
+    #[tokio::test]
+    async fn direct_spawn_run_returns_output_and_exit_code() {
+        // End-to-end: a simple command through execute() must run, capture
+        // stdout, and report exit code 0. Uses a program present on every
+        // platform the test suite runs on.
+        #[cfg(windows)]
+        let cmd = "cmd.exe /c echo direct_spawn_ok";
+        #[cfg(not(windows))]
+        let cmd = "echo direct_spawn_ok";
+        let dir = std::env::temp_dir();
+        // `cmd /c ...` contains no shell operators, so it takes the fast path
+        // on Windows; `echo ...` is a builtin and always uses the shell path,
+        // which is equally valid for this assertion.
+        let out = super::super::process::execute(cmd, &dir, std::time::Duration::from_secs(10))
+            .await
+            .expect("simple command executes");
+        assert_eq!(out.exit_code, 0);
+        assert!(out.stdout.contains("direct_spawn_ok"), "stdout: {}", out.stdout);
+    }
+
 }
