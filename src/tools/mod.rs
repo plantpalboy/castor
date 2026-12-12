@@ -107,10 +107,10 @@ impl CompositeExecutor {
 
     /// Set the active task's working directory (canonicalized through the OS
     /// symlink layer). When set, relative `read_file` / `write_file` /
-    /// `edit_file` / `list_dir` / `search_code` paths resolve against it, and
-    /// the `bash` tool spawns its child in it. When unset, all of these fall
-    /// back to the workspace root — so an omitted `cwd` preserves the prior
-    /// behavior exactly.
+    /// `edit_file` / `list_dir` / `search_code` / `ast_search` / `ast_replace`
+    /// paths resolve against it, and the `bash` tool spawns its child in it.
+    /// When unset, all of these fall back to the workspace root — so an
+    /// omitted `cwd` preserves the prior behavior exactly.
     ///
     /// The value is canonicalized so a symlinked cwd (e.g. a user-relocated
     /// `/home/user -> /data/home`) and a differently-cased volume spelling
@@ -121,6 +121,14 @@ impl CompositeExecutor {
         self.fs = self.fs.clone().with_base(Some(canonical.clone()));
         self.cwd = Some(canonical);
         self
+    }
+
+    /// The base directory relative filesystem tools resolve against: the
+    /// active task cwd when one is set (`with_cwd`), otherwise the workspace
+    /// root. The AST tools resolve their `path` argument against this so they
+    /// honor the same cwd contract as `read_file` / `search_code`.
+    fn resolution_root(&self) -> PathBuf {
+        self.cwd.clone().unwrap_or_else(|| self.workspace_root.clone())
     }
 
     /// Set an explicit WebClient (useful for testing with mock base URLs).
@@ -145,6 +153,17 @@ impl CompositeExecutor {
             schemas.extend(ext_schemas);
         }
         schemas
+    }
+
+    /// Gracefully shut down the extension bridge's children (closing each
+    /// transport and killing any process group that refuses to close) and take
+    /// the bridge out of the executor, so the executor's own `Drop` never has
+    /// to fall back to the synchronous kill path. Idempotent: a second call on
+    /// an executor whose bridge was already taken is a no-op.
+    pub async fn shutdown_extensions(&mut self) {
+        if let Some(bridge) = self.extensions.take() {
+            bridge.shutdown_all().await;
+        }
     }
 }
 
@@ -420,7 +439,7 @@ impl ToolExecutor for CompositeExecutor {
                     .get("path")
                     .and_then(|v| v.as_str())
                     .map(str::to_string);
-                let root = self.workspace_root.clone();
+                let root = self.resolution_root();
                 let search = tokio::task::spawn_blocking(move || {
                     ast::ast_search(&root, &pattern, &lang, path.as_deref())
                 })
@@ -500,7 +519,7 @@ impl ToolExecutor for CompositeExecutor {
                     .get("path")
                     .and_then(|v| v.as_str())
                     .map(str::to_string);
-                let root = self.workspace_root.clone();
+                let root = self.resolution_root();
                 let replace = tokio::task::spawn_blocking(move || {
                     ast::ast_replace(&root, &pattern, &replacement, &lang, path.as_deref())
                 })
@@ -832,6 +851,57 @@ mod tests {
             prefix.chars().count(),
             500,
             "per-match snippet must cap at 500 chars"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// `ast_search` / `ast_replace` must resolve their `path` argument against
+    /// the active task cwd (`with_cwd`), not the workspace root — the same
+    /// contract `read_file` / `search_code` already honor.
+    #[cfg(feature = "ast")]
+    #[tokio::test]
+    async fn ast_tools_resolve_paths_against_active_cwd() {
+        let (ws, _guard) = temp_workspace();
+        let sub = ws.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(
+            sub.join("a.rs"),
+            "fn target_fn() {\n    let x = 1;\n}\n",
+        )
+        .unwrap();
+
+        let executor = CompositeExecutor::new(&ws, None)
+            .expect("failed to create executor")
+            .with_cwd(sub.clone());
+
+        // Search scoped to a file inside the cwd: resolves against the cwd.
+        let out = executor
+            .execute(
+                "ast_search",
+                r#"{"pattern":"fn target_fn() { $$$BODY }","lang":"rs","path":"a.rs"}"#,
+            )
+            .await
+            .expect("ast_search must resolve the path against the active cwd");
+        assert!(
+            out.text.contains("target_fn"),
+            "expected a match from sub/a.rs: {}",
+            out.text
+        );
+
+        // Replace inside the same file: also resolved against the cwd.
+        let res = executor
+            .execute(
+                "ast_replace",
+                r#"{"pattern":"let x = 1;","replacement":"let x = 42;","lang":"rs","path":"a.rs"}"#,
+            )
+            .await
+            .expect("ast_replace must resolve the path against the active cwd");
+        assert!(res.text.contains("Replaced"), "got: {}", res.text);
+        let updated = std::fs::read_to_string(sub.join("a.rs")).unwrap();
+        assert!(
+            updated.contains("let x = 42;"),
+            "replacement must land in sub/a.rs: {updated}"
         );
 
         let _ = std::fs::remove_dir_all(&ws);

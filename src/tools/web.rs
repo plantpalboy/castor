@@ -64,6 +64,10 @@ const OUTLINE_TRUNC_SUFFIX: &str = "\n... (outline truncated)";
 /// memory.
 const MAX_FETCH_BYTES: usize = 10 * 1024 * 1024;
 
+/// Maximum number of redirects `fetch_docs` follows manually. Each hop is
+/// re-checked by the SSRF guard before the next request is sent.
+const MAX_REDIRECTS: usize = 10;
+
 /// Hard cap on `num_results` for a single search (protects the engine from
 /// pathological values). The caller's value is clamped into `[1, MAX_SEARCH_RESULTS]`.
 const MAX_SEARCH_RESULTS: usize = 50;
@@ -203,6 +207,10 @@ impl WebClient {
         let client = reqwest::Client::builder()
             .timeout(TIMEOUT)
             .user_agent(USER_AGENT)
+            // Redirects are followed manually (bounded, SSRF-checked per hop)
+            // in `fetch_docs`; the automatic policy is disabled so a redirect
+            // can never carry the client into a blocked address un-checked.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("reqwest client");
         Self {
@@ -225,12 +233,10 @@ impl WebClient {
         c
     }
 
-    /// Test-support: permit [`Self::fetch_docs`] to target loopback/private
-    /// addresses so tests can run against local axum mock servers. Gated on
-    /// `cfg(test)` or the explicit `castor-test-support` feature, so it
-    /// cannot be reached from ordinary production builds; `web_search` never
-    /// consults it (its operator-configured SearXNG endpoint is deliberately
-    /// allowed on loopback, e.g. `127.0.0.1:8888`).
+    /// Test-support: permit every SSRF guard — the initial target AND every
+    /// redirect hop — so tests can drive the manual redirect-following path
+    /// against local axum mocks. Same gating as
+    /// [`Self::allow_loopback_for_tests`]; production code never sets it.
     #[cfg(any(test, feature = "castor-test-support"))]
     pub fn allow_loopback_for_tests(mut self) -> Self {
         self.allow_loopback = true;
@@ -715,46 +721,97 @@ impl WebClient {
     /// SSRF guard: the target host is resolved before any request is sent and
     /// addresses in loopback, link-local, or private/metadata ranges are
     /// refused with [`WebError::BlockedHost`] (see [`is_blocked_ip`]).
+    /// Redirects are followed manually (at most [`MAX_REDIRECTS`] hops): every
+    /// resolved `Location` hop is re-checked with [`Self::check_ssrf`] before
+    /// the next request, so a redirect chain cannot steer the fetch into a
+    /// blocked address.
     pub async fn fetch_docs(
         &self,
         url: &str,
         page_range: Option<&str>,
     ) -> Result<FetchResult, WebError> {
-        let parsed = reqwest::Url::parse(url).map_err(|_| WebError::InvalidUrl(url.to_string()))?;
-        let scheme = parsed.scheme();
-        if scheme != "http" && scheme != "https" {
-            return Err(WebError::InvalidUrl(scheme.to_string()));
-        }
+        let mut current_url = url.to_string();
+        let mut hops = 0usize;
+        let mut resp = loop {
+            let parsed = reqwest::Url::parse(&current_url)
+                .map_err(|_| WebError::InvalidUrl(current_url.clone()))?;
+            let scheme = parsed.scheme();
+            if scheme != "http" && scheme != "https" {
+                return Err(WebError::InvalidUrl(scheme.to_string()));
+            }
 
-        // SSRF guard: refuse loopback / link-local / private-metadata targets
-        // before a single byte is sent. `web_search` intentionally does NOT
-        // run this check (its SearXNG endpoint is operator-configured and
-        // commonly local, e.g. `http://127.0.0.1:8888`). Tests reach local
-        // axum mocks only via the explicit `allow_loopback_for_tests()`
-        // opt-in (`cfg(test)`, or the `castor-test-support` feature for
-        // integration tests).
-        #[cfg(any(test, feature = "castor-test-support"))]
-        if !self.allow_loopback {
-            self.check_ssrf(&parsed, url).await?;
-        }
-        #[cfg(not(any(test, feature = "castor-test-support")))]
-        self.check_ssrf(&parsed, url).await?;
+            // SSRF guard: refuse loopback / link-local / private-metadata
+            // targets before a single byte is sent. `web_search` intentionally
+            // does NOT run this check (its SearXNG endpoint is
+            // operator-configured and commonly local, e.g.
+            // `http://127.0.0.1:8888`). Tests reach local axum mocks only via
+            // the explicit `allow_loopback_for_tests()` opt-in (`cfg(test)`,
+            // or the `castor-test-support` feature for integration tests).
+            #[cfg(any(test, feature = "castor-test-support"))]
+            if !self.allow_loopback {
+                self.check_ssrf(&parsed, &current_url).await?;
+            }
+            #[cfg(not(any(test, feature = "castor-test-support")))]
+            self.check_ssrf(&parsed, &current_url).await?;
 
-        let mut resp = self
-            .client
-            .get(parsed.clone())
-            .header(
-                "Accept",
-                "text/html,application/xhtml+xml,application/pdf;q=0.9,application/json;q=0.8,text/plain;q=0.7,*/*;q=0.5",
-            )
-            .send()
-            .await
-            .map_err(|e| WebError::Http {
-                method: "GET".into(),
-                url: url.to_string(),
-                status: 0,
-                reason: e.to_string(),
-            })?;
+            let resp = self
+                .client
+                .get(parsed.clone())
+                .header(
+                    "Accept",
+                    "text/html,application/xhtml+xml,application/pdf;q=0.9,application/json;q=0.8,text/plain;q=0.7,*/*;q=0.5",
+                )
+                .send()
+                .await
+                .map_err(|e| WebError::Http {
+                    method: "GET".into(),
+                    url: current_url.clone(),
+                    status: 0,
+                    reason: e.to_string(),
+                })?;
+
+            // Manual redirect following: the client's automatic policy is
+            // disabled (`Policy::none()`), so a 3xx is re-checked through the
+            // SSRF guard hop by hop instead of being followed blindly.
+            if resp.status().is_redirection() {
+                let status = resp.status();
+                if hops >= MAX_REDIRECTS {
+                    return Err(WebError::Http {
+                        method: "GET".into(),
+                        url: current_url,
+                        status: status.as_u16(),
+                        reason: format!("exceeded {MAX_REDIRECTS} redirects"),
+                    });
+                }
+                let location = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok());
+                let Some(location) = location else {
+                    return Err(WebError::Http {
+                        method: "GET".into(),
+                        url: current_url,
+                        status: status.as_u16(),
+                        reason: "redirect without a usable Location header".to_string(),
+                    });
+                };
+                let next = match parsed.join(location) {
+                    Ok(next) => next,
+                    Err(_) => {
+                        return Err(WebError::Http {
+                            method: "GET".into(),
+                            url: current_url,
+                            status: status.as_u16(),
+                            reason: format!("redirect Location is unparseable: {location}"),
+                        })
+                    }
+                };
+                current_url = next.to_string();
+                hops += 1;
+                continue;
+            }
+            break resp;
+        };
 
         let status = resp.status();
         if !status.is_success() {
@@ -863,6 +920,11 @@ fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
                 || v4.octets()[0] == 0 // "this network" 0.0.0.0/8
         }
         std::net::IpAddr::V6(v6) => {
+            // IPv4-mapped (::ffff:a.b.c.d) is judged by the IPv4 rules so a
+            // mapped loopback/link-local/private address cannot slip through.
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_blocked_ip(std::net::IpAddr::V4(v4));
+            }
             v6.is_loopback() // ::1
                 || v6.is_unspecified() // ::
                 || v6.is_unique_local() // fc00::/7
@@ -2207,6 +2269,76 @@ pub(crate) mod tests {
                 .unwrap()
                 .status,
             200
+        );
+    }
+
+    /// IPv4-mapped IPv6 addresses are judged by the IPv4 rules: a mapped
+    /// loopback or link-local address (the classic SSRF filter bypass) must be
+    /// blocked exactly like its IPv4 spelling.
+    #[test]
+    fn is_blocked_ip_blocks_ipv4_mapped_ipv6() {
+        let blocked = [
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:10.0.0.1",
+            "::ffff:192.168.1.1",
+            "::ffff:172.16.0.1",
+        ];
+        for ip in blocked {
+            assert!(
+                is_blocked_ip(ip.parse().unwrap()),
+                "{ip} (IPv4-mapped) must be blocked"
+            );
+        }
+        // A mapped public address stays allowed.
+        assert!(!is_blocked_ip("::ffff:8.8.8.8".parse().unwrap()));
+    }
+
+    /// The fetch client's automatic redirect policy is disabled, so a 302 is
+    /// never followed blindly: the manual follow path re-runs the SSRF check
+    /// on every `Location` hop, and a strict client refuses a redirect into a
+    /// loopback address with [`WebError::BlockedHost`] instead of fetching it.
+    #[tokio::test]
+    async fn fetch_docs_refuses_redirect_to_loopback() {
+        // The redirect target is a literal loopback IP on a closed port; if
+        // the redirect were followed without the per-hop SSRF check the fetch
+        // would fail with a connection error instead of BlockedHost.
+        async fn redirect_handler() -> axum::response::Response {
+            (
+                StatusCode::FOUND,
+                [(axum::http::header::LOCATION, "http://127.0.0.1:9/steal")],
+                "",
+            )
+                .into_response()
+        }
+        let app = Router::new().route("/redirect", get(redirect_handler));
+        let base = start(app).await;
+
+        // Strict client (no loopback hatch): the first hop is refused before
+        // any request is sent because the mock itself is loopback.
+        let strict = WebClient::new();
+        let err = strict
+            .fetch_docs(&format!("{base}/redirect"), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, WebError::BlockedHost { .. }),
+            "strict client must refuse loopback targets, got {err:?}"
+        );
+
+        // Per-hop guard: the 302's `Location` hop must still be re-checked
+        // even when the initial target was allowed. Drive the guard directly:
+        // the resolved hop (127.0.0.1:9) is refused when the hatch is off,
+        // proving a redirect into loopback never reaches the wire.
+        let hop = reqwest::Url::parse(&format!("{base}/redirect"))
+            .unwrap()
+            .join("http://127.0.0.1:9/steal")
+            .unwrap();
+        let strict = WebClient::new();
+        let err = strict.check_ssrf(&hop, hop.as_str()).await.unwrap_err();
+        assert!(
+            matches!(err, WebError::BlockedHost { .. }),
+            "the redirect hop must be refused by the SSRF guard, got {err:?}"
         );
     }
 

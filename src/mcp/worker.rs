@@ -643,7 +643,7 @@ pub async fn run_job_with_engine(
         None
     };
 
-    let executor = match CompositeExecutor::with_config(
+    let mut executor = match CompositeExecutor::with_config(
         &workspace_root,
         config.searxng_url.clone(),
         config.brave_api_key.clone(),
@@ -753,7 +753,14 @@ pub async fn run_job_with_engine(
         _ => session_fut.await,
     };
 
-    // 9. Transition terminal status and release slot.
+    // 9. Explicit extension teardown before any early return: the session
+    //    future is already settled at this point, so the executor's extension
+    //    children are closed gracefully here rather than relying on the
+    //    executor's `Drop` (whose synchronous kill path only runs when a
+    //    runtime is active).
+    executor.shutdown_extensions().await;
+
+    // 10. Transition terminal status and release slot.
     match outcome {
         Ok(session_res) => {
             let terminal_status = if session_res.status == "completed" {
@@ -832,6 +839,9 @@ pub async fn run_job_with_engine(
             // The RAII guard releases the slot on scope exit; sweep any
             // other stale slot this worker left behind.
             let _ = gate.reap_slots();
+            // Explicit extension teardown before the early return, mirroring
+            // the terminal path above.
+            executor.shutdown_extensions().await;
             // Refresh `telemetry/stats.json` from the final session ledger so
             // the stats file stays current after every completed or failed
             // session (best-effort: a write failure never breaks the worker).

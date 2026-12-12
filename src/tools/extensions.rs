@@ -80,9 +80,10 @@ struct ExtServer {
 /// The tool set is frozen at construction: after `spawn` returns, the set of
 /// tools (and their schemas) is immutable for the life of the bridge.
 ///
-/// Deterministic shutdown: [`Drop`] invokes [`Self::shutdown_async`] on the
-/// current thread (spawning a short-lived runtime when none is active), so an
-/// extension child can never outlive its dispatch — not even on an error exit
+/// Deterministic shutdown: `Drop` invokes [`Self::shutdown_async`], which
+/// kills each child's process group synchronously when a Tokio runtime is
+/// active and builds a short-lived runtime only when none is — so an
+/// extension child can never outlive its dispatch, not even on an error exit
 /// or a wall-clock timeout that aborts the session future.
 pub struct ExtensionBridge {
     servers: Vec<ExtServer>,
@@ -315,16 +316,27 @@ impl ExtensionBridge {
         Self::shutdown_servers(servers).await;
     }
 
-    /// Deterministic teardown used by [`Drop`]. Spins up a short-lived
-    /// current-thread runtime (independent of any ambient one) and blocks
-    /// until every child is closed or killed. Called on the dispatch-exit
-    /// path, so blocking here is intentional: no extension child outlives
-    /// its dispatch — even when the dispatch ended in an error or a session
-    /// timeout dropped the bridge mid-flight. If the runtime cannot even be
-    /// built, the children are killed directly (process group) as a last
-    /// resort so nothing is orphaned.
+    /// Deterministic teardown used by [`Drop`]. Runtime-aware: when a Tokio
+    /// runtime is active (the worker's normal path), the children are closed
+    /// synchronously by killing each process group — no runtime is built and
+    /// no `block_on` is attempted (which would panic on an active runtime
+    /// worker thread). The graceful [`Self::shutdown_all`] path remains the
+    /// explicit teardown for callers that can await; when no runtime is
+    /// active at all, a short-lived current-thread runtime closes the
+    /// children gracefully, falling back to direct kills. Blocking here is
+    /// intentional: no extension child outlives its dispatch — even when the
+    /// dispatch ended in an error or a session timeout dropped the bridge
+    /// mid-flight.
     pub fn shutdown_async(&mut self) {
         if self.servers.is_empty() {
+            return;
+        }
+        if tokio::runtime::Handle::try_current().is_ok() {
+            // Inside a runtime: close children synchronously per process
+            // group instead of blocking the runtime thread.
+            for s in std::mem::take(&mut self.servers) {
+                kill_group(s.pid);
+            }
             return;
         }
         let servers = std::mem::take(&mut self.servers);
@@ -779,6 +791,27 @@ for line in sys.stdin:
         // is the only command, spawn reports HandshakeFailed("no extensions...").
         let res = ExtensionBridge::spawn(&["definitely_not_a_real_cmd_xyz".to_string()]).await;
         assert!(res.is_err(), "expected an error for a bad command");
+    }
+
+    /// Dropping a non-empty bridge inside an active Tokio runtime (no explicit
+    /// `shutdown_all()` first) must not panic: `Drop` detects the ambient
+    /// runtime and kills the children synchronously instead of building a new
+    /// runtime and blocking on it (which panics inside an async context).
+    #[tokio::test]
+    async fn drop_inside_runtime_without_shutdown_does_not_panic() {
+        let _guard = SUBPROCESS_TEST_LOCK.lock().await;
+        let bridge = ExtensionBridge::spawn(&[mock_command()]).await.unwrap();
+        let pids = bridge.pids();
+        assert!(!pids.is_empty(), "expected at least one child pid");
+        // Drop without calling shutdown_all(): the Drop path must complete
+        // cleanly under the active runtime (no "Cannot start a runtime from
+        // within a runtime" panic).
+        drop(bridge);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        for p in &pids {
+            assert!(!is_alive(*p), "child {p} should be dead after drop");
+        }
+        cleanup_mock_dirs();
     }
 
     #[test]

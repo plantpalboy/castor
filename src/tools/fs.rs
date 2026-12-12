@@ -38,6 +38,11 @@ pub const DEFAULT_READ_WINDOW_LINES: usize = 300;
 /// Per-line character cap inside the numbered read window.
 pub const MAX_READ_LINE_CHARS: usize = 2000;
 
+/// Hard ceiling on the number of files a single `run_search` pass scans.
+/// Beyond this the walk stops and the output carries an explicit truncation
+/// note, so a pathological workspace can never pin a search for minutes.
+const MAX_SEARCH_FILES: usize = 20_000;
+
 /// Numbered read-window byte budget (header + numbered lines). Kept well
 /// below the tool spill threshold (`crate::runner::skeleton::SPILL_THRESHOLD_BYTES`,
 /// 16 KiB) so a `read_file` output can never be the trigger for a
@@ -121,6 +126,10 @@ struct SearchOut {
     matches: Vec<String>,
     skipped: Vec<String>,
     case_insensitive: bool,
+    /// Set when the walk stopped because the scanned-file ceiling was hit:
+    /// the render contract appends an explicit truncation note so the model
+    /// sees the search was incomplete.
+    truncated_file_cap: bool,
 }
 
 impl SearchOut {
@@ -147,6 +156,14 @@ impl SearchOut {
                 out,
                 "  ({} file(s) skipped: oversized (>= 500 KB), binary, or non-UTF8)",
                 self.skipped.len()
+            );
+        }
+        if self.truncated_file_cap {
+            let _ = writeln!(
+                out,
+                "  (search truncated: the {}-file scan ceiling was reached; \
+                 narrow the path to search a smaller subtree)",
+                MAX_SEARCH_FILES
             );
         }
         out
@@ -250,13 +267,13 @@ impl FsExecutor {
         if !resolved.exists() {
             return Err(FsError::InvalidArgs(format!("File not found: {path}")));
         }
-        // Guard against non-regular files (FIFOs, sockets, device nodes): opening
-        // one for reading would block a tokio worker thread on an unbounded
-        // read. `symlink_metadata` inspects the path itself, so a symlink that
-        // points at a regular file still passes (it is dereferenced by the reads
-        // below) while a symlink to a FIFO is refused here instead of hanging.
-        let meta = resolved.symlink_metadata()?;
-        if !meta.file_type().is_file() {
+        // Guard against non-regular files (FIFOs, sockets, device nodes):
+        // opening one for reading would block a tokio worker thread on an
+        // unbounded read. `std::fs::metadata` follows symlinks, so a symlink
+        // to a regular file passes while a symlink to a FIFO or device is
+        // still refused here instead of hanging.
+        let meta = fs::metadata(&resolved)?;
+        if !meta.is_file() {
             return Err(FsError::InvalidArgs(format!(
                 "Cannot read non-regular file (FIFO, socket, or device): {path}"
             )));
@@ -267,7 +284,17 @@ impl FsExecutor {
             ext.to_ascii_lowercase().as_str(),
             "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
         );
+        // PDFs are parsed fully in memory, so bound the file size before
+        // reading (50 MiB ceiling).
+        const MAX_PDF_BYTES: u64 = 50 * 1024 * 1024;
         let content = if is_pdf {
+            if meta.len() > MAX_PDF_BYTES {
+                return Err(FsError::InvalidArgs(format!(
+                    "PDF file '{}' exceeds the 50 MiB ceiling ({} bytes)",
+                    resolved.display(),
+                    meta.len()
+                )));
+            }
             let bytes = fs::read(&resolved)?;
             let pdf_res = super::web::extract_pdf_text(&bytes, None)
                 .map_err(|e| FsError::InvalidArgs(format!("PDF parse error: {e}")))?;
@@ -459,18 +486,34 @@ impl FsExecutor {
     /// curly double quotes to ASCII quote. Applied to both sides before
     /// matching; files are never rewritten beyond the replaced spans.
     fn normalize_smart_quotes(text: &str) -> String {
-        let mut out = String::with_capacity(text.len());
-        let mut changed = false;
-        for ch in text.chars() {
-            let mapped = match ch {
+        Self::normalize_smart_quotes_charwise(text).iter().collect()
+    }
+
+    /// Char-wise variant of [`Self::normalize_smart_quotes`]: every input
+    /// char maps to exactly one output char, so output index `i` corresponds
+    /// to input char index `i`. That correspondence lets a match found in the
+    /// normalized text be mapped back to original byte spans cleanly (curly
+    /// quotes and their ASCII equivalents are both one char wide).
+    fn normalize_smart_quotes_charwise(text: &str) -> Vec<char> {
+        text.chars()
+            .map(|ch| match ch {
                 '‘' | '’' => '\'',
                 '“' | '”' => '\"',
                 other => other,
-            };
-            changed |= mapped != ch;
-            out.push(mapped);
-        }
-        if changed { out } else { text.to_string() }
+            })
+            .collect()
+    }
+
+    /// Map a normalized-char index back to a byte offset in the original
+    /// string, assuming the normalization is char-preserving (one output char
+    /// per input char).
+    fn norm_index_to_byte(text: &str, norm_index: usize) -> Option<usize> {
+        text.char_indices()
+            .nth(norm_index)
+            .map(|(b, _)| b)
+            .or_else(|| {
+                (norm_index == text.chars().count()).then_some(text.len())
+            })
     }
 
     /// Apply a batch of edits atomically: every target must match
@@ -493,6 +536,14 @@ impl FsExecutor {
         }
         let original = fs::read_to_string(&resolved)?;
 
+        // Smart-quote normalization on BOTH sides: matches run against the
+        // normalized original and map back to original byte spans (the
+        // normalization is char-preserving), so a curly-quoted file can be
+        // edited with an ASCII-quoted target and vice versa.
+        let norm_original: String = Self::normalize_smart_quotes_charwise(&original)
+            .iter()
+            .collect();
+
         // Resolve every edit against the ORIGINAL content (smart-quote
         // normalized on both sides), then apply right-to-left so earlier
         // byte offsets stay valid.
@@ -506,10 +557,17 @@ impl FsExecutor {
             let norm_old = Self::normalize_smart_quotes(old);
             let mut matches: Vec<(usize, usize)> = Vec::new();
             let mut search_from = 0usize;
-            while let Some(rel) = original[search_from..].find(&norm_old) {
-                let start = search_from + rel;
-                matches.push((start, start + norm_old.len()));
-                search_from = start + norm_old.len().max(1);
+            while let Some(rel) = norm_original[search_from..].find(&norm_old) {
+                let norm_start = search_from + rel;
+                let norm_end = norm_start + norm_old.len();
+                let Some(byte_start) = Self::norm_index_to_byte(&original, norm_start) else {
+                    break;
+                };
+                let Some(byte_end) = Self::norm_index_to_byte(&original, norm_end) else {
+                    break;
+                };
+                matches.push((byte_start, byte_end));
+                search_from = norm_end.max(norm_start + 1);
             }
             if matches.is_empty() {
                 return Err(FsError::EditError(format!(
@@ -595,6 +653,15 @@ impl FsExecutor {
         }
         let original = fs::read_to_string(&resolved)?;
 
+        // Smart-quote normalization on BOTH sides: the match runs against the
+        // normalized original, and a match found there maps back to original
+        // byte spans (the normalization is char-preserving) so a curly-quoted
+        // file can be edited with an ASCII-quoted target and vice versa.
+        let norm_original: String = Self::normalize_smart_quotes_charwise(&original)
+            .iter()
+            .collect();
+        let norm_target = Self::normalize_smart_quotes(target);
+
         let crlf_target = target.replace("\r\n", "\n").replace('\n', "\r\n");
         let lf_target = target.replace("\r\n", "\n");
 
@@ -605,27 +672,70 @@ impl FsExecutor {
             )
         };
 
-        // Tier 1: Exact substring match (including CRLF/LF variations)
-        let exact_candidate = if original.contains(target) {
-            Some((target.to_string(), line_ending_style(target)))
-        } else if crlf_target != target && original.contains(&crlf_target) {
-            Some((crlf_target, Some("crlf")))
-        } else if lf_target != target && original.contains(&lf_target) {
-            Some((lf_target, Some("lf")))
-        } else {
-            None
-        };
+        // Tier 1: Exact substring match (including CRLF/LF variations and the
+        // smart-quote-normalized view of the file, so a curly-quoted file can
+        // be edited with an ASCII-quoted target and vice versa).
+        // (target text, line-ending style, optional original-text match spans
+        // recovered from the smart-quote-normalized view).
+        type Tier1Candidate = (
+            String,
+            Option<&'static str>,
+            Option<Vec<(usize, usize)>>,
+        );
+        let exact_candidate: Option<Tier1Candidate> =
+            if original.contains(target) {
+                Some((target.to_string(), line_ending_style(target), None))
+            } else if crlf_target != target && original.contains(&crlf_target) {
+                Some((crlf_target, Some("crlf"), None))
+            } else if lf_target != target && original.contains(&lf_target) {
+                Some((lf_target, Some("lf"), None))
+            } else if norm_original.contains(&norm_target) {
+                // Normalized smart-quote match: the target only matches once
+                // the file's curly quotes are folded to ASCII. The byte spans
+                // of the match in the ORIGINAL text are recovered below.
+                let mut spans: Vec<(usize, usize)> = Vec::new();
+                let mut search_from = 0usize;
+                while let Some(rel) = norm_original[search_from..].find(&norm_target) {
+                    let norm_start = search_from + rel;
+                    let norm_end = norm_start + norm_target.len();
+                    let Some(byte_start) = Self::norm_index_to_byte(&original, norm_start) else {
+                        break;
+                    };
+                    let Some(byte_end) = Self::norm_index_to_byte(&original, norm_end) else {
+                        break;
+                    };
+                    spans.push((byte_start, byte_end));
+                    search_from = norm_end.max(norm_start + 1);
+                }
+                if spans.is_empty() {
+                    None
+                } else {
+                    Some((
+                        original[spans[0].0..spans[0].1].to_string(),
+                        line_ending_style(target),
+                        Some(spans),
+                    ))
+                }
+            } else {
+                None
+            };
 
         // Per-site effective (original-spelling, replacement-spelling) pairs in
         // document order. Tier 1 (exact substring) replaces every occurrence
         // with the same normalized replacement, so all sites share one pair.
-        let (updated, count, effective_pairs) = if let Some((eff_target, local_style)) =
+        let (updated, count, effective_pairs) = if let Some((eff_target, local_style, spans)) =
             exact_candidate
         {
-            let matches: Vec<usize> = original
-                .match_indices(&eff_target)
-                .map(|(idx, _)| idx)
-                .collect();
+            let matches: Vec<usize> = if let Some(ref spans) = spans {
+                // Normalized smart-quote match: the precomputed original-text
+                // spans are the match sites.
+                spans.iter().map(|(start, _)| *start).collect()
+            } else {
+                original
+                    .match_indices(&eff_target)
+                    .map(|(idx, _)| idx)
+                    .collect()
+            };
             let count = matches.len();
             if count == 0 {
                 return Err(FsError::EditError(not_found_msg(path)));
@@ -642,7 +752,21 @@ impl FsExecutor {
                 )));
             }
             let effective_replacement = normalize_line_endings(replacement, local_style);
-            let updated = if replace_all {
+            let updated = if let Some(spans) = spans {
+                // Replace the exact original-text spans (right-to-left so
+                // earlier byte offsets stay valid). Only the Tier-1 normalized
+                // path carries spans, and an ambiguous multi-site edit is
+                // rejected above unless `replace_all` is set — in which case
+                // every span is replaced.
+                let mut out = original.clone();
+                let mut sorted = spans;
+                sorted.sort_unstable();
+                sorted.reverse();
+                for (start, end) in sorted {
+                    out.replace_range(start..end, &effective_replacement);
+                }
+                out
+            } else if replace_all {
                 original.replace(&eff_target, &effective_replacement)
             } else {
                 original.replacen(&eff_target, &effective_replacement, 1)
@@ -650,7 +774,7 @@ impl FsExecutor {
             (
                 updated,
                 count,
-                vec![(eff_target.to_string(), effective_replacement)],
+                vec![(eff_target, effective_replacement)],
             )
         } else {
             // Tier 2 & Tier 3: Resilient line-based matching (trailing whitespace & relative indentation alignment)
@@ -1119,6 +1243,11 @@ impl FsExecutor {
         }
         paths.sort();
 
+        if paths.len() > MAX_SEARCH_FILES {
+            out.truncated_file_cap = true;
+            paths.truncate(MAX_SEARCH_FILES);
+        }
+
         for path in paths {
             if out.matches.len() >= max_results {
                 break;
@@ -1235,8 +1364,17 @@ pub(crate) fn atomic_write(target: &Path, content: &str) -> Result<(), FsError> 
     }
     // Restore the pre-existing permissions (if the file already existed)
     // so a rewrite does not downgrade the mode to the tempfile default.
-    if let Some(perms) = original_perms {
-        fs::set_permissions(target, perms)?;
+    // The content is already committed by `persist` at this point, so a
+    // failed mode restore is logged and ignored rather than surfacing a
+    // spurious `Err` for a write that succeeded.
+    if let Some(perms) = original_perms
+        && let Err(e) = fs::set_permissions(target, perms)
+    {
+        eprintln!(
+            "[atomic_write] WARNING: wrote {} but could not restore its \
+             original permissions: {e}",
+            target.display()
+        );
     }
     Ok(())
 }
@@ -1853,6 +1991,38 @@ mod tests {
         assert_eq!(fs::read_to_string(&file).unwrap(), "say 'hello' now");
     }
 
+    /// The reverse direction of the smart-quote pair: a FILE carrying curly
+    /// quotes must be editable with an ASCII-quoted target, with the match
+    /// mapped cleanly back to the original byte spans (the curly characters
+    /// themselves are replaced, not left behind).
+    #[test]
+    fn edit_file_multi_edits_curly_quoted_file_with_ascii_target() {
+        let (root, _guard) = test_root("edit_multi_curly_file");
+        let file = root.join("a.txt");
+        fs::write(&file, "say “hello” now").unwrap();
+        let ex = executor(&root);
+        let edits = vec![(
+            "say \"hello\" now".to_string(),
+            "say 'hello' now".to_string(),
+        )];
+        ex.edit_file_multi("a.txt", &edits).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "say 'hello' now");
+    }
+
+    /// Single-edit symmetry: an ASCII-quoted target must match a curly-quoted
+    /// file (Tier-1 normalized fallback) and the replacement must land on the
+    /// original byte span.
+    #[test]
+    fn edit_file_ascii_target_matches_curly_quoted_file() {
+        let (root, _guard) = test_root("edit_single_curly_file");
+        let file = root.join("a.txt");
+        fs::write(&file, "note: “quoted” text\n").unwrap();
+        let ex = executor(&root);
+        ex.edit_file("a.txt", "\"quoted\"", "'quoted'", false)
+            .unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "note: 'quoted' text\n");
+    }
+
     // Syntax gate: a batch that would break syntax is refused atomically.
     #[cfg(feature = "ast")]
     #[test]
@@ -2370,6 +2540,25 @@ mod tests {
         assert!(
             matches!(err_d, FsError::InvalidArgs(ref msg) if msg.contains("non-regular file")),
             "directory must be refused with InvalidArgs, got {err_d:?}"
+        );
+    }
+
+    /// A symlink to a regular file must be readable (the target's content is
+    /// returned); a dangling symlink must fail cleanly rather than panic.
+    #[cfg(unix)]
+    #[test]
+    fn read_file_follows_symlink_to_regular_file() {
+        let (root, _guard) = test_root("symlink_read");
+        let target = root.join("target.txt");
+        fs::write(&target, "symlinked content\n").unwrap();
+        let link = root.join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let ex = executor(&root);
+
+        let out = ex.read_file("link.txt", 1, None).unwrap();
+        assert!(
+            out.contains("symlinked content"),
+            "symlink read must return the target's content: {out}"
         );
     }
 

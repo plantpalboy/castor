@@ -829,9 +829,15 @@ pub fn validate_file_syntax(path: &Path, content: &str) -> Result<(), AstError> 
     }
     let Some(lang) = infer_lang_by_extension(path) else {
         // Unrecognized extension: no bundled grammar, so there is no syntax to
-        // validate. (This also keeps non-code edits like `.txt`/`.md` free.)
+        // validate. (This also keeps non-code edits like `.txt` free.)
         return Ok(());
     };
+    // Markdown is prose, not code: the tree-sitter markdown grammar recovers
+    // from ordinary document shapes and would reject valid prose edits, so
+    // `.md` files never pass through the syntax gate.
+    if lang == SupportLang::Markdown {
+        return Ok(());
+    }
     let source = if lang == SupportLang::Html {
         html_validation_text(content)
     } else {
@@ -878,6 +884,11 @@ pub fn count_syntax_errors(path: &Path, content: &str) -> Option<usize> {
         return None;
     }
     let lang = infer_lang_by_extension(path)?;
+    // Markdown is prose, not code (see [`validate_file_syntax`]): it is never
+    // gated, so it also never counts errors.
+    if lang == SupportLang::Markdown {
+        return None;
+    }
     let source = if lang == SupportLang::Html {
         html_validation_text(content)
     } else {
@@ -1322,6 +1333,23 @@ mod tests {
         let path = std::path::Path::new("notes.txt");
         let content = "let x = ;;;\n";
         assert!(validate_file_syntax(path, content).is_ok());
+    }
+
+    /// Markdown is prose, not code: prose edits must never be rejected by
+    /// tree-sitter-markdown, and the error counter treats `.md` as ungated.
+    #[test]
+    fn validate_file_syntax_skips_markdown_prose() {
+        let path = std::path::Path::new("README.md");
+        let content = "# Title\n\nSome **prose** with an unmatched ` tick and [link](url)\n\n    indented block\n";
+        assert!(
+            validate_file_syntax(path, content).is_ok(),
+            "markdown prose edits must never be gated"
+        );
+        assert_eq!(
+            count_syntax_errors(path, content),
+            None,
+            "markdown must be ungated in the error counter too"
+        );
     }
 
     #[test]
