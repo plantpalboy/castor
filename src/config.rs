@@ -7,6 +7,7 @@
 //! no profiles, and no migration: one key per setting, and unknown keys in
 //! `config.json` are rejected fail-fast.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
@@ -302,13 +303,13 @@ pub struct PartialPorts {
 }
 
 /// Invalidations are exact: any change to a `CASTOR_*` variable, the home
-/// directory, or the config file's (mtime, size) reloads from scratch.
+/// directory, or the config file's content reloads from scratch.
 #[derive(PartialEq)]
 struct ConfigFingerprint {
-    env: (std::collections::BTreeMap<String, String>, Option<PathBuf>),
-    /// `(mtime_ms, size)` of `<state_dir>/config.json`; `None` when the file
+    env: (std::collections::BTreeMap<String, OsString>, Option<PathBuf>),
+    /// The exact bytes of `<state_dir>/config.json`; `None` when the file
     /// does not exist (its later creation must invalidate the cache).
-    file: Option<(u64, u64)>,
+    file: Option<Vec<u8>>,
 }
 
 impl ConfigFingerprint {
@@ -322,36 +323,32 @@ impl ConfigFingerprint {
             }
             _ => default_state_dir(),
         };
-        let file = fs_metadata_stamp(&state_dir.join("config.json"));
+        let file = fs_content_stamp(&state_dir.join("config.json"));
         Self { env, file }
     }
 }
 
-/// `(mtime_ms, size)` of an existing file, or `None` when absent/unreadable.
-fn fs_metadata_stamp(path: &std::path::Path) -> Option<(u64, u64)> {
-    let meta = std::fs::metadata(path).ok()?;
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    Some((mtime, meta.len()))
+/// Exact bytes of an existing file, or `None` when absent/unreadable. Hashing
+/// the content (not just `(mtime, size)`) means a same-millisecond, same-size
+/// edit still invalidates the cache.
+fn fs_content_stamp(path: &std::path::Path) -> Option<Vec<u8>> {
+    std::fs::read(path).ok()
 }
 
 /// Fingerprint of the environment that produced a cached [`LoadedConfig`]:
 /// every `CASTOR_*` variable the loader reads, plus the home directory
 /// (the default state dir is derived from it). Any difference invalidates.
-fn env_fingerprint() -> (std::collections::BTreeMap<String, String>, Option<PathBuf>) {
+/// Values are kept as raw `OsString`s so a non-UTF-8 change is still a
+/// distinct fingerprint (lossy conversion could collapse two different byte
+/// strings onto one string).
+fn env_fingerprint() -> (std::collections::BTreeMap<String, OsString>, Option<PathBuf>) {
     let mut vars = std::collections::BTreeMap::new();
     for (key, value) in std::env::vars_os() {
         let Some(key) = key.to_str() else { continue };
         if !key.starts_with("CASTOR_") {
             continue;
         }
-        // Non-UTF-8 values still fingerprint via lossy conversion: a change
-        // in bytes changes the fingerprint.
-        vars.insert(key.to_string(), value.to_string_lossy().into_owned());
+        vars.insert(key.to_string(), value);
     }
     (vars, home_dir())
 }

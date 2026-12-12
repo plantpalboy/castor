@@ -288,11 +288,12 @@ fn castor_server_spec() -> serde_json::Value {
 
 /// Merge the Castor MCP registration into a client config file, idempotently.
 ///
-/// Reads the JSON object at `path` (missing file → empty object; corrupt
-/// file → start fresh, matching the JS reference), sets
+/// Reads the JSON object at `path` (missing file → empty object), sets
 /// `mcpServers.castor` to the server spec (existing entry is updated in
 /// place, sibling servers and all other top-level keys are preserved), and
-/// writes the result back atomically (temp file + rename). Returns a
+/// writes the result back atomically (temp file + rename). A file that
+/// exists but fails to parse (or is not a JSON object) is a hard error: the
+/// file is left untouched rather than silently overwritten. Returns a
 /// one-line summary of what was written.
 fn merge_into_config(path: &std::path::Path) -> Result<String, String> {
     let mut cfg = serde_json::Map::new();
@@ -303,13 +304,16 @@ fn merge_into_config(path: &std::path::Path) -> Result<String, String> {
         match serde_json::from_str::<serde_json::Value>(trimmed) {
             Ok(serde_json::Value::Object(obj)) => cfg = obj,
             Ok(_) => {
-                eprintln!(
-                    "install: {} is not a JSON object; starting fresh",
+                return Err(format!(
+                    "install: {} does not contain a JSON object; the file was left untouched",
                     path.display()
-                );
+                ));
             }
             Err(e) => {
-                eprintln!("install: corrupt {}: {e}; starting fresh", path.display());
+                return Err(format!(
+                    "install: {} failed to parse ({e}); the file was left untouched",
+                    path.display()
+                ));
             }
         }
     }
@@ -421,6 +425,14 @@ fn run_contracts(
             msg.push('\n');
         }
         return Err(msg);
+    }
+
+    // Audience validation: an unknown audience is a typed error, never a
+    // panic from the filter kernel.
+    if !matches!(audience, "all" | "cloud" | "local") {
+        return Err(format!(
+            "contracts: unknown audience '{audience}' (expected all, cloud, or local)"
+        ));
     }
 
     let entries =
@@ -721,10 +733,12 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     rec["status"] = serde_json::json!("failed");
                     rec["reason"] = serde_json::json!(err_msg);
                     rec["ended_at"] = serde_json::json!(now);
-                    let _ = std::fs::write(
-                        &task_file,
-                        serde_json::to_string_pretty(&rec).unwrap_or_default(),
-                    );
+                    // Only write when serialization succeeds: a failed
+                    // serialization must never blank the task record with an
+                    // empty file.
+                    if let Ok(serialized) = serde_json::to_string_pretty(&rec) {
+                        let _ = crate::tools::fs::atomic_write(&task_file, &serialized);
+                    }
                 }
                 prev_hook(info);
             }));
@@ -1037,6 +1051,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A config file that fails to parse (or is not a JSON object) must be
+    /// left untouched with a hard error — never silently overwritten with a
+    /// fresh config (the data-loss path).
+    #[test]
+    fn install_refuses_to_overwrite_unparseable_config() {
+        let (dir, _guard) = install_tmp_dir();
+        let cfg = dir.join("mcp_config.json");
+
+        // Unparseable JSON.
+        let corrupt = "{ this is not json";
+        std::fs::write(&cfg, corrupt).unwrap();
+        let err = run_install("antigravity", Some(&cfg)).unwrap_err();
+        assert!(err.contains("failed to parse"), "{err}");
+        assert!(err.contains("left untouched"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&cfg).unwrap(),
+            corrupt,
+            "corrupt file must be left byte-identical"
+        );
+
+        // Valid JSON that is not an object.
+        std::fs::write(&cfg, "[1, 2, 3]").unwrap();
+        let err = run_install("antigravity", Some(&cfg)).unwrap_err();
+        assert!(err.contains("JSON object"), "{err}");
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "[1, 2, 3]");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn install_is_idempotent() {
         let (dir, _guard) = install_tmp_dir();
@@ -1203,11 +1246,10 @@ mod tests {
     fn contracts_rejects_unknown_format_and_audience_paths() {
         let err = run_contracts("all", "yaml", None, false).unwrap_err();
         assert!(err.contains("unknown format"), "{err}");
-        // An invalid audience is a hard contract of the filter kernel.
-        let result = std::panic::catch_unwind(|| {
-            crate::contracts::render::filter(&crate::contracts::all_contracts(), Some("bogus"))
-        });
-        assert!(result.is_err(), "unknown audience must panic");
+        // An unknown audience is a typed error from `run_contracts`, never a
+        // panic: the CLI validates before the filter kernel is reached.
+        let err = run_contracts("bogus", "summary", None, false).unwrap_err();
+        assert!(err.contains("unknown audience"), "{err}");
     }
 
     #[test]

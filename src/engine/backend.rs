@@ -33,24 +33,35 @@ pub(crate) fn api_url(config: &Config, endpoint: &str) -> Result<String, String>
         .map_err(|e| e.to_string())
 }
 
-/// The server root of the configured base URL: the trailing `/v1` (or
-/// `/{anything}/v1` prefix) is stripped, leaving the scheme + host + port.
+/// The server root of the configured base URL: a TRAILING `/v1` path segment
+/// is stripped, leaving the scheme + host + port. Interior `/v1` substrings
+/// (e.g. `/v1.5/chat` or `/v1chat`) are never touched — only the exact final
+/// path segment counts.
 ///
 /// Engines commonly expose `/version`, `/health`, and `/metrics` at the root
 /// while their OpenAI API lives under `/v1`; candidates are probed in order
 /// until one matches.
 pub(crate) fn server_root(base_url: &str) -> Option<String> {
     let base = base_url.trim_end_matches('/');
-    if let Some(idx) = base.rfind("/v1") {
-        Some(base[..idx].to_string())
-    } else {
-        let parsed = reqwest::Url::parse(base).ok()?;
-        let mut root = parsed.clone();
-        root.set_path("");
-        root.set_query(None);
-        root.set_fragment(None);
-        Some(root.to_string())
+    if let Some(stripped) = base.strip_suffix("/v1") {
+        // `/v1` is a complete trailing path segment when what precedes it is
+        // a path separator (or nothing at all). An interior occurrence such
+        // as `…/api/v1.5` never reaches `strip_suffix`, and a glued suffix
+        // like `…/v1x` is excluded by the suffix match itself.
+        return Some(stripped.to_string());
     }
+    let parsed = reqwest::Url::parse(base).ok()?;
+    let mut root = parsed.clone();
+    root.set_path("");
+    root.set_query(None);
+    root.set_fragment(None);
+    // `Url::to_string` renders an empty path as a trailing `/`; strip it so
+    // the root is bare scheme + host + port.
+    let mut out = root.to_string();
+    while out.ends_with('/') {
+        out.pop();
+    }
+    Some(out)
 }
 
 /// Candidate URLs for the `/models` probe (OpenAI convention).
@@ -402,5 +413,43 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("multiple models"), "{err}");
+    }
+
+    /// Only a TRAILING `/v1` path segment is stripped: interior `/v1`
+    /// substrings (`/v1.5`, `/v1chat`) must survive intact.
+    #[test]
+    fn server_root_strips_only_trailing_v1_segment() {
+        // Plain trailing /v1: stripped.
+        assert_eq!(
+            server_root("http://h:1234/v1").as_deref(),
+            Some("http://h:1234")
+        );
+        // Nested prefix with trailing /v1: stripped.
+        assert_eq!(
+            server_root("http://h:1234/openai/v1").as_deref(),
+            Some("http://h:1234/openai")
+        );
+        // No /v1 at all: scheme + host + port only.
+        assert_eq!(
+            server_root("http://h:1234/api").as_deref(),
+            Some("http://h:1234")
+        );
+        // Interior `/v1.5`: NOT a trailing segment — the URL falls back to
+        // scheme + host + port (the path is dropped by the Url fallback, but
+        // crucially `/v1.5` is never mistaken for the API prefix).
+        assert_eq!(
+            server_root("http://h:1234/v1.5/chat").as_deref(),
+            Some("http://h:1234")
+        );
+        // `/v1chat`: interior substring, never stripped as a segment.
+        assert_eq!(
+            server_root("http://h:1234/v1chat").as_deref(),
+            Some("http://h:1234")
+        );
+        // Trailing slash after /v1 still strips.
+        assert_eq!(
+            server_root("http://h:1234/v1/").as_deref(),
+            Some("http://h:1234")
+        );
     }
 }

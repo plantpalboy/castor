@@ -29,6 +29,12 @@ use thiserror::Error;
 
 static LOCK_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// In-creation grace window: an empty (pid 0) lockfile younger than this is
+/// treated as a concurrent creator mid-write (the no-hardlink fallback
+/// creates the file before its content lands) rather than a reclaimable
+/// stale lock.
+const LOCK_CREATION_GRACE_MS: u64 = 5_000;
+
 /// The castor state directory and its typed sub-paths.
 #[derive(Debug, Clone)]
 pub struct StateDir {
@@ -197,11 +203,29 @@ impl Locks {
     ///   rejected with its holder pid.
     /// - An expired lock is atomically renamed to `<name>.lock.tombstone`
     ///   (inert) and a fresh O_EXCL is attempted; a raced loser fails cleanly.
+    /// - A reclaim whose rename raced a concurrent live acquirer is detected
+    ///   by comparing the tombstone's `(pid, held_at)` against the dead
+    ///   record: when they differ, the tombstone holds a live holder's lock
+    ///   and is restored in place instead of being replaced — the caller then
+    ///   reports `HeldBy` rather than double-holding.
     pub fn acquire(&self, name: &str, ttl_ms: u64) -> io::Result<AcquireResult> {
         self.acquire_with(name, ttl_ms)
     }
 
     fn acquire_with(&self, name: &str, ttl_ms: u64) -> io::Result<AcquireResult> {
+        self.acquire_with_inner(name, ttl_ms, None)
+    }
+
+    /// `on_after_rename` is a test-only hook fired after the stale lockfile
+    /// has been renamed to the tombstone and before the fresh create: it
+    /// deterministically injects the concurrent-acquirer race the reclaim
+    /// identity check exists for. Production callers pass `None`.
+    fn acquire_with_inner(
+        &self,
+        name: &str,
+        ttl_ms: u64,
+        on_after_rename: Option<&dyn Fn()>,
+    ) -> io::Result<AcquireResult> {
         fs::create_dir_all(&self.dir)?;
         let path = self.path(name);
         let pid = std::process::id();
@@ -226,20 +250,29 @@ impl Locks {
         };
 
         // 2. Exists: reject if still active.
-        if let Some(info) = read_lock_stable(&path)
-            && is_held(&info)
-        {
-            return Ok(AcquireResult::HeldBy { pid: info.pid });
+        let mut stale: Option<LockInfo> = None;
+        if let Some(info) = read_lock_stable(&path) {
+            if is_held(&info) {
+                return Ok(AcquireResult::HeldBy { pid: info.pid });
+            }
+            // An empty lockfile younger than the in-creation grace window is
+            // a concurrent creator mid-write (the no-hardlink fallback
+            // creates the file before its content lands): treat it as held
+            // instead of reclaiming it.
+            if info.pid == 0 && now.saturating_sub(info.held_at) < LOCK_CREATION_GRACE_MS {
+                return Ok(AcquireResult::HeldBy { pid: 0 });
+            }
+            stale = Some(info);
         }
+        let Some(stale) = stale else {
+            // No lockfile at all: a racer created (or removed) one in the
+            // gap — report it as held rather than racing the create below.
+            return Ok(AcquireResult::HeldBy { pid: 0 });
+        };
 
-        // 3. Dead-pid or expired (or unreadable): re-verify once more — a
-        //    dead-pid lock may have been re-created by a live racer in the
-        //    gap — then rename to tombstone and exclusive create.
-        if let Some(info) = read_lock_stable(&path)
-            && is_held(&info)
-        {
-            return Ok(AcquireResult::HeldBy { pid: info.pid });
-        }
+        // 3. Dead-pid or expired: rename to tombstone and exclusive create.
+        //    A failed rename means a racer already moved (or removed) the
+        //    file: never create over it — report the current holder instead.
         let fname = path
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
@@ -248,15 +281,32 @@ impl Locks {
         if tombstone.exists() {
             let _ = fs::remove_file(&tombstone);
         }
-        let _ = fs::rename(&path, &tombstone);
+        if fs::rename(&path, &tombstone).is_err() {
+            let holder = read_lock_stable(&path).map(|i| i.pid).unwrap_or(0);
+            return Ok(AcquireResult::HeldBy { pid: holder });
+        }
+        if let Some(hook) = on_after_rename {
+            hook();
+        }
 
         if self.try_create_exclusive(name, &path, pid, now, ttl_ms)? {
-            Ok(AcquireResult::Acquired)
-        } else {
-            // Raced loser: a competitor created a fresh lock in the gap.
-            let holder = read_lock_stable(&path).map(|i| i.pid).unwrap_or(0);
-            Ok(AcquireResult::HeldBy { pid: holder })
+            return Ok(AcquireResult::Acquired);
         }
+
+        // Raced loser. Distinguish two cases by the tombstone's identity:
+        // when it still carries the exact dead record we renamed, our create
+        // simply lost to a fresh lock (report that holder). When it carries a
+        // DIFFERENT record, a concurrent acquirer reclaimed first and its own
+        // rename moved OUR fresh lockfile into the tombstone: restore it in
+        // place so the live holder's lock is never destroyed, and report it.
+        if let Ok(Some(tomb)) = read_lock(&tombstone)
+            && (tomb.pid, tomb.held_at) != (stale.pid, stale.held_at)
+            && fs::rename(&tombstone, &path).is_ok()
+        {
+            return Ok(AcquireResult::HeldBy { pid: tomb.pid });
+        }
+        let holder = read_lock_stable(&path).map(|i| i.pid).unwrap_or(0);
+        Ok(AcquireResult::HeldBy { pid: holder })
     }
 
     fn try_create_exclusive(
@@ -303,9 +353,21 @@ impl Locks {
     pub fn release(&self, name: &str) -> Result<(), ReleaseError> {
         let path = self.path(name);
         match read_lock(&path)? {
-            Some(info) if info.pid == std::process::id() => {
+            // Verify the recorded pid is actually alive before removing: a
+            // lockfile stamped with our pid whose process is gone (a recycled
+            // pid stamp from a previous life) must not be silently removed as
+            // if we still held it.
+            Some(info) if info.pid == std::process::id() && crate::platform::pid_alive(info.pid) => {
                 fs::remove_file(&path)?;
                 Ok(())
+            }
+            Some(info) if info.pid == std::process::id() => {
+                // Our pid is stamped but not alive: the record is stale —
+                // clear it and report it was not held by a live process.
+                let _ = fs::remove_file(&path);
+                Err(ReleaseError::NotHeld {
+                    name: name.to_string(),
+                })
             }
             Some(info) => Err(ReleaseError::Foreign {
                 name: name.to_string(),
@@ -741,6 +803,67 @@ mod tests {
         fs::write(&t2, "stale").unwrap();
         let res2 = locks.acquire(name2, 60_000).unwrap();
         assert_eq!(res2, AcquireResult::Acquired);
+    }
+
+    /// TOCTOU regression: the reclaim rename raced a concurrent LIVE acquirer
+    /// whose fresh lockfile ended up in the tombstone (identity differs from
+    /// the dead record we renamed). The racer must restore the live holder's
+    /// lock in place and report `HeldBy` — never hold a second lock. The
+    /// race is injected deterministically through the post-rename hook.
+    #[test]
+    fn reclaim_race_with_live_acquirer_restores_and_reports_held_by() {
+        let (dir, _guard) = tmp_dir();
+        let locks = Locks::new(&dir);
+        let name = "toctou";
+        let path = locks.path(name);
+        let tombstone = dir.join(format!("{name}.lock.tombstone"));
+        let now = now_millis();
+
+        // A dead holder's expired lock: our reclaim target.
+        write_lock_file(&path, 999999, now - 100_000, 30_000).unwrap();
+
+        // The concurrent acquirer wins the race between our rename and our
+        // create: it moves our (now-tombstoned) dead record aside and plants
+        // its own fresh, live lockfile in the lock path.
+        let racer_pid = std::process::id();
+        let hook_racer_pid = racer_pid;
+        let res = locks
+            .acquire_with_inner(name, 30_000, Some(&|| {
+                let _ = std::fs::remove_file(&tombstone);
+                write_lock_file(&path, hook_racer_pid, now_millis(), 60_000).unwrap();
+            }))
+            .unwrap();
+
+        // We must NOT hold a second lock: the live racer's lock survives.
+        assert!(
+            matches!(res, AcquireResult::HeldBy { pid } if pid == racer_pid),
+            "expected HeldBy the racer's pid, got {res:?}"
+        );
+        // The racer's lockfile was restored in place (identity check fired:
+        // the tombstone carried a DIFFERENT record than the dead one).
+        let info = read_lock(&path).unwrap().expect("racer lock restored");
+        assert_eq!(info.pid, racer_pid);
+        // The tombstone no longer exists (it was restored to the lock path).
+        assert!(!tombstone.exists(), "tombstone must be restored, not left");
+    }
+
+    /// An empty (pid 0) lockfile younger than the in-creation grace window is
+    /// treated as a concurrent creator mid-write, not a reclaimable stale
+    /// lock (the no-hardlink filesystem window).
+    #[test]
+    fn empty_recent_lockfile_is_not_reclaimed() {
+        let (dir, _guard) = tmp_dir();
+        let locks = Locks::new(&dir);
+        let path = locks.path("fresh_create");
+        // Empty file just "created" by a concurrent creator.
+        std::fs::write(&path, "").unwrap();
+        let res = locks.acquire("fresh_create", 60_000).unwrap();
+        assert_eq!(
+            res,
+            AcquireResult::HeldBy { pid: 0 },
+            "empty recent lockfile must be treated as in-creation, got {res:?}"
+        );
+        assert!(path.exists(), "the creator's file must not be touched");
     }
 
     #[test]

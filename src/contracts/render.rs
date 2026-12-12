@@ -117,6 +117,11 @@ pub fn render_json(entries: &[super::ContractEntry]) -> String {
 /// search, copy-verbatim buttons, bound-constant chips).
 pub fn render_html(entries: &[super::ContractEntry]) -> String {
     let data = render_json(entries);
+    // Escape every `<` as the JSON unicode escape `&#92;u003c` in the embedded
+    // data so no contract body can ever close the surrounding `<script>`
+    // element (a `</script>` sequence in a body would otherwise terminate
+    // the script block and inject markup).
+    let data = data.replace('<', "\\u003c");
     let mut out = String::with_capacity(data.len() + 8192);
     out.push_str("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
     out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
@@ -291,5 +296,31 @@ mod tests {
         assert_eq!(cloud.len() + local.len(), all.len());
         assert!(cloud.iter().all(|e| e.audience == Audience::Cloud));
         assert!(local.iter().all(|e| e.audience == Audience::Local));
+    }
+
+    /// A contract body containing `</script>` must not terminate the embedded
+    /// `<script>` block: every `<` in the embedded JSON is escaped as the
+    /// JSON unicode escape, so the raw sequence never appears in the output.
+    #[test]
+    fn html_escapes_script_closing_sequences_in_embedded_json() {
+        let entries = vec![super::super::ContractEntry {
+            id: "test-xss",
+            title: "xss probe",
+            audience: Audience::Local,
+            source_location: "test",
+            body: "danger: </script><img onerror=alert(1)> and <b>bold</b>".to_string(),
+            bound_constants: vec![],
+        }];
+        let html = render_html(&entries);
+        assert!(
+            !html.contains("</script><img"),
+            "the raw script-closing sequence must never appear in the output"
+        );
+        assert!(
+            html.contains("\\u003c/script>"),
+            "the escaped form must be present"
+        );
+        // The page's own closing script tag (the renderer's) is still there.
+        assert!(html.contains("</script>"));
     }
 }

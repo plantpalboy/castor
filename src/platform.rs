@@ -61,20 +61,22 @@ pub fn pid_alive(pid: u32) -> bool {
         return true;
     }
     unsafe {
-        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED};
         use windows_sys::Win32::System::Threading::{
             GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
         };
         const STILL_ACTIVE: u32 = 259;
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if !handle.is_null() {
-            let mut exit_code: u32 = 0;
-            let success = GetExitCodeProcess(handle, &mut exit_code);
-            CloseHandle(handle);
-            success != 0 && exit_code == STILL_ACTIVE
-        } else {
-            false
+        if handle.is_null() {
+            // ERROR_ACCESS_DENIED means the process EXISTS but this account
+            // cannot query it (mirrors Unix EPERM): treat it as alive rather
+            // than falsely reclaiming its locks.
+            return windows_sys::Win32::Foundation::GetLastError() == ERROR_ACCESS_DENIED;
         }
+        let mut exit_code: u32 = 0;
+        let success = GetExitCodeProcess(handle, &mut exit_code);
+        CloseHandle(handle);
+        success != 0 && exit_code == STILL_ACTIVE
     }
 }
 
@@ -583,22 +585,30 @@ fn bash_from_git_exe(git_path: &std::path::Path) -> Option<std::path::PathBuf> {
 }
 
 /// Resolved bash path, memoized for the process lifetime: resolution can
-/// spawn `where.exe` probes, and the answer cannot change within one run.
+/// spawn `where.exe` probes, and only a successfully resolved (existing)
+/// path is cached — the bare `"bash"` fallback is never memoized, so a host
+/// where resolution failed can succeed on a later call.
 static BASH_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
 
 /// Returns the path to the bash executable.
 ///
 /// On Windows, prefers Git for Windows bash (`bin\bash.exe`, falling back to
 /// `usr\bin\bash.exe`) over Windows' System32 `bash.exe` stub (which redirects
-/// to WSL). The resolution result is cached after the first call.
+/// to WSL). A successfully resolved path is cached after the first call.
 pub fn bash_path() -> std::path::PathBuf {
     BASH_PATH.get().cloned().unwrap_or_else(resolve_bash_path)
 }
 
 fn resolve_bash_path() -> std::path::PathBuf {
     let resolved = resolve_bash_path_inner();
-    // `set` only fails if another thread raced us; either value is correct.
-    let _ = BASH_PATH.set(resolved.clone());
+    // Only a RESOLVED (existing) path is memoized: the bare `"bash"`
+    // fallback means resolution failed on this host, and permanently caching
+    // it would freeze that negative answer for the process lifetime even
+    // after Git Bash (or any candidate) appears. A later call re-resolves.
+    if resolved.is_file() {
+        // `set` only fails if another thread raced us; either value is correct.
+        let _ = BASH_PATH.set(resolved.clone());
+    }
     resolved
 }
 
@@ -937,6 +947,24 @@ D:\\Tools\\Git\\bin\\bash.exe\r\n";
         let exe = wsl_cmd_exe();
         if is_wsl() {
             assert!(exe.is_some(), "WSL must resolve a cmd.exe interop path");
+        }
+    }
+
+    /// `bash_path` must memoize only a resolved (existing) path: the bare
+    /// `"bash"` fallback is never permanently cached, so a host where the
+    /// first resolution failed can succeed on a later call.
+    #[test]
+    fn bash_path_never_memoizes_the_fallback() {
+        let path = bash_path();
+        if path.is_file() {
+            // Resolved: the memo must hold exactly this path.
+            assert_eq!(BASH_PATH.get(), Some(&path));
+        } else {
+            // Fallback ("bash" on PATH or a bare name): must NOT be memoized.
+            assert!(
+                BASH_PATH.get().is_none(),
+                "the unresolved bash fallback must never be memoized"
+            );
         }
     }
 }

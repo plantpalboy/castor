@@ -187,7 +187,10 @@ impl EngineLifecycle {
         });
         #[cfg(not(unix))]
         let _ = own_group;
-        std::fs::write(self.pid_path(), record.to_string())
+        // Atomic write: a reader (a concurrent `stop`, a status probe) never
+        // observes a half-written pid record.
+        crate::tools::fs::atomic_write(&self.pid_path(), &record.to_string())
+            .map_err(std::io::Error::other)
     }
 
     /// Whether a pid record may be probed (`pid_alive`) or signalled on THIS
@@ -528,6 +531,14 @@ impl EngineLifecycle {
                 None => false,
             };
             if exited {
+                // A shell wrapper can exit immediately while the engine it
+                // launched keeps booting: probe the canary once before
+                // declaring early exit, so a healthy engine is never torn
+                // down on a wrapper's exit alone.
+                if self.canary().await {
+                    self.wedge.reset()?;
+                    return Ok(());
+                }
                 let detail = tail_of_log(&log_path, STDERR_TAIL_LINES).unwrap_or_default();
                 let detail = if detail.trim().is_empty() {
                     "launch command exited before the engine became healthy".to_string()
@@ -1719,6 +1730,52 @@ mod tests {
             !state.root().join("engine.pid").exists(),
             "stale pid record must be removed after an early launcher exit"
         );
+    }
+
+    /// A launch command that exits immediately (a shell wrapper that spawns
+    /// the engine and returns) must NOT be reported as an early exit when
+    /// the engine it started is actually healthy: the canary is probed once
+    /// before `LaunchExitedEarly` is declared, and a healthy engine wins.
+    #[tokio::test]
+    async fn wrapper_exit_with_healthy_engine_is_not_early_exit() {
+        let (state, _guard) = tmp_state();
+        // A mock that 404s for the first few probe calls, then serves: the
+        // wrapper exits immediately, and by the time the exited branch probes
+        // the canary the engine is up.
+        let counter = Arc::new(AtomicU64::new(0));
+        let app = Router::new().route(
+            "/v1/models",
+            get({
+                let counter = counter.clone();
+                move || {
+                    let counter = counter.clone();
+                    async move {
+                        let n = counter.fetch_add(1, Ordering::SeqCst);
+                        if n < 3 {
+                            (axum::http::StatusCode::NOT_FOUND, "loading").into_response()
+                        } else {
+                            Json(json!({"data": [json!({"id": "test-model"})]})).into_response()
+                        }
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let port = addr.port();
+
+        // `true` exits immediately with status 0 — the wrapper shape.
+        let wrapper = if cfg!(windows) { "cmd /c exit 0" } else { "true" };
+        let mut cfg = test_config(&state, Some(wrapper), None);
+        cfg.ports.engine = port;
+        let lc = EngineLifecycle::new(&cfg, &state).with_boot_timeout(Duration::from_secs(10));
+        // The wrapper exits, but the canary probe in the exited branch (and
+        // the boot loop) confirms the engine: boot must succeed, not report
+        // LaunchExitedEarly.
+        lc.boot().await.unwrap();
     }
 
     #[tokio::test]

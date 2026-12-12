@@ -256,6 +256,11 @@ impl ToolCall {
 /// verbatim when normalized into a JSON object for the wire.
 pub const RAW_ARGUMENTS_KEY: &str = "_raw_invalid_arguments";
 
+/// Hard cap on a single incomplete (newline-less) SSE line buffered while
+/// streaming. A line beyond this is a protocol violation: the stream fails
+/// with [`EngineError::Sse`] instead of buffering without bound.
+const MAX_SSE_LINE_BYTES: usize = 16 * 1024 * 1024;
+
 /// Normalize a tool-call `arguments` payload into a string that parses as a
 /// JSON **object**, as the OpenAI-compatible `/chat/completions` contract
 /// requires.
@@ -659,6 +664,9 @@ impl EngineClient {
         let mut completion_tokens: Option<u64> = None;
         let mut reasoning_tokens: Option<u64> = None;
         let mut tool_calls: BTreeMap<usize, ToolCall> = BTreeMap::new();
+        // Last-seen tool-call delta index: providers that omit `index` on
+        // subsequent deltas continue the previous slot.
+        let mut last_tool_call_index: Option<usize> = None;
         let mut engine_timing = EngineTiming::default();
         let mut detector = crate::engine::sanitize::RepetitionDetector::new();
 
@@ -773,13 +781,22 @@ impl EngineClient {
                     }
                     if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
                         for tc in tcs {
-                            let Some(idx) = tc.get("index").and_then(Value::as_u64) else {
-                                continue;
+                            // Providers that omit `index` on streamed
+                            // tool-call deltas (Ollama, Magnitude, older
+                            // llama.cpp) fall back to the last-seen index (or
+                            // slot 0 before any index was seen) instead of
+                            // having the delta silently dropped.
+                            let idx = match tc.get("index").and_then(Value::as_u64) {
+                                Some(i) => {
+                                    last_tool_call_index = Some(i as usize);
+                                    i as usize
+                                }
+                                None => last_tool_call_index.unwrap_or(0),
                             };
                             if ttft.is_none() {
                                 ttft = Some(t0.elapsed());
                             }
-                            let slot = tool_calls.entry(idx as usize).or_default();
+                            let slot = tool_calls.entry(idx).or_default();
                             if let Some(id) = tc.get("id").and_then(Value::as_str) {
                                 slot.id = id.to_string();
                             }
@@ -809,6 +826,14 @@ impl EngineClient {
             if cursor > 0 && (buf.len() == cursor || buf.len() - cursor > 64 * 1024) {
                 buf.drain(..cursor);
                 cursor = 0;
+            }
+            // A newline-less stream must never grow the buffer without bound:
+            // an incomplete line beyond the cap is a protocol violation, not
+            // something to buffer indefinitely.
+            if buf.len() - cursor > MAX_SSE_LINE_BYTES {
+                return Err(EngineError::Sse(format!(
+                    "incomplete SSE line exceeds the {MAX_SSE_LINE_BYTES}-byte cap (no newline received)"
+                )));
             }
         }
         // Clean HTTP EOF is the universal termination contract: accept it
@@ -1452,6 +1477,26 @@ mod tests {
         ])
     }
 
+    /// Tool-call deltas WITHOUT an `index` field (Ollama / Magnitude / older
+    /// llama.cpp): every delta must land in slot 0 instead of being dropped.
+    async fn tools_no_index_handler() -> axum::response::Response {
+        sse_response(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"id":"call_1","function":{"name":"get_weather"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"{\"ci"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"ty\":\"Paris\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "[DONE]",
+        ])
+    }
+
+    /// A stream that never emits a newline: the incomplete-line buffer must
+    /// fail with the SSE cap error instead of growing without bound.
+    async fn endless_line_handler() -> axum::response::Response {
+        let payload = "x".repeat(MAX_SSE_LINE_BYTES + 1024);
+        let chunk = axum::body::Bytes::from(payload);
+        Body::from_stream(stream::iter(vec![Ok::<_, std::io::Error>(chunk)])).into_response()
+    }
+
     async fn metrics_handler() -> axum::response::Response {
         sse_response(&[
             r#"{"choices":[{"delta":{"content":"one two three four five"}}]}"#,
@@ -1525,6 +1570,38 @@ mod tests {
         assert_eq!(out.tool_calls[0].name, "get_weather");
         assert_eq!(out.tool_calls[0].arguments, r#"{"city":"Paris"}"#);
         assert_eq!(out.finish_reason.as_deref(), Some("tool_calls"));
+    }
+
+    /// Tool-call deltas without an `index` field must still assemble (into
+    /// slot 0), not be silently dropped.
+    #[tokio::test]
+    async fn tool_calls_without_index_field_still_assemble() {
+        let app = Router::new().route("/chat/completions", post(tools_no_index_handler));
+        let base = start(app).await;
+        let client = EngineClient::from_config(&test_config(&base)).unwrap();
+        let out = client.chat(&[msg()], &[], true, None).await.unwrap();
+        assert_eq!(
+            out.tool_calls.len(),
+            1,
+            "index-less deltas must not be dropped: {out:?}"
+        );
+        assert_eq!(out.tool_calls[0].id, "call_1");
+        assert_eq!(out.tool_calls[0].name, "get_weather");
+        assert_eq!(out.tool_calls[0].arguments, r#"{"city":"Paris"}"#);
+    }
+
+    /// A newline-less stream beyond the 16 MiB incomplete-line cap must fail
+    /// with a typed SSE error instead of buffering without bound.
+    #[tokio::test]
+    async fn endless_newline_less_stream_fails_with_sse_cap_error() {
+        let app = Router::new().route("/chat/completions", post(endless_line_handler));
+        let base = start(app).await;
+        let client = EngineClient::from_config(&test_config(&base)).unwrap();
+        let err = client.chat(&[msg()], &[], true, None).await.unwrap_err();
+        assert!(
+            matches!(err, EngineError::Sse(ref m) if m.contains("cap")),
+            "expected the SSE line-cap error, got {err:?}"
+        );
     }
 
     #[tokio::test]

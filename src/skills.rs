@@ -46,6 +46,9 @@ pub struct Skill {
 /// `---` line. If the document does not open with `---` (or has no closing
 /// `---`), the whole document is treated as the body with empty frontmatter.
 fn split_frontmatter(text: &str) -> (String, String) {
+    // Strip a leading UTF-8 BOM so a BOM-prefixed file still opens with `---`
+    // (the BOM would otherwise hide the delimiter on the first line).
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     // Normalize line endings so the split is stable across CRLF/LF files.
     let normalized = text.replace("\r\n", "\n");
     let lines: Vec<&str> = normalized.split('\n').collect();
@@ -328,6 +331,25 @@ mod tests {
         let second = render_index(&skills);
         assert_eq!(first, second);
         assert_eq!(first.as_bytes(), second.as_bytes());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A UTF-8 BOM before the frontmatter delimiter must not hide the `---`
+    /// open marker: the skill is still parsed.
+    #[test]
+    fn bom_prefixed_frontmatter_is_parsed() {
+        let root = fresh_temp_dir();
+        let d = root.join("bommed");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(
+            d.join("SKILL.md"),
+            "\u{feff}---\nname: bommed\ndescription: B skill\n---\nbody\n",
+        )
+        .unwrap();
+        let skills = load_skills(std::slice::from_ref(&root));
+        assert_eq!(skills.len(), 1, "BOM must not break frontmatter parsing");
+        assert_eq!(skills[0].name, "bommed");
+        assert_eq!(skills[0].description, "B skill");
         let _ = fs::remove_dir_all(&root);
     }
 }
