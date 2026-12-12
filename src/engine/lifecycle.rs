@@ -2341,7 +2341,7 @@ mod tests {
         let exe = std::path::PathBuf::from("/mnt/c/Windows/System32/cmd.exe");
         let args: Vec<std::ffi::OsString> = ["-d", "/s", "/c", &normalized]
             .iter()
-            .map(|s| std::ffi::OsString::from(s))
+            .map(std::ffi::OsString::from)
             .collect();
         assert_eq!(exe.file_name().unwrap().to_str(), Some("cmd.exe"));
         assert!(args.windows(2).any(|w| w[0] == "/c" && w[1] == normalized.as_str()));
