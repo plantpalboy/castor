@@ -46,10 +46,6 @@ pub(super) struct SessionRollup {
     engine_decode_ms: f64,
     headline_decode_tps: Option<f64>,
     headline_prefill_tps: Option<f64>,
-    backfilled_sessions: u64,
-    backfilled_turns: u64,
-    velocity_source: Option<String>,
-    velocity_samples: u64,
     max_prompt_tokens: u64,
     max_reasoning_tokens: u64,
     // Certified v2 cohort (headline performance metrics only; the lifetime
@@ -91,12 +87,6 @@ impl SessionRollup {
         if other.headline_prefill_tps.is_some() {
             self.headline_prefill_tps = other.headline_prefill_tps;
         }
-        self.backfilled_sessions += other.backfilled_sessions;
-        self.backfilled_turns += other.backfilled_turns;
-        if other.velocity_source.is_some() {
-            self.velocity_source = other.velocity_source;
-        }
-        self.velocity_samples += other.velocity_samples;
         self.max_prompt_tokens = self.max_prompt_tokens.max(other.max_prompt_tokens);
         self.max_reasoning_tokens = self.max_reasoning_tokens.max(other.max_reasoning_tokens);
         self.v2_sessions += other.v2_sessions;
@@ -546,13 +536,11 @@ pub fn derive_stats(state_dir: &Path, opts: &StatsOptions) -> Stats {
 
     let (mut session_rollup, sessions_updated) =
         load_session_rollups_cached(&session_dirs, opts, num_threads, &mut cache.sessions);
-    let historical_sessions = read_archived_sessions(state_dir);
     let folded_history = !opts.live_only && opts.since_ms.is_none();
+    let mut historical_baseline: Option<ArchivedBaseline> = None;
     if folded_history {
-        fold_archived_baseline(state_dir, &mut session_rollup);
-    }
-    if opts.since_ms.is_none() {
-        apply_velocity_backfill(state_dir, folded_history, &cache, &mut session_rollup);
+        historical_baseline = read_archived_baseline(state_dir);
+        fold_archived_baseline(historical_baseline.as_ref(), &mut session_rollup);
     }
     let (task_metrics, tasks_updated) =
         load_task_metrics_cached(&task_files, opts.since_ms, num_threads, &mut cache.tasks);
@@ -602,10 +590,6 @@ pub fn derive_stats(state_dir: &Path, opts: &StatsOptions) -> Stats {
         engine_decode_ms: session_rollup.engine_decode_ms,
         headline_decode_tps: session_rollup.headline_decode_tps,
         headline_prefill_tps: session_rollup.headline_prefill_tps,
-        backfilled_sessions: session_rollup.backfilled_sessions,
-        backfilled_turns: session_rollup.backfilled_turns,
-        velocity_source: session_rollup.velocity_source,
-        velocity_samples: session_rollup.velocity_samples,
         daily: if opts.by_day {
             Some(session_rollup.daily)
         } else {
@@ -614,7 +598,7 @@ pub fn derive_stats(state_dir: &Path, opts: &StatsOptions) -> Stats {
         ..Stats::default()
     };
     stats.historical_sessions = if folded_history {
-        historical_sessions
+        historical_baseline.as_ref().map_or(0, |b| b.sessions)
     } else {
         0
     };
@@ -848,118 +832,36 @@ struct ArchivedBaseline {
     duration_ms: u64,
     tool_calls_by_name: BTreeMap<String, u64>,
     tool_errors_by_name: BTreeMap<String, u64>,
+    /// Engine-measured decode tokens folded from migrated history.
+    #[serde(default)]
+    engine_decode_tokens: u64,
+    /// Engine-reported decode time (ms) folded from migrated history.
+    #[serde(default)]
+    engine_decode_ms: f64,
+    /// Engine-measured fresh (uncached) prompt tokens folded from migrated history.
+    #[serde(default)]
+    engine_prompt_tokens: u64,
+    /// Engine-reported prefill time (ms) folded from migrated history.
+    #[serde(default)]
+    engine_prompt_ms: f64,
 }
 
-/// Backfill sidecar: per-session velocity reconstructed from engine-measured
-/// request traces and the session's own clean decode windows.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct VelocityBackfill {
-    source: String,
-    samples: u64,
-    calibration: Option<BackfillCalibration>,
-    sessions: BTreeMap<String, BackfillSession>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct BackfillCalibration {
-    decode_tps: f64,
-    prefill_tps: f64,
-    samples: u64,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct BackfillSession {
-    decode_tokens: u64,
-    decode_ms: f64,
-    prefill_tokens: u64,
-    prefill_ms: f64,
-    turns: u64,
-}
-
-fn apply_velocity_backfill(
-    state_dir: &Path,
-    folded_history: bool,
-    cache: &TelemetryCache,
-    rollup: &mut SessionRollup,
-) {
-    let path = state_dir.join("telemetry").join("velocity_backfill.json");
-    let Ok(raw) = fs::read_to_string(path) else {
-        return;
-    };
-    let Ok(bf) = serde_json::from_str::<VelocityBackfill>(&raw) else {
-        return;
-    };
-    // Native engine timings always win. The cache carries the parsed
-    // aggregate for every session, so this check is exact.
-    let native: std::collections::BTreeSet<&str> = cache
-        .sessions
-        .iter()
-        .filter(|(_, c)| c.agg.engine_decode_ms > 0.0 || c.agg.engine_prompt_ms > 0.0)
-        .map(|(name, _)| name.as_str())
-        .collect();
-    for (name, s) in &bf.sessions {
-        if name == "__baseline__" {
-            if !folded_history {
-                continue;
-            }
-        } else if native.contains(name.as_str()) {
-            continue;
-        }
-        if s.decode_ms <= 0.0 && s.prefill_ms <= 0.0 {
-            continue;
-        }
-        rollup.engine_decode_tokens += s.decode_tokens;
-        rollup.engine_decode_ms += s.decode_ms;
-        rollup.engine_prompt_tokens += s.prefill_tokens;
-        rollup.engine_prompt_ms += s.prefill_ms;
-        rollup.backfilled_sessions += 1;
-        rollup.backfilled_turns += s.turns;
-    }
-    if let Some(c) = &bf.calibration {
-        if c.decode_tps > 0.0 {
-            rollup.headline_decode_tps = Some((c.decode_tps * 10.0).round() / 10.0);
-        }
-        if c.prefill_tps > 0.0 {
-            rollup.headline_prefill_tps = Some((c.prefill_tps * 10.0).round() / 10.0);
-        }
-        rollup.velocity_samples = c.samples;
-    }
-    if !bf.source.is_empty() {
-        rollup.velocity_source = Some(bf.source);
-    }
-}
-
+/// The single archived-baseline location: `<state>/telemetry/archive/archived_baseline.json`.
 fn archived_baseline_path(state_dir: &Path) -> PathBuf {
-    let archived = state_dir
+    state_dir
         .join("telemetry")
         .join("archive")
-        .join("archived_baseline.json");
-    if archived.exists() {
-        archived
-    } else {
-        state_dir.join("telemetry").join("archived_baseline.json")
-    }
+        .join("archived_baseline.json")
 }
 
-fn read_archived_sessions(state_dir: &Path) -> u64 {
-    fs::read_to_string(archived_baseline_path(state_dir))
-        .ok()
-        .and_then(|raw| serde_json::from_str::<ArchivedBaseline>(&raw).ok())
-        .map(|b| b.sessions)
-        .unwrap_or(0)
+/// Read the archived baseline, if present and parseable.
+fn read_archived_baseline(state_dir: &Path) -> Option<ArchivedBaseline> {
+    let raw = fs::read_to_string(archived_baseline_path(state_dir)).ok()?;
+    serde_json::from_str::<ArchivedBaseline>(&raw).ok()
 }
 
-fn fold_archived_baseline(state_dir: &Path, rollup: &mut SessionRollup) {
-    let path = archived_baseline_path(state_dir);
-    let Ok(raw) = fs::read_to_string(path) else {
-        return;
-    };
-    let Ok(base) = serde_json::from_str::<ArchivedBaseline>(&raw) else {
-        return;
-    };
+fn fold_archived_baseline(base: Option<&ArchivedBaseline>, rollup: &mut SessionRollup) {
+    let Some(base) = base else { return };
     rollup.total_sessions += base.sessions;
     rollup.total_turns += base.turns;
     rollup.total_prompt_tokens += base.prompt_tokens;
@@ -973,14 +875,18 @@ fn fold_archived_baseline(state_dir: &Path, rollup: &mut SessionRollup) {
     rollup.total_tool_errors += base.tool_errors;
     rollup.duration_sum += base.duration_ms;
     rollup.duration_count += base.sessions;
+    rollup.engine_decode_tokens += base.engine_decode_tokens;
+    rollup.engine_decode_ms += base.engine_decode_ms;
+    rollup.engine_prompt_tokens += base.engine_prompt_tokens;
+    rollup.engine_prompt_ms += base.engine_prompt_ms;
     if let Some(fms) = base.first_ms {
         rollup.first_ms = Some(rollup.first_ms.map_or(fms, |prev| prev.min(fms)));
     }
-    for (k, v) in base.tool_calls_by_name {
-        *rollup.tool_calls.entry(k).or_insert(0) += v;
+    for (k, v) in &base.tool_calls_by_name {
+        *rollup.tool_calls.entry(k.clone()).or_insert(0) += *v;
     }
-    for (k, v) in base.tool_errors_by_name {
-        *rollup.tool_errors.entry(k).or_insert(0) += v;
+    for (k, v) in &base.tool_errors_by_name {
+        *rollup.tool_errors.entry(k.clone()).or_insert(0) += *v;
     }
 }
 
@@ -1701,11 +1607,10 @@ impl Default for TelemetryCache {
 
 #[cfg(test)]
 mod tests {
-    use super::super::derive::parse_timestamp_ms;
+    use super::super::derive::parse_timestamp_str;
     use super::super::iso_from_ms;
     use super::super::tests::{tmp_state, write};
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn derive_stats_exact_counts() {
@@ -1918,7 +1823,7 @@ mod tests {
         let (state, _guard) = tmp_state();
         write(&state.join("sessions/sa/events.jsonl"), TWO_DAY_LEDGER);
 
-        let cutoff = parse_timestamp_ms(&json!("2026-09-06T23:15:00.000Z")).unwrap();
+        let cutoff = parse_timestamp_str("2026-09-06T23:15:00.000Z").unwrap();
         let opts = StatsOptions {
             since_ms: Some(cutoff),
             ..Default::default()
@@ -1958,7 +1863,7 @@ mod tests {
         let (state, _guard) = tmp_state();
         write(&state.join("sessions/sa/events.jsonl"), TWO_DAY_LEDGER);
 
-        let cutoff = parse_timestamp_ms(&json!("2026-09-06T23:14:00.000Z")).unwrap();
+        let cutoff = parse_timestamp_str("2026-09-06T23:14:00.000Z").unwrap();
         let opts = StatsOptions {
             since_ms: Some(cutoff),
             by_day: true,
@@ -2343,8 +2248,8 @@ mod tests {
             "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-10-06T10:00:00.000Z\",\"metrics\":{\"prompt_tokens\":1000,\"completion_tokens\":100}}\n",
         );
         write(
-            &state.join("telemetry/archived_baseline.json"),
-            r#"{"first_ms":1788562680000,"sessions":10,"turns":200,"prompt_tokens":50000,"cached_tokens":45000,"cache_eligible_prompt_tokens":50000,"completion_tokens":2000,"reasoning_tokens":1000,"tool_calls":15,"tool_errors":1,"duration_ms":60000,"inference_compute_ms":30000.0,"tool_calls_by_name":{"bash":15},"tool_errors_by_name":{"bash":1}}"#,
+            &state.join("telemetry/archive/archived_baseline.json"),
+            r#"{"first_ms":1788562680000,"sessions":10,"turns":200,"prompt_tokens":50000,"cached_tokens":45000,"cache_eligible_prompt_tokens":50000,"completion_tokens":2000,"reasoning_tokens":1000,"tool_calls":15,"tool_errors":1,"duration_ms":60000,"engine_prompt_tokens":48000,"engine_prompt_ms":30000.0,"engine_decode_tokens":1800,"engine_decode_ms":36000.0,"tool_calls_by_name":{"bash":15},"tool_errors_by_name":{"bash":1}}"#,
         );
 
         // Totals cover the whole recorded history by default.

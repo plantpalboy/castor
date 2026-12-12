@@ -10,8 +10,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-#[cfg(test)]
-use serde_json::Value;
 
 use super::rollup::{CachedSession, SessionRollup, add_session_to_rollup};
 use super::{StatsOptions, V2_DECODE_P95_MIN_TOKENS, V2_ENGINE_CUTOFF};
@@ -122,20 +120,6 @@ struct FastEvent<'a> {
     #[serde(default)]
     duration_ms: Option<u64>,
     metrics: Option<FastMetrics>,
-    usage: Option<FastUsage>,
-    prompt_tokens: Option<u64>,
-    cached_tokens: Option<u64>,
-    completion_tokens: Option<u64>,
-    reasoning_tokens: Option<u64>,
-    cache_read_input_tokens: Option<u64>,
-    cached_prompt_tokens: Option<u64>,
-    cache_read_tokens: Option<u64>,
-    prompt_tokens_details: Option<FastPromptDetails>,
-    engine_prompt_tokens: Option<u64>,
-    engine_prompt_ms: Option<f64>,
-    engine_decode_tokens: Option<u64>,
-    engine_decode_ms: Option<f64>,
-    ttft_ms: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -147,31 +131,16 @@ enum RawTimestamp<'a> {
 }
 
 #[derive(Deserialize)]
-struct FastUsage {
-    prompt_tokens_details: Option<FastPromptDetails>,
-}
-
-#[derive(Deserialize)]
 struct FastMetrics {
     prompt_tokens: Option<u64>,
     cached_tokens: Option<u64>,
     completion_tokens: Option<u64>,
     reasoning_tokens: Option<u64>,
-    cache_read_input_tokens: Option<u64>,
-    cached_prompt_tokens: Option<u64>,
-    cache_read_tokens: Option<u64>,
-    prompt_tokens_details: Option<FastPromptDetails>,
-    usage: Option<FastUsage>,
     engine_prompt_tokens: Option<u64>,
     engine_prompt_ms: Option<f64>,
     engine_decode_tokens: Option<u64>,
     engine_decode_ms: Option<f64>,
     ttft_ms: Option<f64>,
-}
-
-#[derive(Deserialize)]
-struct FastPromptDetails {
-    cached_tokens: Option<u64>,
 }
 
 type EngineTimings = (
@@ -190,69 +159,24 @@ impl<'a> FastEvent<'a> {
     /// them contributes nothing, so client wall clock never becomes a hardware
     /// metric.
     fn engine(&self) -> EngineTimings {
-        if let Some(m) = &self.metrics {
-            (
-                m.engine_prompt_tokens,
-                m.engine_prompt_ms,
-                m.engine_decode_tokens,
-                m.engine_decode_ms,
-                m.ttft_ms,
-            )
-        } else {
-            (
-                self.engine_prompt_tokens,
-                self.engine_prompt_ms,
-                self.engine_decode_tokens,
-                self.engine_decode_ms,
-                self.ttft_ms,
-            )
-        }
+        let m = self.metrics.as_ref();
+        (
+            m.and_then(|m| m.engine_prompt_tokens),
+            m.and_then(|m| m.engine_prompt_ms),
+            m.and_then(|m| m.engine_decode_tokens),
+            m.and_then(|m| m.engine_decode_ms),
+            m.and_then(|m| m.ttft_ms),
+        )
     }
 
     fn tokens(&self) -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>) {
-        if let Some(m) = &self.metrics {
-            let prompt = m.prompt_tokens;
-            let cached = m
-                .cached_tokens
-                .or(m.cache_read_input_tokens)
-                .or(m.cached_prompt_tokens)
-                .or(m.cache_read_tokens)
-                .or_else(|| {
-                    m.prompt_tokens_details
-                        .as_ref()
-                        .and_then(|d| d.cached_tokens)
-                })
-                .or_else(|| {
-                    m.usage
-                        .as_ref()
-                        .and_then(|u| u.prompt_tokens_details.as_ref())
-                        .and_then(|d| d.cached_tokens)
-                });
-            let completion = m.completion_tokens;
-            let reasoning = m.reasoning_tokens;
-            (prompt, cached, completion, reasoning)
-        } else {
-            let prompt = self.prompt_tokens;
-            let cached = self
-                .cached_tokens
-                .or(self.cache_read_input_tokens)
-                .or(self.cached_prompt_tokens)
-                .or(self.cache_read_tokens)
-                .or_else(|| {
-                    self.prompt_tokens_details
-                        .as_ref()
-                        .and_then(|d| d.cached_tokens)
-                })
-                .or_else(|| {
-                    self.usage
-                        .as_ref()
-                        .and_then(|u| u.prompt_tokens_details.as_ref())
-                        .and_then(|d| d.cached_tokens)
-                });
-            let completion = self.completion_tokens;
-            let reasoning = self.reasoning_tokens;
-            (prompt, cached, completion, reasoning)
-        }
+        let m = self.metrics.as_ref();
+        (
+            m.and_then(|m| m.prompt_tokens),
+            m.and_then(|m| m.cached_tokens),
+            m.and_then(|m| m.completion_tokens),
+            m.and_then(|m| m.reasoning_tokens),
+        )
     }
 }
 
@@ -476,22 +400,11 @@ pub(super) fn parse_session_events(raw: &str, since: Option<i128>) -> Option<Ses
 ///
 /// The canonical ledger stamps every event with an RFC-3339 UTC string
 /// (`YYYY-MM-DDTHH:MM:SS.mmmZ`, as produced by [`iso_from_ms`]). This parses
-/// that grammar directly via [`chrono::DateTime::parse_from_rfc3339`] and
-/// returns the epoch-millis value (the single order used for the active
-/// horizon and the `--since` window). A JSON number is also accepted (epoch
-/// milliseconds directly). Anything else — a missing timestamp, a bare integer
-/// string, an unrecognized suffix, or malformed text — yields `None`; the event
-/// still counts but carries no timestamp for windowing.
-#[cfg(test)]
-pub(super) fn parse_timestamp_ms(v: &Value) -> Option<i128> {
-    match v {
-        Value::Number(n) => n.as_i64().map(|x| x as i128),
-        Value::String(s) => parse_timestamp_str(s),
-        _ => None,
-    }
-}
-
-fn parse_timestamp_str(s: &str) -> Option<i128> {
+/// that grammar directly via [`chrono::DateTime::parse_from_rfc3339`]. A JSON
+/// number is also accepted (epoch milliseconds directly). Anything else — a
+/// missing timestamp, an unrecognized suffix, or malformed text — yields
+/// `None`; the event still counts but carries no timestamp for windowing.
+pub(super) fn parse_timestamp_str(s: &str) -> Option<i128> {
     let s = s.trim();
     if s.ends_with("ms") || s.parse::<i64>().is_ok() {
         return None;
@@ -594,7 +507,6 @@ pub(super) fn process_session_dirs_and_update(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     // --- Single canonical schema (no backward-compatibility fallbacks) ---
 
@@ -606,6 +518,14 @@ mod tests {
         "{\"type\":\"tool_result\",\"turn\":1,\"name\":\"bash\",\"is_error\":true,\"timestamp\":\"2026-10-01T12:00:01.000Z\"}\n",
         "{\"type\":\"final\",\"status\":\"completed\",\"duration_ms\":1000,\"timestamp\":\"2026-10-01T12:00:02.000Z\"}\n",
     );
+
+    /// Normalize an RFC-3339 stamp into epoch millis for horizon assertions
+    /// (mirrors `parse_timestamp_str`).
+    fn stamp_ms(s: &str) -> i128 {
+        chrono::DateTime::parse_from_rfc3339(s)
+            .unwrap()
+            .timestamp_millis() as i128
+    }
 
     #[test]
     fn parse_canonical_dispatch_ledger() {
@@ -621,14 +541,8 @@ mod tests {
         assert_eq!(agg.tool_errors_by_name.get("bash"), Some(&1));
         assert_eq!(agg.duration_ms, Some(1000));
         // The RFC-3339 horizon normalizes to integer epoch milliseconds.
-        assert_eq!(
-            agg.first_ms,
-            Some(parse_timestamp_ms(&json!("2026-10-01T12:00:00.000Z")).unwrap())
-        );
-        assert_eq!(
-            agg.last_ms,
-            Some(parse_timestamp_ms(&json!("2026-10-01T12:00:02.000Z")).unwrap())
-        );
+        assert_eq!(agg.first_ms, Some(stamp_ms("2026-10-01T12:00:00.000Z")));
+        assert_eq!(agg.last_ms, Some(stamp_ms("2026-10-01T12:00:02.000Z")));
         assert!(agg.first_ms.unwrap() < agg.last_ms.unwrap());
     }
 
@@ -665,59 +579,6 @@ mod tests {
         let agg = parse_session_events(ledger, None).expect("ledger parses");
         assert_eq!(agg.cached_tokens, 0);
         assert_eq!(agg.cache_eligible_prompt_tokens, 0);
-    }
-
-    /// Regression guard: a ledger carrying non-canonical schema spellings
-    /// (`assistant_message` turns, `toolName`/`isError` tool fields,
-    /// `session_end` terminal, and `…ms` epoch-string timestamps) is
-    /// read as an empty session — only canonical schema fields are parsed.
-    const LEGACY_LEDGER: &str = concat!(
-        "{\"timestamp\":\"1791000000000ms\",\"type\":\"assistant_message\",\"metrics\":{\"promptTokens\":60000,\"completionTokens\":20000,\"reasoningTokens\":5000}}\n",
-        "{\"timestamp\":\"1791000000100ms\",\"type\":\"tool_result\",\"toolName\":\"bash\",\"isError\":false}\n",
-        "{\"timestamp\":\"1791000000200ms\",\"type\":\"session_end\",\"status\":\"completed\",\"durationMs\":1000}\n",
-    );
-
-    #[test]
-    fn legacy_spellings_are_no_longer_recognized() {
-        let agg = parse_session_events(LEGACY_LEDGER, None).expect("ledger is well-formed JSON");
-        // No canonical `dispatch` → zero turns (the `assistant_message` is
-        // ignored, not matched).
-        assert_eq!(agg.turns, 0);
-        assert_eq!(agg.prompt_tokens, 0);
-        // No canonical `name`/`is_error` → the `tool_result` is ignored.
-        assert_eq!(agg.tool_calls, 0);
-        assert_eq!(agg.tool_errors, 0);
-        // No canonical `final`/`duration_ms` → no duration.
-        assert_eq!(agg.duration_ms, None);
-        // The `…ms` epoch-string timestamps are not RFC-3339 → no horizon.
-        assert_eq!(agg.first_ms, None);
-        assert_eq!(agg.last_ms, None);
-    }
-
-    /// `parse_timestamp_ms` reads RFC-3339 (and a JSON epoch-millis number)
-    /// and returns `None` for every other shape.
-    #[test]
-    fn parse_timestamp_ms_reads_rfc3339_only() {
-        // RFC-3339 with Z (verified against `date -u` / `python3`).
-        assert_eq!(
-            parse_timestamp_ms(&json!("2026-09-05T03:58:07.228Z")),
-            Some(1_788_580_687_228)
-        );
-        // JSON number (epoch millis) is still accepted.
-        assert_eq!(
-            parse_timestamp_ms(&json!(1_791_000_000_000i64)),
-            Some(1_791_000_000_000)
-        );
-        // Epoch-millis string with `ms` suffix → rejected.
-        assert_eq!(parse_timestamp_ms(&json!("1791000000000ms")), None);
-        // Bare integer string (interpreted as epoch millis) → rejected.
-        assert_eq!(parse_timestamp_ms(&json!("1791000000000")), None);
-        // RFC-3339 without a timezone → rejected.
-        assert_eq!(parse_timestamp_ms(&json!("2026-09-05T03:58:07")), None);
-        // Not a date at all → rejected.
-        assert_eq!(parse_timestamp_ms(&json!("not a date")), None);
-        assert_eq!(parse_timestamp_ms(&json!(null)), None);
-        assert_eq!(parse_timestamp_ms(&json!(true)), None);
     }
 
     /// Certified v2 cohort capture: only dispatch turns stamped at or after
@@ -758,12 +619,12 @@ mod tests {
 
     /// `utc_day` renders an epoch-millis instant as its UTC civil date,
     /// independent of the local timezone. The epoch values are produced by
-    /// the independent `parse_timestamp_ms` parser, so this is a cross-check
-    /// that the civil-date formatting agrees with the RFC-3339 parsing.
+    /// the independent `stamp_ms` parser, so this is a cross-check that the
+    /// civil-date formatting agrees with the RFC-3339 parsing.
     #[test]
     fn utc_day_renders_utc_civil_date() {
-        let d1 = parse_timestamp_ms(&json!("2026-09-05T00:30:00.000Z")).unwrap();
-        let d2 = parse_timestamp_ms(&json!("2026-09-06T23:15:00.000Z")).unwrap();
+        let d1 = stamp_ms("2026-09-05T00:30:00.000Z");
+        let d2 = stamp_ms("2026-09-06T23:15:00.000Z");
         assert_eq!(utc_day(d1), "2026-09-05");
         assert_eq!(utc_day(d2), "2026-09-06");
         // Epoch 0 → 1970-01-01.

@@ -301,19 +301,6 @@ pub struct Stats {
     /// Engine-reported decode time summed over turns (ms).
     #[serde(default)]
     pub engine_decode_ms: f64,
-    /// Sessions whose velocity came from the backfill sidecar rather than
-    /// native engine timings.
-    #[serde(default)]
-    pub backfilled_sessions: u64,
-    /// Turns covered by the backfill sidecar.
-    #[serde(default)]
-    pub backfilled_turns: u64,
-    /// How the backfill was produced (empty when none was applied).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub velocity_source: Option<String>,
-    /// Engine-measured request samples used to calibrate the backfill.
-    #[serde(default)]
-    pub velocity_samples: u64,
     /// Complete terminal-task histogram (status -> count).
     #[serde(default)]
     pub task_statuses: BTreeMap<String, u64>,
@@ -403,10 +390,6 @@ impl Default for Stats {
             effective_ingestion_tps: None,
             engine_prefill_ms: 0.0,
             engine_decode_ms: 0.0,
-            backfilled_sessions: 0,
-            backfilled_turns: 0,
-            velocity_source: None,
-            velocity_samples: 0,
             task_statuses: BTreeMap::new(),
             first_recorded_session: None,
             last_recorded_session: None,
@@ -478,9 +461,8 @@ pub struct StatsOptions {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::derive::parse_timestamp_ms;
+    use super::derive::parse_timestamp_str;
     use super::*;
-    use serde_json::json;
 
     /// Shared test fixtures for the submodule test modules: a fresh temp
     /// state directory (unique per process + invocation) and a writer that
@@ -495,7 +477,7 @@ mod tests {
         std::fs::write(p, body).unwrap();
     }
 
-    /// `iso_from_ms` and `parse_timestamp_ms` are exact inverses: the
+    /// `iso_from_ms` and `parse_timestamp_str` are exact inverses: the
     /// writer's `now_iso` stamp (RFC-3339 `...Z`) must round-trip through the
     /// reader to the same epoch milliseconds.
     #[test]
@@ -505,7 +487,7 @@ mod tests {
         assert!(iso.ends_with('Z'), "expected Z-suffixed UTC, got {iso}");
         assert_eq!(iso.len(), 24, "YYYY-MM-DDTHH:MM:SS.mmmZ, got {iso}");
         assert_eq!(
-            parse_timestamp_ms(&json!(iso)),
+            parse_timestamp_str(&iso),
             Some(ms as i128),
             "iso {iso} must round-trip to {ms}"
         );
