@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use serde_json::Value;
 
-use super::{V2_ENGINE_CUTOFF, V2_DECODE_P95_MIN_TOKENS, StatsOptions};
 use super::rollup::{CachedSession, SessionRollup, add_session_to_rollup};
+use super::{StatsOptions, V2_DECODE_P95_MIN_TOKENS, V2_ENGINE_CUTOFF};
 
 /// Per-UTC-day event aggregates for one session (the per-session half of a
 /// daily bucket; the session-level fields are merged in by `derive_stats`).
@@ -174,7 +174,13 @@ struct FastPromptDetails {
     cached_tokens: Option<u64>,
 }
 
-type EngineTimings = (Option<u64>, Option<f64>, Option<u64>, Option<f64>, Option<f64>);
+type EngineTimings = (
+    Option<u64>,
+    Option<f64>,
+    Option<u64>,
+    Option<f64>,
+    Option<f64>,
+);
 
 impl<'a> FastEvent<'a> {
     /// Engine-reported timing block:

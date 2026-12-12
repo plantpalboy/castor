@@ -338,18 +338,31 @@ fn mask_tool_call_arguments(tc: &mut ToolCall) -> Option<usize> {
     // `arguments` stay valid JSON (a resumed engine call replays them
     // verbatim; a bare bracketed phrase would not parse).
     let label = match tc.name.as_str() {
-        "write_file" => format!("[masked write_file content: {} chars]", tc.arguments.chars().count()),
+        "write_file" => format!(
+            "[masked write_file content: {} chars]",
+            tc.arguments.chars().count()
+        ),
         "edit_file" | "ast_replace" => {
-            format!("[masked edit arguments: {} chars]", tc.arguments.chars().count())
+            format!(
+                "[masked edit arguments: {} chars]",
+                tc.arguments.chars().count()
+            )
         }
         "finish" => format!(
             "[masked prior finish summary: {} chars]",
             tc.arguments.chars().count()
         ),
-        other => format!("[masked {other} arguments: {} chars]", tc.arguments.chars().count()),
+        other => format!(
+            "[masked {other} arguments: {} chars]",
+            tc.arguments.chars().count()
+        ),
     };
     let placeholder = serde_json::Value::String(label).to_string();
-    let freed = tc.arguments.chars().count().saturating_sub(placeholder.chars().count());
+    let freed = tc
+        .arguments
+        .chars()
+        .count()
+        .saturating_sub(placeholder.chars().count());
     tc.arguments = placeholder;
     Some(freed)
 }
@@ -616,6 +629,38 @@ mod tests {
     }
 
     #[test]
+    fn persisted_history_with_poisoned_arguments_resumes_clean() {
+        // Simulate an already-poisoned persisted history: raw non-object
+        // `arguments` on disk. The outbound wire shape (via `ToolCall::
+        // to_json`) must normalize them so a resumed session never 400s.
+        let (state, _guard) = tmp_state();
+        let poisoned = vec![Message {
+            role: "assistant".into(),
+            content: String::new(),
+            tool_calls: vec![
+                tc("c1", "bash", r#"{"command": "ls"#),
+                tc("c2", "bash", "null"),
+            ],
+            tool_call_id: None,
+        }];
+        save_messages(&state, "poisoned", &poisoned);
+        let loaded = load_messages(&state, "poisoned").expect("history loads");
+        assert_eq!(loaded.len(), 1);
+        for m in &loaded {
+            for tc in &m.tool_calls {
+                let json = tc.to_json();
+                let args = json["function"]["arguments"].as_str().unwrap();
+                let parsed: serde_json::Value = serde_json::from_str(args).unwrap();
+                assert!(
+                    parsed.is_object(),
+                    "resumed wire arguments must be a JSON object, got {args}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(state.root());
+    }
+
+    #[test]
     fn watermark_within_budget_resumes() {
         let history = vec![msg("user", "a".repeat(400))];
         assert!(
@@ -766,18 +811,26 @@ mod tests {
         assert_eq!(old_1.id, "old_1", "id must be preserved");
         assert_eq!(old_1.name, "write_file", "name must be preserved");
         // The placeholder is a valid JSON string carrying the compact anchor.
-        let v1: serde_json::Value = serde_json::from_str(&old_1.arguments)
-            .unwrap_or_else(|e| panic!("arguments must stay valid JSON: {} ({e})", old_1.arguments));
+        let v1: serde_json::Value = serde_json::from_str(&old_1.arguments).unwrap_or_else(|e| {
+            panic!("arguments must stay valid JSON: {} ({e})", old_1.arguments)
+        });
         let s1 = v1.as_str().expect("placeholder is a JSON string");
         assert!(
             s1.starts_with("[masked write_file content:"),
             "write_file args get the compact placeholder: {s1}"
         );
-        assert!(s1.contains("2000 chars"), "placeholder names the size: {s1}");
+        assert!(
+            s1.contains("2000 chars"),
+            "placeholder names the size: {s1}"
+        );
 
         let old_2 = &messages[4].tool_calls[0];
-        let v2: serde_json::Value = serde_json::from_str(&old_2.arguments)
-            .unwrap_or_else(|e| panic!("finish arguments must stay valid JSON: {} ({e})", old_2.arguments));
+        let v2: serde_json::Value = serde_json::from_str(&old_2.arguments).unwrap_or_else(|e| {
+            panic!(
+                "finish arguments must stay valid JSON: {} ({e})",
+                old_2.arguments
+            )
+        });
         let s2 = v2.as_str().expect("placeholder is a JSON string");
         assert!(
             s2.starts_with("[masked prior finish summary:"),

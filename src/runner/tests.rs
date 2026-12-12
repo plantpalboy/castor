@@ -404,7 +404,7 @@ async fn degenerate_final_triggers_salvage_retry() {
     // Tool call, then an empty final, then a salvage response.
     let engine = RecordingEngine::new(
         vec![
-            comp("", vec![tc("c1", "bash", "x")]),
+            comp("", vec![tc("c1", "bash", r#"{"cmd":"x"}"#)]),
             comp("   ", Vec::new()),
             comp("Salvaged summary.", Vec::new()),
         ],
@@ -674,8 +674,8 @@ async fn reasoning_ceiling_salvage_preserves_history_and_writes_report() {
     // call returns a plain-text report.
     let engine = RecordingEngine::new(
         vec![
-            comp("", vec![tc("c1", "bash", "a")]),
-            comp("", vec![tc("c2", "read", "b")]),
+            comp("", vec![tc("c1", "bash", r#"{"cmd":"a"}"#)]),
+            comp("", vec![tc("c2", "read", r#"{"path":"b"}"#)]),
             comp_finish("partial reasoning, then the ceiling", "length"),
             comp_finish(
                 "Findings: X=42. Table: [row1, row2]. Gap: did not run the tests.",
@@ -787,9 +787,9 @@ async fn reasoning_ceiling_salvage_executes_tool_call_and_synthesizes() {
     let recorder = std::sync::Arc::new(CallRecorder::default());
     let engine = RecordingEngine::new(
         vec![
-            comp("", vec![tc("c1", "bash", "cargo test")]),
+            comp("", vec![tc("c1", "bash", r#"{"command":"cargo test"}"#)]),
             comp_finish("thinking... reached ceiling", "length"),
-            comp("", vec![tc("c2", "read", ".scratch/audit.log")]),
+            comp("", vec![tc("c2", "read", r#"{"path":".scratch/audit.log"}"#)]),
             comp_finish(
                 "Findings: scratchpad log verified 100% pass rate across all suites.",
                 "stop",
@@ -2440,12 +2440,7 @@ async fn tier1_observation_mask_does_not_fire_between_65_and_80_percent() {
         calls: tokio::sync::Mutex::new(Vec::new()),
     };
     let large_read = format!("src/a.rs (total: 100 lines)\n{}", "x".repeat(1_050));
-    let executor = MockExecutor::new(vec![
-        large_read,
-        "ok2".into(),
-        "ok3".into(),
-        "ok4".into(),
-    ]);
+    let executor = MockExecutor::new(vec![large_read, "ok2".into(), "ok3".into(), "ok4".into()]);
 
     let mut options = SessionOptions::with_state(state);
     options.max_context = 2_000;
@@ -2661,9 +2656,7 @@ async fn sse_retry_is_bounded_by_turn_timeout() {
             _effort: Option<&str>,
             _options: crate::engine::ChatOptions,
         ) -> Result<Completion, EngineError> {
-            let n = self
-                .calls
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if n == 0 {
                 // Primary: transient SSE failure -> exactly one retry.
                 Err(EngineError::Sse("transient stream reset".into()))
@@ -2696,13 +2689,123 @@ async fn sse_retry_is_bounded_by_turn_timeout() {
         ),
     )
     .await
-    .expect(
-        "the SSE retry must honor turn_timeout_secs instead of hanging the session",
-    );
+    .expect("the SSE retry must honor turn_timeout_secs instead of hanging the session");
     assert!(res.is_err(), "a stalled retry must surface as an error");
     assert_eq!(
         engine.calls.load(std::sync::atomic::Ordering::SeqCst),
         2,
         "exactly one transient retry must be issued"
     );
+}
+
+
+#[tokio::test]
+async fn invalid_tool_call_arguments_are_normalized_and_answered_with_retry_error() {
+    let (state, _guard) = tmp_state();
+    let logger = logger_for(&state);
+    let recorder = std::sync::Arc::new(CallRecorder::default());
+    let engine = RecordingEngine::new(
+        vec![
+            // Truncated JSON arguments — the exact poison class that 400s
+            // upstream `/chat/completions` when replayed in history.
+            comp("", vec![tc("c1", "bash", r#"{"command": "ls"#)]),
+            comp("Recovered.", Vec::new()),
+        ],
+        recorder.clone(),
+    );
+    // The executor must NEVER see the invalid call.
+    let executor = MockExecutor::new(Vec::new());
+
+    let res = run_session(
+        &engine,
+        &executor,
+        &logger,
+        "sys",
+        "do the thing",
+        &[tool_schema("bash")],
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res.final_text, "Recovered.");
+    assert_eq!(res.status, "completed");
+    assert!(
+        executor.calls().await.is_empty(),
+        "invalid tool call must not be dispatched to the executor"
+    );
+
+    // The second engine call's history must carry a normalized object and an
+    // explicit retry-error tool result — no raw truncated JSON anywhere.
+    let second_call_msgs = &recorder.calls.lock().await[1].messages;
+    let assistant = second_call_msgs
+        .iter()
+        .find(|m| m.role == "assistant" && !m.tool_calls.is_empty())
+        .expect("assistant tool-call message");
+    let args = &assistant.tool_calls[0].arguments;
+    let parsed: serde_json::Value = serde_json::from_str(args).unwrap();
+    assert!(
+        parsed.is_object(),
+        "stored arguments must be a JSON object, got {args}"
+    );
+    assert_eq!(
+        parsed.get(crate::engine::RAW_ARGUMENTS_KEY).and_then(|v| v.as_str()),
+        Some(r#"{"command": "ls"#)
+    );
+    let tool_msg = second_call_msgs
+        .iter()
+        .find(|m| m.role == "tool")
+        .expect("retry-error tool result");
+    assert!(tool_msg.content.contains("not a valid JSON object"));
+    assert_eq!(tool_msg.tool_call_id.as_deref(), Some("c1"));
+}
+
+#[tokio::test]
+async fn non_object_json_tool_call_arguments_are_normalized_before_history() {
+    let (state, _guard) = tmp_state();
+    let logger = logger_for(&state);
+    let recorder = std::sync::Arc::new(CallRecorder::default());
+    let engine = RecordingEngine::new(
+        vec![
+            comp("", vec![tc("c1", "bash", "null")]),
+            comp("", vec![tc("c2", "bash", "[]")]),
+            comp("", vec![tc("c3", "bash", r#""ls""#)]),
+            comp("", vec![tc("c4", "bash", "42")]),
+            comp("Done.", Vec::new()),
+        ],
+        recorder.clone(),
+    );
+    let executor = MockExecutor::new(Vec::new());
+
+    let res = run_session(
+        &engine,
+        &executor,
+        &logger,
+        "sys",
+        "go",
+        &[tool_schema("bash")],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.final_text, "Done.");
+
+    // Every recorded engine call after the first must see only JSON-object
+    // arguments in history — the poisoned payloads never propagate.
+    for recorded in recorder.calls.lock().await.iter().skip(1) {
+        for m in &recorded.messages {
+            for tc in &m.tool_calls {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&tc.arguments).unwrap_or_else(|e| {
+                        panic!("history arguments not JSON ({}): {}", e, tc.arguments)
+                    });
+                assert!(
+                    parsed.is_object(),
+                    "history arguments not a JSON object: {}",
+                    tc.arguments
+                );
+            }
+        }
+    }
+    assert!(executor.calls().await.is_empty());
 }

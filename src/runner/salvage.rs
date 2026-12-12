@@ -187,6 +187,12 @@ pub(crate) async fn run_reasoning_ceiling_salvage(
             // run each tool call, log results, append them to history,
             // and perform a single-shot synthesis call.
             if !sc.tool_calls.is_empty() {
+                // Receipt-side guard (same contract as the main session
+                // loop): normalize any non-object `arguments` payloads so a
+                // truncated / scalar salvage tool call can never poison the
+                // persisted history or the next upstream request.
+                let validation = crate::runner::messages::validate_tool_calls(&sc.tool_calls);
+                sc.tool_calls = validation.calls;
                 let open_tag = options
                     .map(|o| o.effective_open_tag())
                     .unwrap_or_else(|| concat!("<th", "ink>").to_string());
@@ -204,7 +210,35 @@ pub(crate) async fn run_reasoning_ceiling_salvage(
                 // execute, acknowledged with a canned result. Its non-empty
                 // `summary` (if any) becomes the recovered report directly.
                 let mut finish_summary: Option<String> = None;
-                for tc in &sc.tool_calls {
+                for (i, tc) in sc.tool_calls.iter().enumerate() {
+                    if validation.invalid.iter().any(|(idx, _, _)| *idx == i) {
+                        // Invalid arguments: never dispatched to the executor;
+                        // answer with an explicit retry error instead.
+                        let raw = validation
+                            .invalid
+                            .iter()
+                            .find(|(idx, _, _)| *idx == i)
+                            .map(|(_, _, raw)| raw.as_str())
+                            .unwrap_or("");
+                        let error_text = crate::runner::messages::invalid_tool_arguments_message(
+                            &tc.name, raw,
+                        );
+                        let _ = logger.append(serde_json::json!({
+                            "type": "tool_result",
+                            "turn": turns + 1,
+                            "tool_call_id": tc.id,
+                            "name": tc.name,
+                            "is_error": true,
+                            "output": error_text,
+                        }));
+                        messages.push(Message {
+                            role: "tool".into(),
+                            content: error_text,
+                            tool_calls: Vec::new(),
+                            tool_call_id: Some(tc.id.clone()),
+                        });
+                        continue;
+                    }
                     if tc.name == FINISH_TOOL_NAME {
                         if finish_summary.is_none() {
                             finish_summary = extract_finish_summary(&tc.arguments);
@@ -529,7 +563,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ToolExecutor for NoopExecutor {
-        async fn execute(&self, name: &str, _args: &str) -> Result<ToolOutcome, crate::runner::ToolError> {
+        async fn execute(
+            &self,
+            name: &str,
+            _args: &str,
+        ) -> Result<ToolOutcome, crate::runner::ToolError> {
             Ok(ToolOutcome {
                 text: format!("{name} ok"),
             })
@@ -558,7 +596,10 @@ mod tests {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let guard = crate::platform::TempDirGuard::new(&format!("castor_salvage_{n}"));
-        (crate::state::StateDir::new(guard.path().to_path_buf()), guard)
+        (
+            crate::state::StateDir::new(guard.path().to_path_buf()),
+            guard,
+        )
     }
 
     /// Issue #37: the salvage call must stream (`stream: true`), never block on
@@ -679,10 +720,9 @@ mod tests {
         let calls = engine.calls.lock().await;
         assert!(!calls.is_empty());
         for (i, call) in calls.iter().enumerate() {
-            let cap = call
-                .options
-                .max_tokens
-                .expect("salvage call must carry an explicit bounded max_tokens cap, never None / uncapped");
+            let cap = call.options.max_tokens.expect(
+                "salvage call must carry an explicit bounded max_tokens cap, never None / uncapped",
+            );
             assert!(
                 (1..=SALVAGE_MAX_TOKENS).contains(&cap),
                 "salvage call #{i} max_tokens cap {cap} must be bounded by \

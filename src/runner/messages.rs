@@ -1,6 +1,7 @@
-//! Message shaping, think-tag stripping, delimiter sanitization, and metrics projection.
+//! Message shaping, think-tag stripping, delimiter sanitization, tool-call
+//! argument normalization, and metrics projection.
 
-use crate::engine::{Completion, Message, Metrics};
+use crate::engine::{Completion, Message, Metrics, ToolCall};
 
 /// Extract the best available text from a completion (`content`, falling back
 /// to trimmed `reasoning_content` when `content` is whitespace-only).
@@ -70,6 +71,58 @@ pub(crate) fn sanitize_tool_delimiters(text: &str, open_tag: &str, close_tag: &s
         }
     }
     result
+}
+
+/// Outcome of validating a completion's tool calls against the OpenAI
+/// `/chat/completions` contract before the assistant message is recorded in
+/// `messages` history.
+pub(crate) struct ToolCallValidation {
+    /// The tool calls with every `arguments` payload normalized to a string
+    /// that parses as a JSON object (never raw truncated / non-object JSON).
+    pub calls: Vec<ToolCall>,
+    /// One entry per invalid tool call: `(index, name, raw_arguments)` where
+    /// `raw_arguments` is the exact payload the model emitted.
+    pub invalid: Vec<(usize, String, String)>,
+}
+
+/// Validate the tool calls of a completion on receipt: any `arguments` that
+/// is not valid JSON *object* text (truncated fragments like `{"command": "ls`,
+/// non-object JSON like `null` / `[]` / `"ls"` / `42` / `true`, or empty
+/// strings) is normalized via [`crate::engine::sanitize_tool_call_arguments`]
+/// so the poisoned payload never enters `messages` history and 400s the next
+/// upstream `/chat/completions` call. The raw payloads are returned so the
+/// session loop can answer the model with an explicit retry error.
+pub(crate) fn validate_tool_calls(calls: &[ToolCall]) -> ToolCallValidation {
+    let mut out = Vec::with_capacity(calls.len());
+    let mut invalid = Vec::new();
+    for (i, tc) in calls.iter().enumerate() {
+        let trimmed = tc.arguments.trim();
+        let valid = trimmed.starts_with('{')
+            && trimmed.ends_with('}')
+            && serde_json::from_str::<serde_json::Value>(trimmed)
+                .map(|v| v.is_object())
+                .unwrap_or(false);
+        if !valid {
+            invalid.push((i, tc.name.clone(), tc.arguments.clone()));
+        }
+        let mut normalized = tc.clone();
+        normalized.arguments = crate::engine::sanitize_tool_call_arguments(&tc.arguments);
+        out.push(normalized);
+    }
+    ToolCallValidation { calls: out, invalid }
+}
+
+/// The tool-result text answering the model when it emitted tool calls whose
+/// `arguments` were not a valid JSON object, so it can retry with correct
+/// arguments instead of the raw payload poisoning conversation history.
+pub(crate) fn invalid_tool_arguments_message(name: &str, raw: &str) -> String {
+    let preview: String = raw.chars().take(300).collect();
+    format!(
+        "Error: the arguments for tool '{name}' were not a valid JSON object and \
+         were rejected before execution. Received (truncated to 300 chars): \
+         {preview:?} Re-emit the tool call with arguments as a single JSON object, \
+         e.g. {{\"command\": \"ls -la\"}}."
+    )
 }
 
 /// The per-turn `metrics` object embedded in a `dispatch` event.
@@ -157,5 +210,87 @@ mod tests {
         assert!(!out.contains(open), "raw open tag survived: {out:?}");
         assert!(!out.contains(close), "raw close tag survived: {out:?}");
         assert_eq!(out.chars().count(), text.chars().count() + 2);
+    }
+
+    #[test]
+    fn validate_tool_calls_flags_truncated_json() {
+        let calls = vec![ToolCall {
+            index: 0,
+            id: "c1".into(),
+            name: "bash".into(),
+            arguments: r#"{"command": "ls"#.into(),
+        }];
+        let v = validate_tool_calls(&calls);
+        assert_eq!(v.invalid.len(), 1);
+        assert_eq!(v.invalid[0].1, "bash");
+        assert_eq!(v.invalid[0].2, r#"{"command": "ls"#);
+        // Normalized call parses as a JSON object and preserves the raw text.
+        let parsed: serde_json::Value =
+            serde_json::from_str(&v.calls[0].arguments).unwrap();
+        assert!(parsed.is_object());
+        assert_eq!(
+            parsed[crate::engine::RAW_ARGUMENTS_KEY].as_str(),
+            Some(r#"{"command": "ls"#)
+        );
+    }
+
+    #[test]
+    fn validate_tool_calls_flags_non_object_json() {
+        for raw in ["null", "[]", "\"ls\"", "42", "true"] {
+            let calls = vec![ToolCall {
+                index: 0,
+                id: "c1".into(),
+                name: "bash".into(),
+                arguments: raw.into(),
+            }];
+            let v = validate_tool_calls(&calls);
+            assert_eq!(v.invalid.len(), 1, "{raw} must be flagged invalid");
+            let parsed: serde_json::Value =
+                serde_json::from_str(&v.calls[0].arguments).unwrap();
+            assert!(parsed.is_object(), "{raw} normalized to non-object");
+        }
+    }
+
+    #[test]
+    fn validate_tool_calls_flags_empty_arguments() {
+        let calls = vec![ToolCall {
+            index: 0,
+            id: "c1".into(),
+            name: "bash".into(),
+            arguments: String::new(),
+        }];
+        let v = validate_tool_calls(&calls);
+        assert_eq!(v.invalid.len(), 1);
+        assert_eq!(v.calls[0].arguments, "{}");
+    }
+
+    #[test]
+    fn validate_tool_calls_accepts_valid_objects() {
+        let calls = vec![
+            ToolCall {
+                index: 0,
+                id: "c1".into(),
+                name: "bash".into(),
+                arguments: r#"{"command":"ls -la"}"#.into(),
+            },
+            ToolCall {
+                index: 1,
+                id: "c2".into(),
+                name: "read_file".into(),
+                arguments: r#"{"path":"Cargo.toml"}"#.into(),
+            },
+        ];
+        let v = validate_tool_calls(&calls);
+        assert!(v.invalid.is_empty());
+        assert_eq!(v.calls[0].arguments, r#"{"command":"ls -la"}"#);
+        assert_eq!(v.calls[1].arguments, r#"{"path":"Cargo.toml"}"#);
+    }
+
+    #[test]
+    fn invalid_tool_arguments_message_names_tool_and_previews_raw() {
+        let m = invalid_tool_arguments_message("bash", r#"{"command": "ls"#);
+        assert!(m.contains("bash"), "{m}");
+        assert!(m.contains("not a valid JSON object"), "{m}");
+        assert!(m.contains("command"), "{m}");
     }
 }

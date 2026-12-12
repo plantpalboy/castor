@@ -187,7 +187,9 @@ pub(super) fn add_session_to_rollup(
     rollup.v2_engine_prompt_ms += session.v2_engine_prompt_ms;
     rollup.v2_engine_decode_tokens += session.v2_engine_decode_tokens;
     rollup.v2_engine_decode_ms += session.v2_engine_decode_ms;
-    rollup.v2_decode_rates.extend(session.v2_decode_rates.iter().copied());
+    rollup
+        .v2_decode_rates
+        .extend(session.v2_decode_rates.iter().copied());
     rollup.v2_ttfts.extend(session.v2_ttfts.iter().copied());
     for (name, n) in &session.tool_calls_by_name {
         *rollup.tool_calls.entry(name.clone()).or_insert(0) += n;
@@ -735,8 +737,7 @@ pub fn derive_stats(state_dir: &Path, opts: &StatsOptions) -> Stats {
         let mut cache_hit_pct = None;
         if session_rollup.v2_prompt_tokens > 0 {
             cache_hit_pct = Some(
-                (session_rollup.v2_cached_tokens as f64
-                    / session_rollup.v2_prompt_tokens as f64
+                (session_rollup.v2_cached_tokens as f64 / session_rollup.v2_prompt_tokens as f64
                     * 100.0
                     * 10.0)
                     .round()

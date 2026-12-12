@@ -110,12 +110,16 @@ mod tests {
         };
         use std::io::Write;
         let mut w = sink.make_writer();
-        w.write_all(b"{\"level\":\"INFO\",\"message\":\"line one\"}
-")
-            .expect("write line one");
-        w.write_all(b"{\"level\":\"WARN\",\"message\":\"line two\"}
-")
-            .expect("write line two");
+        w.write_all(
+            b"{\"level\":\"INFO\",\"message\":\"line one\"}
+",
+        )
+        .expect("write line one");
+        w.write_all(
+            b"{\"level\":\"WARN\",\"message\":\"line two\"}
+",
+        )
+        .expect("write line two");
         w.flush().expect("flush");
 
         let raw = fs::read_to_string(&events).expect("events.jsonl exists");
@@ -142,6 +146,9 @@ mod tests {
         let mut w = sink.make_writer();
         let res = w.write_all(b"should be discarded");
         assert!(res.is_ok(), "no-op writer must swallow writes");
-        assert!(!state.join("blocker/sub").exists(), "no dir must be created");
+        assert!(
+            !state.join("blocker/sub").exists(),
+            "no dir must be created"
+        );
     }
 }

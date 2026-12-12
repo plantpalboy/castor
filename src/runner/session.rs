@@ -16,7 +16,8 @@ use crate::runner::context::{
 use crate::runner::events::EventLogger;
 use crate::runner::loop_detector::{LoopDetector, LoopState};
 use crate::runner::messages::{
-    completion_text, metrics_json, msg, sanitize_tool_delimiters, strip_reasoning_tags,
+    completion_text, invalid_tool_arguments_message, metrics_json, msg,
+    sanitize_tool_delimiters, strip_reasoning_tags,
 };
 use crate::runner::salvage::{
     extract_finish_summary, is_reasoning_ceiling, run_degenerate_final_salvage,
@@ -116,12 +117,7 @@ fn check_resume(
 fn is_phase1_read(name: &str) -> bool {
     matches!(
         name,
-        "read_file"
-            | "list_dir"
-            | "search_code"
-            | "ast_search"
-            | "web_search"
-            | "web_fetch"
+        "read_file" | "list_dir" | "search_code" | "ast_search" | "web_search" | "web_fetch"
     )
 }
 
@@ -852,7 +848,7 @@ pub async fn run_session(
         let turn_max_tokens =
             compute_turn_max_tokens(max_context, pre_call_tokens, wd_max_reasoning);
         accounted_msgs = messages.len();
-        let completion = chat_turn_with_sse_retry(
+        let mut completion = chat_turn_with_sse_retry(
             engine,
             &messages,
             active_tools,
@@ -864,6 +860,30 @@ pub async fn run_session(
             turns,
         )
         .await?;
+
+        // Receipt-side guard: normalize any tool-call `arguments` that are not
+        // valid JSON objects (truncated fragments, `null` / arrays / scalars,
+        // empty strings) BEFORE they enter `messages` history — a raw
+        // non-object payload 400s every subsequent upstream
+        // `/chat/completions` call. Invalid calls are answered with an
+        // explicit tool-error so the model can retry with well-formed
+        // arguments; valid calls dispatch normally.
+        let tool_validation = crate::runner::messages::validate_tool_calls(&completion.tool_calls);
+        if !tool_validation.invalid.is_empty() {
+            completion.tool_calls = tool_validation.calls.clone();
+            for (name, raw) in tool_validation
+                .invalid
+                .iter()
+                .map(|(_, name, raw)| (name.clone(), raw.clone()))
+            {
+                let _ = logger.append(serde_json::json!({
+                    "type": "invalid_tool_arguments",
+                    "turn": turns,
+                    "name": name,
+                    "raw_arguments": raw,
+                }));
+            }
+        }
 
         // Record the dispatch event (with the engine's per-turn token usage,
         // so current Rust runs contribute to the telemetry token totals).
@@ -902,6 +922,40 @@ pub async fn run_session(
             tool_call_id: None,
         });
 
+        // Answer every invalid tool call with an explicit error result so the
+        // model can retry with well-formed arguments. The assistant message
+        // above already carries normalized `arguments`, so no raw non-object
+        // payload ever reaches the next upstream `/chat/completions` call.
+        for (i, tc) in completion.tool_calls.iter().enumerate() {
+            if tool_validation
+                .invalid
+                .iter()
+                .any(|(idx, _, _)| *idx == i)
+            {
+                let raw = tool_validation
+                    .invalid
+                    .iter()
+                    .find(|(idx, _, _)| *idx == i)
+                    .map(|(_, _, raw)| raw.as_str())
+                    .unwrap_or("");
+                let error_text = invalid_tool_arguments_message(&tc.name, raw);
+                let _ = logger.append(serde_json::json!({
+                    "type": "tool_result",
+                    "turn": turns,
+                    "tool_call_id": tc.id,
+                    "name": tc.name,
+                    "is_error": true,
+                    "output": error_text,
+                }));
+                messages.push(Message {
+                    role: "tool".into(),
+                    content: error_text,
+                    tool_calls: Vec::new(),
+                    tool_call_id: Some(tc.id.clone()),
+                });
+            }
+        }
+
         if break_after_turn {
             // The in-flight 90% context ceiling: no workspace tool is executed
             // on this turn. The initial ceiling call preserves the session's
@@ -911,7 +965,6 @@ pub async fn run_session(
             // and retry once at `Some("low")`. If still empty `length`, record
             // `ceiling_reasoning_exhausted` and terminate honestly as
             // `"reasoning_budget_exhausted"`.
-            let mut completion = completion;
             if completion.tool_calls.is_empty()
                 && is_reasoning_ceiling(&completion)
                 && completion.content.trim().is_empty()
@@ -1086,8 +1139,32 @@ pub async fn run_session(
         let mut phase2 = Vec::new();
         let mut phase3 = Vec::new();
         let mut phase4_finish = Vec::new();
+        let mut deferred_advisory: Option<String> = None;
 
         for (i, tc) in completion.tool_calls.iter().enumerate() {
+            // Invalid-argument calls were already answered with an explicit
+            // retry error above; never dispatch them to the executor. They
+            // still feed the loop detector so a model repeating the same
+            // broken call trips loop detection instead of spinning.
+            if tool_validation.invalid.iter().any(|(idx, _, _)| *idx == i) {
+                match loop_detector.record(&tc.name, &tc.arguments) {
+                    LoopState::Ok => {}
+                    LoopState::Advisory => {
+                        deferred_advisory = Some(
+                            "[System: Loop Advisory] You have repeated the same action sequence \
+                             multiple times in a row. Change your approach or synthesize your \
+                             findings."
+                                .to_string(),
+                        );
+                    }
+                    LoopState::LoopDetected => {
+                        return Err(RunnerError::LoopDetected {
+                            name: tc.name.clone(),
+                        });
+                    }
+                }
+                continue;
+            }
             if tc.name == FINISH_TOOL_NAME {
                 phase4_finish.push((i, tc));
             } else if is_phase1_read(&tc.name) {
@@ -1140,7 +1217,6 @@ pub async fn run_session(
         all_results.sort_by_key(|(idx, _, _)| *idx);
 
         let has_bash = completion.tool_calls.iter().any(|tc| tc.name == "bash");
-        let mut deferred_advisory: Option<String> = None;
         let mut pending_image_attachments: Vec<String> = Vec::new();
         for (_idx, tc, outcome) in all_results {
             tool_activity = true;
@@ -1274,13 +1350,7 @@ impasse, state your findings and ask for alignment rather than continuing to re-
                      verification via bash. Run verification now, then call finish(summary)."
                         .to_string(),
                 };
-                append_finish_results(
-                    &mut messages,
-                    logger,
-                    turns,
-                    &phase4_finish,
-                    &defer_msg,
-                );
+                append_finish_results(&mut messages, logger, turns, &phase4_finish, &defer_msg);
                 push_image_attachments(&mut messages, pending_image_attachments);
                 persist_and_record_turn(options, session_id, &messages);
                 continue;
@@ -1893,9 +1963,7 @@ mod tests {
             comp("Applied the change.", Vec::new(), None),
         ]);
         let executor = MockExecutor {
-            results: tokio::sync::Mutex::new(
-                vec!["ok".to_string(), "test ok".to_string()].into(),
-            ),
+            results: tokio::sync::Mutex::new(vec!["ok".to_string(), "test ok".to_string()].into()),
         };
 
         let mut options = SessionOptions::with_state(state.clone());
