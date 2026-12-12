@@ -1,7 +1,7 @@
 # Contributing to Castor
 
 Thank you for your interest in contributing to **Castor** — the Universal 245K
-Agent Microkernel for Local LLMs. This guide gives you a frictionless path from
+Agent-First Harness for Local LLMs. This guide gives you a frictionless path from
 clone to merged pull request.
 
 > **Machine-readable contract:** AI agents (Claude Code, Antigravity, Cursor,
@@ -92,13 +92,13 @@ The gate runs identically on **Windows 11** and **WSL2 / Linux**. When touching 
 
 ## 3. Architecture Overview
 
-Castor is a high-performance **agent microkernel** in Rust exposed over standard Model Context Protocol (MCP) stdio:
+Castor is a high-performance **agent-first harness** in Rust exposed over standard Model Context Protocol (MCP) stdio:
 
 ```
 Lead Architect (cloud: Claude / Gemini / Antigravity)
         |  MCP over stdio - 3 consolidated tools
         v
-castor  (Rust MCP server + Castor microkernel)
+castor  (Rust MCP server + Castor harness)
         |  in-process tool calls (<0.1 ms) + zero-turn HTTP wait (:18021)
         v
 Local Serving Engine (WSL2 / Linux, :18020)  ->  Serving Provider (Qwen3.8-27B default)

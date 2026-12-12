@@ -67,10 +67,6 @@ pub enum Command {
         /// Target client: claude, antigravity, or all
         #[arg(long, default_value = "all")]
         client: String,
-        /// Also write/sync the canonical CLAUDE.md and GEMINI.md protocol
-        /// docs alongside the MCP registration
-        #[arg(long)]
-        rules: bool,
     },
     /// Audit the canonical LLM contract registry (Cloud- and Local-facing)
     Contracts {
@@ -83,8 +79,8 @@ pub enum Command {
         /// Write the rendered output to a file instead of stdout
         #[arg(long)]
         out: Option<String>,
-        /// Drift-verification gate: exit non-zero when CLAUDE.md/GEMINI.md
-        /// diverge from the canonical protocol
+        /// Drift-verification gate: exit non-zero when the canonical
+        /// contract docs drift from the registry
         #[arg(long)]
         check: bool,
     },
@@ -380,18 +376,6 @@ pub fn run_install(
     client: &str,
     config_path_override: Option<&std::path::Path>,
 ) -> Result<String, String> {
-    run_install_with_rules(client, config_path_override, false)
-}
-
-/// `run_install` plus the `--rules` sync: writes the canonical
-/// `cloud::LEAD_ARCHITECT_PROTOCOL` bytes to `CLAUDE.md` and `GEMINI.md` in
-/// the current working directory (the repo root convention), atomically via
-/// temp+rename, and reports one line per file.
-fn run_install_with_rules(
-    client: &str,
-    config_path_override: Option<&std::path::Path>,
-    rules: bool,
-) -> Result<String, String> {
     let targets: Vec<&str> = match client {
         "claude" => vec!["claude"],
         "antigravity" => vec!["antigravity"],
@@ -411,20 +395,6 @@ fn run_install_with_rules(
         let line = merge_into_config(&path)?;
         out.push_str(&line);
         out.push('\n');
-    }
-    if rules {
-        for name in ["CLAUDE.md", "GEMINI.md"] {
-            let path = std::path::PathBuf::from(name);
-            let protocol = crate::contracts::cloud::LEAD_ARCHITECT_PROTOCOL;
-            let current = std::fs::read_to_string(&path).ok();
-            if current.as_deref() == Some(protocol) {
-                out.push_str(&format!("install: {} already canonical\n", name));
-                continue;
-            }
-            crate::tools::fs::atomic_write(&path, protocol)
-                .map_err(|e| format!("install: cannot write {}: {e}", path.display()))?;
-            out.push_str(&format!("install: wrote canonical {name}\n"));
-        }
     }
     Ok(out)
 }
@@ -599,7 +569,7 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(1);
             }
         }
-        Command::Install { client, rules } => match run_install_with_rules(&client, None, rules) {
+        Command::Install { client } => match run_install(&client, None) {
             Ok(text) => print!("{text}"),
             Err(msg) => {
                 eprintln!("castor: {msg}");

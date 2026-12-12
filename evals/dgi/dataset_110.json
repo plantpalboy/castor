@@ -709,7 +709,7 @@
     "category": "architecture_diagram_mermaid",
     "expected": "ADMIT",
     "rationale": "Adding Mermaid diagram to existing doc",
-    "prompt": "In docs/architecture.md: Add a Mermaid diagram illustrating the request flow from Lead Architect -> MCP Stdio -> Castor Microkernel -> vLLM (:18020)."
+    "prompt": "In docs/architecture.md: Add a Mermaid diagram illustrating the request flow from Lead Architect -> MCP Stdio -> Castor Harness -> vLLM (:18020)."
   },
   {
     "id": "wri_15",
@@ -757,7 +757,7 @@
     "category": "citation_file",
     "expected": "ADMIT",
     "rationale": "Single CITATION.cff file",
-    "prompt": "Create CITATION.cff: Provide BibTeX citation metadata for the Castor Agent Microkernel software repository."
+    "prompt": "Create CITATION.cff: Provide BibTeX citation metadata for the Castor Agent Harness software repository."
   },
   {
     "id": "edge_01",

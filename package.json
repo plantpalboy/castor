@@ -1,7 +1,7 @@
 {
   "name": "mcp-castor",
   "version": "2.0.0",
-  "description": "Private AI agent microkernel and MCP bridge in Rust. Offload token-heavy code execution, testing, and file operations to any OpenAI-compatible serving engine — llamAmpere, llama.cpp, Strata, vLLM, SGLang, or any other backend — on local or VPC GPUs.",
+  "description": "Private AI agent-first harness and MCP bridge in Rust. Offload token-heavy code execution, testing, and file operations to any OpenAI-compatible serving engine — llamAmpere, llama.cpp, Strata, vLLM, SGLang, or any other backend — on local or VPC GPUs.",
   "type": "module",
   "bin": {
     "castor": "bin/castor.js",

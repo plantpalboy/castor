@@ -1,4 +1,4 @@
-//! Castor: local-first agent microkernel.
+//! Castor: local-first agent-first harness.
 //!
 //! Provides the core libraries for MCP serving, zero-trust sandbox execution,
 //! structural AST surgery, and task lifecycle.

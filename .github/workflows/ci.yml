@@ -1,7 +1,7 @@
 # ============================================================================
 # Castor — Continuous Integration
 # ============================================================================
-# Authoritative test gate for the Castor Rust microkernel and MCP toolchain.
+# Authoritative test gate for the Castor Rust harness and MCP toolchain.
 # ============================================================================
 
 name: CI

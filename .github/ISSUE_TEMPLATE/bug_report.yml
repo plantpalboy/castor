@@ -1,8 +1,8 @@
 # ============================================================================
-# Bug Report — Castor (The Universal 245K Agent Microkernel for Local LLMs)
+# Bug Report — Castor (The Universal 245K Agent-First Harness for Local LLMs)
 # ============================================================================
 name: "Bug Report"
-description: "Report a reproducible defect in the Castor microkernel, MCP server, or tooling."
+description: "Report a reproducible defect in the Castor harness, MCP server, or tooling."
 title: "[Bug] "
 labels: ["bug", "triage"]
 assignees: []
@@ -62,7 +62,7 @@ body:
     attributes:
       label: Environment
       description: |
-        Fill in what you know. The Castor microkernel is cross-platform
+        Fill in what you know. The Castor harness is cross-platform
         (Windows host + WSL engine, or native Linux), so this matters a lot.
       placeholder: |
         - OS: (e.g. Windows 11 / Ubuntu 22.04 WSL / macOS)

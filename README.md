@@ -1,10 +1,6 @@
 <p align="center">
   <a href="https://usecastor.dev">
-    <picture>
-      <source srcset="docs/assets/logo-dark.svg" media="(prefers-color-scheme: dark)">
-      <source srcset="docs/assets/logo-light.svg" media="(prefers-color-scheme: light)">
-      <img src="docs/assets/logo-light.svg" alt="Castor" width="260">
-    </picture>
+    <h1>Castor</h1>
   </a>
 </p>
 
@@ -25,18 +21,14 @@
   <a href="https://usecastor.dev/proof/">94-Day Proof</a> ·
   <a href="https://usecastor.dev/deployments/">Deployment Atlas</a> ·
   <a href="https://usecastor.dev/security/">Security</a> ·
-  <a href="docs/README.md">Docs</a>
 </p>
 
 <p align="center">
-  <a href="https://usecastor.dev">
-    <img src="docs/assets/alpine-banner.webp" alt="Castor — Alpine Mineral & Glacial Cobalt" width="100%">
-  </a>
 </p>
 
 ---
 
-Castor is an in-process agent microkernel written in Rust. It exposes three MCP tools over stdio (`castor_coworker`, `castor_task`, `castor_server`) so cloud coding agents—or local orchestrators—can delegate multi-turn workspace execution to any OpenAI-compatible local or VPC serving engine.
+Castor is an in-process, hardened agent-first harness written in Rust. It exposes three MCP tools over stdio (`castor_coworker`, `castor_task`, `castor_server`) so cloud coding agents—or local orchestrators—can delegate multi-turn workspace execution to any OpenAI-compatible local or VPC serving engine.
 
 ## Quickstart
 
@@ -88,12 +80,6 @@ Point Castor at your engine in a single flat `~/.castor/config.json` (`#[serde(d
 
 In a cloud-only agent, every file read, grep, and test log gets re-sent and re-billed on every turn. Castor keeps the high-level plan in the cloud (or a local orchestrator) and executes the raw tool loop locally at \$0 in API tokens.
 
-<p align="center">
-  <a href="docs/architecture.md">
-    <img src="docs/assets/architecture.svg" alt="Castor execution architecture" width="100%">
-  </a>
-</p>
-
 | Dimension | Cloud-only agent | **Castor Hybrid** | **Local-only (with local host)** |
 |---|---|---|---|
 | **Planning & review** | Frontier model | **Frontier model** (unchanged) | Local orchestrator (`opencode`, `goose`, `aider`) |
@@ -102,7 +88,7 @@ In a cloud-only agent, every file read, grep, and test log gets re-sent and re-b
 | **Context window** | Fills with terminal noise | **Only short verified results return** | Isolated to local engine |
 | **Execution safety** | Host-dependent | **Zero-trust path + shell sandbox, Windows Job Object / POSIX tree kill, AST gate** | Same containment |
 
-See [docs/architecture.md](docs/architecture.md) for the full microkernel specification.
+See [AGENTS.md](AGENTS.md) for the full operating specification.
 
 ---
 
@@ -224,12 +210,6 @@ Loopback ports: `:18020` serving engine (your engine's port), `:18021` long-poll
 
 ## Runtime & security model
 
-<p align="center">
-  <a href="docs/security.md">
-    <img src="docs/assets/security_sandbox.svg" alt="Castor containment pipeline" width="100%">
-  </a>
-</p>
-
 - **In-process Rust runtime:** Core worker tools (`read_file`, `write_file`, `edit_file`, `list_dir`, `search_code`, `bash`, `web_search`, `web_fetch`) run in-process without per-tool subprocess overhead. Optional Cargo gates add `ast_search` / `ast_replace` (`ast`, enabled by default).
 - **DGI mega-prompt firewall:** A 1-forward-pass probe with the OpenAI `json_schema` response format rejects overloaded multi-subsystem prompts before they burn GPU compute or lease a slot; warm continuations bypass the probe with zero overhead.
 - **Minimal FIFO `TaskGate`:** A cancel-aware slot gate (RAII slot guards, cross-process lease file) defaults to `max_concurrent_tasks = 1` for `N=1` local GPUs and is configurable for multi-slot endpoints.
@@ -266,12 +246,9 @@ cargo clippy --all-targets --all-features -- -D warnings
 
 | Guide | Covers |
 |---|---|
-| [Getting Started](docs/getting-started.md) | Installation, manual MCP config, and engine connection |
-| [Architecture](docs/architecture.md) | Backend-agnostic wire contract, DGI, TaskGate, salvage, and MCP tools |
-| [Security](docs/security.md) | Zero-trust containment pipeline and [SECURITY.md](SECURITY.md) |
-| [CLI & Development](docs/cli.md) | Command reference, telemetry contract, and build gates |
-| [FAQ](docs/faq.md) · [Commercial Deployments](docs/commercial-deployments.md) | Technical/commercial questions, on-prem guides |
-| [Contributing](CONTRIBUTING.md) | Development workflow and PR requirements |
+| [AGENTS.md](AGENTS.md) | Operating contract: wire protocol, DGI, TaskGate, salvage, and MCP tools |
+| [SECURITY.md](SECURITY.md) | Zero-trust containment pipeline and vulnerability reporting |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Development workflow and PR requirements |
 
 ---
 

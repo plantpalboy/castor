@@ -86,8 +86,6 @@ const WORKSPACE_SKELETON_MANIFESTS: &[&str] = &[
     "package.json",
     "pyproject.toml",
     "AGENTS.md",
-    "CLAUDE.md",
-    "GEMINI.md",
     "README.md",
 ];
 

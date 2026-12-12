@@ -1,6 +1,6 @@
 //! Cloud-facing LLM contracts (v2.0.0): the truthful prompt surfaces the MCP
 //! server presents to a Cloud Lead Architect client, plus the canonical
-//! dispatch protocol the `CLAUDE.md` / `GEMINI.md` doc roots state.
+//! dispatch protocol the root `AGENTS.md` operating contract states.
 //!
 //! Every entry describes bytes the runtime actually serves (MCP `tools/list`
 //! descriptions, `ServerInfo::instructions`) or the canonical protocol the doc
@@ -15,7 +15,7 @@ use super::{Audience, ContractEntry};
 /// pair-programming dispatch protocol condensed to the tool surface the
 /// client sees.
 pub const SERVER_INSTRUCTIONS: &str = "\
-Castor is a local-first agent microkernel exposing exactly three tools: \
+Castor is a local-first agent-first harness exposing exactly three tools: \
 castor_coworker, castor_task, and castor_server. \
 Offload all workspace execution — reading, searching, editing, AST surgery, \
 shell/test runs, web research, and image/PDF inspection — to castor_coworker \
@@ -35,7 +35,7 @@ Require verification before closing, and write plain present-state docs — \
 no changelogs, ticket tags, or defensive lore.";
 
 /// Canonical Lead Architect dispatch protocol — the operating contract the
-/// `CLAUDE.md` and `GEMINI.md` roots carry for working with `castor_coworker`.
+/// root `AGENTS.md` contract carries for working with `castor_coworker`.
 pub const LEAD_ARCHITECT_PROTOCOL: &str = "\
 # Castor Pair-Programming Protocol
 
@@ -131,13 +131,13 @@ actively executing.";
 /// parameter-level detail lives in the `CoworkerParams` / `TaskParams` /
 /// `ServerParams` schema doc comments.
 pub const COWORKER_TOOL_DESCRIPTION: &str = "\
-Autonomous Senior Peer Engineer (Castor Microkernel). Executes single-concern \
+Autonomous Senior Peer Engineer (Castor harness). Executes single-concern \
 slices across a sandboxed environment: file I/O with native image & PDF \
 inspection (read_file, write_file, edit_file, list_dir, search_code), Git & \
 Python via the isolated shell (bash), and web research (web_search, web_fetch).";
 
 pub const COWORKER_TOOL_DESCRIPTION_AST: &str = "\
-Autonomous Senior Peer Engineer (Castor Microkernel). Executes single-concern \
+Autonomous Senior Peer Engineer (Castor harness). Executes single-concern \
 slices across a sandboxed environment: structural AST search/replace \
 (ast_search, ast_replace), file I/O with native image & PDF inspection \
 (read_file, write_file, edit_file, list_dir, search_code), Git & Python via \
@@ -191,9 +191,9 @@ pub fn entries() -> Vec<ContractEntry> {
         },
         ContractEntry {
             id: "cloud.lead-architect-protocol",
-            title: "Lead Architect pair-programming protocol (CLAUDE.md / GEMINI.md)",
+            title: "Lead Architect pair-programming protocol (AGENTS.md)",
             audience: Audience::Cloud,
-            source_location: "CLAUDE.md:1, GEMINI.md:1",
+            source_location: "AGENTS.md:1",
             body: LEAD_ARCHITECT_PROTOCOL.to_string(),
             bound_constants: vec![("3,600,000", "mcp::TIMEOUT_MS_MAX")],
         },

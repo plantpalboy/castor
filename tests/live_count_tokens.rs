@@ -101,7 +101,7 @@ fn live_messages() -> Vec<Message> {
     vec![
         Message {
             role: "system".into(),
-            content: "You are Castor, a local-first agent microkernel. \
+            content: "You are Castor, a local-first agent-first harness. \
                       Reason, verify, and finish with a grounded summary."
                 .into(),
             tool_calls: Vec::new(),

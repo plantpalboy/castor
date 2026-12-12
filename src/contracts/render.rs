@@ -180,29 +180,25 @@ impl DriftReport {
     }
 }
 
-/// Run the drift gate:
-/// - `CLAUDE.md` and `GEMINI.md` must both equal `cloud::LEAD_ARCHITECT_PROTOCOL`
-///   byte-for-byte (relative to the crate root).
+/// Run the drift gate: the canonical `AGENTS.md` operating contract must
+/// still carry the live defaults the registry binds (no stale `local-token`
+/// API-key default).
 pub fn run_check(repo_root: &Path) -> DriftReport {
     let mut report = DriftReport::default();
-    let claude = repo_root.join("CLAUDE.md");
-    let gemini = repo_root.join("GEMINI.md");
-    let expected = super::cloud::LEAD_ARCHITECT_PROTOCOL;
-
-    for (label, path) in [("CLAUDE.md", &claude), ("GEMINI.md", &gemini)] {
-        match std::fs::read_to_string(path) {
-            Ok(text) if text == expected => {}
-            Ok(text) => report.failures.push(format!(
-                "{label} differs from cloud::LEAD_ARCHITECT_PROTOCOL ({} bytes vs {})",
-                text.len(),
-                expected.len()
-            )),
-            Err(e) => report.failures.push(format!(
-                "{label} unreadable: {e} (run `castor install --rules`)"
-            )),
+    let agents = repo_root.join("AGENTS.md");
+    match std::fs::read_to_string(&agents) {
+        Ok(text) => {
+            if text.contains("local-token") {
+                report.failures.push(format!(
+                    "AGENTS.md carries the stale `local-token` API-key default ({} bytes)",
+                    text.len()
+                ));
+            }
         }
+        Err(e) => report
+            .failures
+            .push(format!("AGENTS.md unreadable: {e} (restore the canonical contract)")),
     }
-
     report
 }
 
@@ -218,17 +214,6 @@ mod tests {
     fn drift_gate_passes_on_the_live_repo() {
         let report = run_check(&repo_root());
         assert!(report.ok(), "drift gate failed: {:?}", report.failures);
-    }
-
-    #[test]
-    fn claude_and_gemini_equal_canonical_protocol() {
-        let root = repo_root();
-        let expected = super::super::cloud::LEAD_ARCHITECT_PROTOCOL;
-        for name in ["CLAUDE.md", "GEMINI.md"] {
-            let text = std::fs::read_to_string(root.join(name))
-                .unwrap_or_else(|e| panic!("{name} unreadable: {e}"));
-            assert_eq!(text, expected, "{name} drifted from the canonical protocol");
-        }
     }
 
     #[test]

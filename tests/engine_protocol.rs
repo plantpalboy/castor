@@ -759,20 +759,6 @@ async fn live_managed_engine_tool_round_trip() {
     assert!(fixture.cli("stop").output().unwrap().status.success());
 }
 
-/// Enforce the shared-invariant contract (Rule 4.1): `CLAUDE.md` and
-/// `GEMINI.md` must stay strictly byte-identical so every agent persona
-/// (Claude, Antigravity) honors the same operating contract.
-#[test]
-fn test_persona_contracts_byte_identical() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let claude_bytes = std::fs::read(root.join("CLAUDE.md")).expect("CLAUDE.md missing");
-    let gemini_bytes = std::fs::read(root.join("GEMINI.md")).expect("GEMINI.md missing");
-    assert_eq!(
-        claude_bytes, gemini_bytes,
-        "CLAUDE.md and GEMINI.md are not byte-identical"
-    );
-}
-
 /// Adversarial verification: lifecycle management is determined strictly by
 /// whether a `launch_command` is configured — never by an engine product name.
 #[test]

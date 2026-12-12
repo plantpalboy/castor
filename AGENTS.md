@@ -9,7 +9,7 @@ For the Lead Architect ↔ Coworker delegation protocol, see `CLAUDE.md` / `GEMI
 
 ## 1. Architecture
 
-Castor is a local-first agent microkernel written in Rust (2024 edition). A cloud Lead Architect calls three MCP tools (`castor_coworker`, `castor_task`, `castor_server`); a local OpenAI-compatible engine performs sandboxed file, shell, AST, and search work.
+Castor is a local-first, hardened agent-first harness written in Rust (2024 edition). A cloud Lead Architect calls three MCP tools (`castor_coworker`, `castor_task`, `castor_server`); a local OpenAI-compatible engine performs sandboxed file, shell, AST, and search work.
 
 ```
 Lead Architect (cloud)
