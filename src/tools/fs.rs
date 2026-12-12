@@ -70,8 +70,6 @@ const EDIT_FILE_TOP_LEVEL_ALIASES: &[(&str, &str)] = &[
     ("replace", "replace_all"),
     ("content", "new_string"),
     ("find", "old_string"),
-    ("target_content", "old_string"),
-    ("replacement_content", "new_string"),
 ];
 
 /// Common `edits[]`-item aliases mapped to the canonical item keys.
@@ -1799,11 +1797,7 @@ impl FsExecutor {
             }
             "search_code" => {
                 let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                let path = args
-                    .get("path")
-                    .or(args.get("dirPath"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(".");
+                let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
                 let max_results = args
                     .get("max_results")
                     .and_then(|v| v.as_u64())

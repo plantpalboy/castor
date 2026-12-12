@@ -418,8 +418,19 @@ fn tokenize(cmd: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     for (span, kind) in split_scannable(cmd) {
         match kind {
-            // Opaque literal data never reaches the token stream.
-            2 => {}
+            // A single-quoted span is one argument word: the shell passes
+            // its content verbatim, so the policy must see it too (a wrapper
+            // payload like `bash -c 'rm -rf ~root'` hides there). Quoted
+            // text is inert to the shell, so it can never execute; exposing
+            // it only sharpens operand inspection.
+            2 => {
+                let inner = span
+                    .trim_start_matches(char::from(39))
+                    .trim_end_matches(char::from(39));
+                if !inner.is_empty() {
+                    tokens.push(inner.to_string());
+                }
+            }
             // A double-quoted span is one word: quote characters are word
             // delimiters, and the content between them — spaces included —
             // is a single token. An empty quoted span contributes nothing.
@@ -504,16 +515,15 @@ fn split_segments(cmd: &str) -> Vec<String> {
     // segment. Only scanner-visible text is walked for separators.
     for (span, kind) in split_scannable(cmd) {
         if kind == 2 {
-            // Literal spans are data, not commands: replace the whole span
-            // with a single inert placeholder word. Its content (which may
-            // contain newlines, separators, or protected paths) never reaches
-            // the segment walker, so it can never be misread as a command.
-            // The span's trailing line structure is preserved so a command
-            // following the heredoc terminator stays on its own line.
+            // A quoted literal is argument data, never segment structure:
+            // carry it through verbatim (quotes included) so argument-position
+            // analysis (e.g. a `bash -c` payload) still sees it, while its
+            // inner separators stay inert — re-parsing the segment
+            // re-identifies the quoted span as one literal word.
             if !cur.is_empty() && !cur.ends_with(' ') {
                 cur.push(' ');
             }
-            cur.push_str("__literal__");
+            cur.push_str(&span);
             if span.contains('\n') || span.contains('\r') {
                 // The opaque span ended a line: close the current segment so
                 // any command that follows starts fresh.
@@ -633,6 +643,19 @@ fn redirect_target(tokens: &[String], head_idx: usize) -> Option<String> {
         if let Some(pos) = tok.find('>') {
             let before = &tok[..pos];
             let after = &tok[pos + 1..];
+            // A comparison operator inside a word (`$1>900`, `a<b`) is not
+            // a redirection: a real redirect operator is preceded by a
+            // word boundary (space, operator, or start of token).
+            if let Some(prev) = before.chars().last()
+                && !prev.is_whitespace()
+                && prev != '>'
+                && prev != '<'
+                && prev != '&'
+                && prev != ';'
+                && prev != '|'
+            {
+                continue;
+            }
             // `2>&1`-style fd duplication, or a bare operator inside a larger
             // token with nothing attached: not a file redirection.
             if after.starts_with('&')
@@ -733,7 +756,18 @@ fn nfkc_fold(s: &str) -> String {
 }
 
 fn normalize_operand(operand: &str, cwd: &str, home: &str, is_win: bool) -> String {
-    let p = expand_tilde(operand, home, is_win);
+    // A bare `~name` names another account, not the current user: map it
+    // explicitly so `rm -rf ~root` / `rm -rf ~alice` land on the protected
+    // account roots instead of falling through to a cwd-relative literal.
+    let tilde_user = operand
+        .strip_prefix('~')
+        .filter(|rest| !rest.is_empty() && !rest.starts_with('/') && !rest.starts_with('\\'));
+    let p = match tilde_user {
+        Some(rest) if is_win => format!("C:/Users/{rest}"),
+        Some("root") => "/root".to_string(),
+        Some(rest) => format!("/home/{rest}"),
+        None => expand_tilde(operand, home, is_win),
+    };
     let p = nfkc_fold(&p);
     let mut posix = to_posix(&p, home);
     let mut wildcard = "";

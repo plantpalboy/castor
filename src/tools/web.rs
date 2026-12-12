@@ -750,6 +750,9 @@ impl WebClient {
         url: &str,
         page_range: Option<&str>,
     ) -> Result<FetchResult, WebError> {
+        if url.trim().is_empty() {
+            return Err(WebError::InvalidUrl(url.to_string()));
+        }
         let mut current_url = url.to_string();
         let mut hops = 0usize;
         let mut resp = loop {
@@ -2057,6 +2060,18 @@ pub(crate) mod tests {
         assert!(msg.contains("SearxngNotConfiguredError"), "{msg}");
         assert!(msg.contains("searxng_url"), "{msg}");
         assert!(msg.contains("brave_api_key"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn fetch_docs_rejects_empty_or_whitespace_url() {
+        let c = WebClient::new();
+        for url in ["", "   ", "\t\n"] {
+            let err = c.fetch_docs(url, None).await.unwrap_err();
+            match &err {
+                WebError::InvalidUrl(got) => assert_eq!(*got, url),
+                other => panic!("expected InvalidUrl for {url:?}, got {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]
