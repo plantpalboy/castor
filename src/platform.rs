@@ -1,5 +1,7 @@
 //! Platform detection and OS-specific process management.
 
+use std::sync::OnceLock;
+
 /// Current wall-clock time as Unix-epoch milliseconds.
 pub fn now_epoch_ms() -> u64 {
     std::time::SystemTime::now()
@@ -580,12 +582,27 @@ fn bash_from_git_exe(git_path: &std::path::Path) -> Option<std::path::PathBuf> {
     .find(|candidate| candidate.is_file())
 }
 
+/// Resolved bash path, memoized for the process lifetime: resolution can
+/// spawn `where.exe` probes, and the answer cannot change within one run.
+static BASH_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
+
 /// Returns the path to the bash executable.
 ///
 /// On Windows, prefers Git for Windows bash (`bin\bash.exe`, falling back to
 /// `usr\bin\bash.exe`) over Windows' System32 `bash.exe` stub (which redirects
-/// to WSL).
+/// to WSL). The resolution result is cached after the first call.
 pub fn bash_path() -> std::path::PathBuf {
+    BASH_PATH.get().cloned().unwrap_or_else(resolve_bash_path)
+}
+
+fn resolve_bash_path() -> std::path::PathBuf {
+    let resolved = resolve_bash_path_inner();
+    // `set` only fails if another thread raced us; either value is correct.
+    let _ = BASH_PATH.set(resolved.clone());
+    resolved
+}
+
+fn resolve_bash_path_inner() -> std::path::PathBuf {
     #[cfg(windows)]
     {
         for candidate in env_git_bash_candidates() {

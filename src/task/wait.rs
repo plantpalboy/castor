@@ -274,11 +274,9 @@ async fn wait_handler(
 ) -> Response {
     let reg = &server.inner.registry;
 
-    // Orphan reaper before reads: a dead-pid executing task is marked failed
-    // (idempotent) so the wait resolves with an honest terminal state.
-    let _ = reg.reap_orphans().await;
-
-    // Fast path: already terminal (memory or disk).
+    // Fast path: already terminal (memory or disk). Orphan reconciliation is
+    // owned by the background reaper (30 s tick) and the boot reaper — a
+    // per-request reap here would re-scan every task on every poll.
     if let Some(rec) = reg.get(&id).await {
         if rec.status.is_terminal() {
             return terminal_response(&rec).into_response();
@@ -382,9 +380,6 @@ async fn status_handler(
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Response {
     let reg = &server.inner.registry;
-
-    // Orphan reaper before reads.
-    let _ = reg.reap_orphans().await;
 
     // Memory first.
     if let Some(rec) = reg.get(&id).await {
@@ -1344,33 +1339,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn orphan_reaper_before_reads() {
+    async fn background_reaper_converges_orphan_to_terminal() {
+        // The per-request reaper was removed (the 30 s background reaper and
+        // the boot reaper own orphan reconciliation). A wait no longer mutates
+        // state; an orphan resolves to an honest terminal state once the
+        // durable reaper runs.
         let (state, _guard) = tmp_state();
         let server = StatusServer::new(&state);
         let reg = server.inner.registry.clone();
         let addr = server.serve_ephemeral().await.unwrap();
 
-        // Create an executing task with a dead pid.
+        // Create an executing task with a dead pid and a heartbeat old enough
+        // to clear the disk reaper's 60 s cross-namespace grace window.
         let id = reg.create("orphan", "/tmp", "so").await.unwrap();
         let _ = reg
             .transition(&id, TaskStatus::Executing, None)
             .await
             .unwrap();
         let dead = dead_pid();
-        let _ = reg.update(&id, |r| r.pid = Some(dead)).await.unwrap();
+        let old = crate::platform::now_epoch_ms().saturating_sub(120_000);
+        let _ = reg
+            .update(&id, |r| {
+                r.pid = Some(dead);
+                r.heartbeat = old;
+            })
+            .await
+            .unwrap();
 
-        // Wait should resolve with failed (orphan reaper runs before the read).
-        let (status, body) = http_get(&addr, &format!("/task/{id}/wait?timeout_s=3")).await;
+        // A wait with a short timeout reports still-executing: reads no
+        // longer reap on demand.
+        let (status, body) = http_get(&addr, &format!("/task/{id}/wait?timeout_s=0")).await;
         assert_eq!(status, 200);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(v["status"], "failed");
-        assert_eq!(v["reason"], "orphaned worker died");
+        assert_eq!(v["status"], "executing");
 
-        // Idempotent: a second wait also returns failed (not a double-transition).
-        let (status2, body2) = http_get(&addr, &format!("/task/{id}/wait?timeout_s=1")).await;
-        assert_eq!(status2, 200);
-        let v2: serde_json::Value = serde_json::from_str(&body2).unwrap();
-        assert_eq!(v2["status"], "failed");
+        // The durable reaper converges it to `failed`, and is idempotent.
+        assert_eq!(reg.reap_orphans_disk().await, 1);
+        let rec = reg.get(&id).await.unwrap();
+        assert_eq!(rec.status, TaskStatus::Failed);
+        assert_eq!(reg.reap_orphans_disk().await, 0);
     }
 
     #[tokio::test]

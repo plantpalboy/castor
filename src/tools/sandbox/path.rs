@@ -58,7 +58,7 @@ pub fn resolve_workspace_root(root: &Path) -> Result<PathBuf, SandboxError> {
 /// This is deliberately *lexical only*: the containment policy uses it to tell
 /// a **symlink escape** (the *spelling* is in-tree but the *real* location is
 /// not) apart from a plain out-of-tree path. The symlink-dereferenced variant
-/// that canonicalizes both ends first is [`is_within_canonical`].
+/// lives in [`membership`] (against precomputed canonical roots).
 pub(crate) fn is_within(path: &Path, root: &Path) -> bool {
     if path.strip_prefix(root).is_ok() {
         return true;
@@ -86,40 +86,20 @@ pub(crate) fn is_within(path: &Path, root: &Path) -> bool {
     false
 }
 
-/// Whether `path` lands inside `root` **by canonical identity**: both ends are
-/// resolved to their true (symlink/junction-dereferenced) location via
-/// [`canonical_resolve`] before the comparison, so a symlinked allowed root
-/// and any path beneath it compare like-for-like against the root's canonical
-/// form.
-///
-/// The primary check is an exact **byte-wise** prefix match on the canonical
-/// forms. On a case-insensitive store a differently-cased spelling of the
-/// *same* real location does not match by bytes, so a case-insensitive prefix
-/// fallback applies when the root's volume is one — decided by the
-/// *canonical-identity* probe [`volume_is_case_insensitive`] (not a string
-/// prefix): a spelling of the root with its deepest alphabetic component
-/// re-cased resolves to the same location iff the volume is case-insensitive.
-/// On Windows the volume is always treated as case-insensitive (NTFS); on
-/// Linux a bare ext4/btrfs volume reports "sensitive", so a mixed-case
-/// *sibling* is still denied there.
-pub(crate) fn is_within_canonical(path: &Path, root: &Path) -> bool {
-    let real_path = canonical_resolve(path);
-    let real_root = canonical_resolve(root);
-    if real_path.strip_prefix(&real_root).is_ok() {
+/// Membership test against an ALREADY canonical root with a precomputed
+/// case-insensitivity verdict — the hot-path variant that skips the
+/// per-check canonicalization and volume probe a from-scratch resolver would
+/// pay. `SandboxPolicy` resolves both once at construction; semantics are
+/// identical to canonicalizing both ends and comparing.
+pub(crate) fn membership(path: &Path, canonical_root: &Path, root_is_ci: bool) -> bool {
+    if path.strip_prefix(canonical_root).is_ok() {
         return true;
     }
     #[cfg(any(windows, target_os = "linux"))]
     {
-        // Windows: NTFS is case-insensitive by default, so the fallback always
-        // applies. Linux: gate on the canonical-identity volume probe.
-        let ci = if cfg!(windows) {
-            true
-        } else {
-            volume_is_case_insensitive(&real_root)
-        };
-        if ci {
-            let p_ci = case_insensitive_form(&real_path);
-            let r_ci = case_insensitive_form(&real_root);
+        if root_is_ci {
+            let p_ci = case_insensitive_form(path);
+            let r_ci = case_insensitive_form(canonical_root);
             let r_trim = r_ci.trim_end_matches('/');
             if p_ci == r_ci || p_ci.starts_with(&format!("{r_trim}/")) {
                 return true;
@@ -127,6 +107,12 @@ pub(crate) fn is_within_canonical(path: &Path, root: &Path) -> bool {
         }
     }
     false
+}
+
+/// Public seam for [`volume_is_case_insensitive`] (used by
+/// `SandboxPolicy` at construction to precompute root verdicts).
+pub(crate) fn volume_is_case_insensitive_pub(root: &Path) -> bool {
+    volume_is_case_insensitive(root)
 }
 
 /// Forward-slash, lowercased form of a path (Windows separators normalized to

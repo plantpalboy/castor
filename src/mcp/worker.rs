@@ -28,6 +28,8 @@
 //! 7. Mirrors terminal status (`Completed` or `Failed`) to [`TaskRegistry`].
 //! 8. Releases the slot (RAII `SlotGuard`) on every exit path.
 
+use std::sync::OnceLock;
+
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -396,10 +398,15 @@ pub async fn run_job_with_engine(
                 source: "warm_session_bypass",
             }
         } else {
-            let http = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(config.dgi_timeout_secs))
-                .build()
-                .unwrap_or_default();
+            // A process-wide client pool: connection reuse across probes,
+            // no per-probe client construction.
+            static HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+            let http = HTTP.get_or_init(|| {
+                reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(config.dgi_timeout_secs))
+                    .build()
+                    .unwrap_or_default()
+            });
             match crate::mcp::dgi::evaluate_configured_model_probe_with_metrics(
                 config,
                 &spec.prompt,

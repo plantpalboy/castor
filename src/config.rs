@@ -8,6 +8,7 @@
 //! `config.json` are rejected fail-fast.
 
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -301,9 +302,83 @@ pub struct PartialPorts {
     pub status: Option<u16>,
 }
 
-/// Load the effective configuration from the real environment.
+/// Invalidations are exact: any change to a `CASTOR_*` variable, the home
+/// directory, or the config file's (mtime, size) reloads from scratch.
+#[derive(PartialEq)]
+struct ConfigFingerprint {
+    env: (std::collections::BTreeMap<String, String>, Option<PathBuf>),
+    /// `(mtime_ms, size)` of `<state_dir>/config.json`; `None` when the file
+    /// does not exist (its later creation must invalidate the cache).
+    file: Option<(u64, u64)>,
+}
+
+impl ConfigFingerprint {
+    fn capture() -> Self {
+        let env = env_fingerprint();
+        // Mirror `load_with`'s state-dir resolution exactly: the env override
+        // wins, else the home-derived default.
+        let state_dir = match env.0.get("CASTOR_STATE_DIR") {
+            Some(v) if !v.is_empty() => {
+                crate::platform::to_host_path(PathBuf::from(v.clone()))
+            }
+            _ => default_state_dir(),
+        };
+        let file = fs_metadata_stamp(&state_dir.join("config.json"));
+        Self { env, file }
+    }
+}
+
+/// `(mtime_ms, size)` of an existing file, or `None` when absent/unreadable.
+fn fs_metadata_stamp(path: &std::path::Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    Some((mtime, meta.len()))
+}
+
+/// Fingerprint of the environment that produced a cached [`LoadedConfig`]:
+/// every `CASTOR_*` variable the loader reads, plus the home directory
+/// (the default state dir is derived from it). Any difference invalidates.
+fn env_fingerprint() -> (std::collections::BTreeMap<String, String>, Option<PathBuf>) {
+    let mut vars = std::collections::BTreeMap::new();
+    for (key, value) in std::env::vars_os() {
+        let Some(key) = key.to_str() else { continue };
+        if !key.starts_with("CASTOR_") {
+            continue;
+        }
+        // Non-UTF-8 values still fingerprint via lossy conversion: a change
+        // in bytes changes the fingerprint.
+        vars.insert(key.to_string(), value.to_string_lossy().into_owned());
+    }
+    (vars, home_dir())
+}
+
+/// Memoization of [`load`]: the parsed config is reused while the config
+/// file (mtime + size) and the `CASTOR_*` environment are unchanged. Any
+/// mutation — file edit, env override, state-dir swap — misses and reloads.
+static LOAD_CACHE: OnceLock<Mutex<Option<(ConfigFingerprint, LoadedConfig)>>> =
+    OnceLock::new();
+
+fn load_cache() -> &'static Mutex<Option<(ConfigFingerprint, LoadedConfig)>> {
+    LOAD_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Load the effective configuration from the real environment (memoized;
+/// see [`LOAD_CACHE`]).
 pub fn load() -> Result<LoadedConfig, ConfigError> {
-    load_with(|key| std::env::var(key).ok())
+    let fp = ConfigFingerprint::capture();
+    if let Some((cached_fp, cached)) = load_cache().lock().unwrap().as_ref()
+        && cached_fp == &fp
+    {
+        return Ok(cached.clone());
+    }
+    let loaded = load_with(|key| std::env::var(key).ok())?;
+    *load_cache().lock().unwrap() = Some((fp, loaded.clone()));
+    Ok(loaded)
 }
 
 /// Load with an injectable env getter (test seam).

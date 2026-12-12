@@ -145,6 +145,16 @@ impl ResolvedPath {
 pub struct SandboxPolicy {
     write_roots: Vec<PathBuf>,
     read_roots: Vec<PathBuf>,
+    /// Canonical-resolved forms of [`Self::write_roots`], computed once at
+    /// construction so membership checks never re-canonicalize a root.
+    write_roots_canonical: Vec<PathBuf>,
+    /// Canonical-resolved forms of [`Self::read_roots`].
+    read_roots_canonical: Vec<PathBuf>,
+    /// Case-insensitivity verdicts for the canonical write roots, computed
+    /// once at construction (the volume probe is a filesystem round-trip).
+    write_roots_ci: Vec<bool>,
+    /// Case-insensitivity verdicts for the canonical read roots.
+    read_roots_ci: Vec<bool>,
 }
 
 impl SandboxPolicy {
@@ -154,9 +164,31 @@ impl SandboxPolicy {
     /// `ReadWrite` iff it is under a write root, else `ReadOnly` iff it is
     /// under a read root, else `Deny` (surfaced as `PathEscape`).
     pub fn new(write_roots: Vec<PathBuf>, read_roots: Vec<PathBuf>) -> Self {
+        let write_roots = path::dedupe(write_roots);
+        let read_roots = path::dedupe(read_roots);
+        let write_roots_canonical: Vec<PathBuf> = write_roots
+            .iter()
+            .map(|r| path::canonical_resolve(r))
+            .collect();
+        let read_roots_canonical: Vec<PathBuf> = read_roots
+            .iter()
+            .map(|r| path::canonical_resolve(r))
+            .collect();
+        let write_roots_ci = write_roots_canonical
+            .iter()
+            .map(|r| path::volume_is_case_insensitive_pub(r))
+            .collect();
+        let read_roots_ci = read_roots_canonical
+            .iter()
+            .map(|r| path::volume_is_case_insensitive_pub(r))
+            .collect();
         Self {
-            write_roots: path::dedupe(write_roots),
-            read_roots: path::dedupe(read_roots),
+            write_roots,
+            read_roots,
+            write_roots_canonical,
+            read_roots_canonical,
+            write_roots_ci,
+            read_roots_ci,
         }
     }
 
@@ -300,18 +332,21 @@ impl SandboxPolicy {
         // existing ancestor when the path does not yet exist — so a symlinked
         // allowed root (e.g. a user-relocated `~/.castor` symlink)
         // and any file beneath it compare against the canonical roots by their
-        // *real* location. `is_within_canonical` canonicalizes each side (path
-        // and root) through the OS symlink/junction layer before comparing, so
+        // *real* location. `membership` compares the real location against
+        // the precomputed canonical roots (resolved once at policy
+        // construction) through the OS symlink/junction layer, so
         // the real location and the roots always compare like-for-like.
         let real = path::canonical_resolve(&normalized);
         let real_in_write = self
-            .write_roots
+            .write_roots_canonical
             .iter()
-            .any(|r| path::is_within_canonical(&real, r));
+            .zip(self.write_roots_ci.iter())
+            .any(|(rc, ci)| path::membership(&real, rc, *ci));
         let real_in_read = self
-            .read_roots
+            .read_roots_canonical
             .iter()
-            .any(|r| path::is_within_canonical(&real, r));
+            .zip(self.read_roots_ci.iter())
+            .any(|(rc, ci)| path::membership(&real, rc, *ci));
         // Lexical membership: does the (symlink-free) spelling sit inside a
         // root? Used only to distinguish a symlink escape (lexical in, real
         // out) from a plain out-of-tree path (both out). This stays a pure

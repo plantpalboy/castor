@@ -457,7 +457,7 @@ impl EngineLifecycle {
         {
             return Err(LifecycleError::LaunchExitedEarly {
                 detail: format!(
-                    "launch command cannot run on this platform: {hint};                      set a POSIX `launch_command_linux`/`launch_command_macos`                      (or CASTOR_LAUNCH_COMMAND) for this host"
+                    "launch command cannot run on this platform: {hint}; set a POSIX `launch_command_linux`/`launch_command_macos` (or CASTOR_LAUNCH_COMMAND) for this host"
                 ),
             });
         }
@@ -667,7 +667,7 @@ impl EngineLifecycle {
                 && crate::platform::wsl_cmd_exe().is_none()
             {
                 return Err(LifecycleError::Stop(format!(
-                    "stop command cannot run on this platform: {hint};                      set a POSIX `stop_command_linux`/`stop_command_macos`                      (or CASTOR_STOP_COMMAND) for this host"
+                    "stop command cannot run on this platform: {hint}; set a POSIX `stop_command_linux`/`stop_command_macos` (or CASTOR_STOP_COMMAND) for this host"
                 )));
             }
             self.run_stop_command(&cmd).await?;

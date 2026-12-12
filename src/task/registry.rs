@@ -680,6 +680,14 @@ impl TaskRegistry {
     ///
     /// Returns the new budget.
     pub async fn extend_budget(&self, id: &str, n: u32) -> Result<u32, RegistryError> {
+        // Refresh from disk first (like `transition`): a concurrent writer
+        // (cancel, reaper) may have rewritten the record since the last read.
+        // Mutating a stale in-memory copy would silently clobber that write.
+        if let Ok(raw) = fs::read_to_string(self.task_path(id))
+            && let Ok(fresh) = serde_json::from_str::<TaskRecord>(&raw)
+        {
+            self.inner.tasks.lock().await.insert(id.to_string(), fresh);
+        }
         let new_budget = {
             let mut map = self.inner.tasks.lock().await;
             let rec = map
@@ -695,7 +703,16 @@ impl TaskRegistry {
             rec.heartbeat = now_ms();
             rec.turns_budget
         };
-        let rec = self.get(id).await.expect("just updated");
+        // Persist the mutated record itself — never re-read through `get`:
+        // a stale disk read here would overwrite the extension on disk.
+        let rec = self
+            .inner
+            .tasks
+            .lock()
+            .await
+            .get(id)
+            .cloned()
+            .ok_or_else(|| RegistryError::NotFound { id: id.to_string() })?;
         self.save_to_disk(&rec)?;
         Ok(new_budget)
     }
@@ -1299,6 +1316,38 @@ mod tests {
         // Idempotent: a second pass reaps nothing.
         assert_eq!(reg.reap_slots().await, 0);
         let _ = fs::remove_file(gate.slot_path(1));
+    }
+
+    #[tokio::test]
+    async fn extend_budget_persists_to_disk() {
+        let (state, _guard) = tmp_state();
+        let reg = TaskRegistry::new(&state);
+        let id = reg.create("p", "/tmp", "s").await.unwrap();
+        let _ = reg
+            .transition(&id, TaskStatus::Executing, None)
+            .await
+            .unwrap();
+
+        let base = reg.get(&id).await.unwrap().turns_budget;
+        let b = reg.extend_budget(&id, 7).await.unwrap();
+        assert_eq!(b, base + 7);
+
+        // The extension must survive on disk: a fresh registry (cold memory)
+        // reading the mirror sees the extended budget, not the pre-extension
+        // record.
+        let fresh = TaskRegistry::new(&state);
+        let rec = fresh.get(&id).await.expect("record on disk");
+        assert_eq!(
+            rec.turns_budget,
+            base + 7,
+            "extend_budget must persist the mutated record, not a stale re-read"
+        );
+
+        // And a second extension stacks on the persisted value.
+        let b2 = fresh.extend_budget(&id, 3).await.unwrap();
+        assert_eq!(b2, base + 10);
+        let rec2 = TaskRegistry::new(&state).get(&id).await.unwrap();
+        assert_eq!(rec2.turns_budget, base + 10);
     }
 
     #[tokio::test]

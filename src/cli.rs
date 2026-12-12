@@ -197,7 +197,7 @@ pub async fn run_server(
                     && let Some(hint) = engine::foreign_command_hint(cmd)
                 {
                     detail.push_str(&format!(
-                        "; the configured launch command looks foreign to this host ({hint}) —                          set a per-OS launch_command_<os> or CASTOR_LAUNCH_COMMAND"
+                        "; the configured launch command looks foreign to this host ({hint}) — set a per-OS launch_command_<os> or CASTOR_LAUNCH_COMMAND"
                     ));
                 }
                 format!("unhealthy: {detail}")
@@ -343,7 +343,7 @@ fn merge_into_config(path: &std::path::Path) -> Result<String, String> {
         };
         if cross_os {
             eprintln!(
-                "install: WARNING: replacing a cross-OS registration in {}:                  the existing castor command '{existing}' belongs to the other                  side of a shared Windows/WSL home and cannot run on this host;                  re-running install from the other OS will replace it back",
+                "install: WARNING: replacing a cross-OS registration in {}: the existing castor command '{existing}' belongs to the other side of a shared Windows/WSL home and cannot run on this host; re-running install from the other OS will replace it back",
                 path.display()
             );
         }

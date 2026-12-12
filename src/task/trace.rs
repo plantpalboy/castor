@@ -217,12 +217,10 @@ pub fn read_recent_tasks(state: &StateDir, limit: usize) -> (Vec<TaskSummary>, u
         return (Vec::new(), 0);
     };
 
-    let mut cache_map = TASK_CACHE.write().unwrap();
-    let dir_cache = cache_map.entry(dir.clone()).or_default();
-    let mut current_paths = HashSet::new();
-    let mut eligible: Vec<(u64, PathBuf)> = Vec::new();
+    // Phase 1 (no locks): list the directory and take a cheap read-lock
+    // snapshot of the cache for the mtime/size hit test.
+    let mut paths: Vec<PathBuf> = Vec::new();
     let mut total_count = 0usize;
-
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -232,16 +230,37 @@ pub fn read_recent_tasks(state: &StateDir, limit: usize) -> (Vec<TaskSummary>, u
             .file_name()
             .and_then(|f| f.to_str())
             .unwrap_or_default();
-        if file_name.starts_with(".tmp")
-            || file_name.contains(".tmp_")
-            || file_name.starts_with("job_")
+        if file_name.starts_with(".tmp") || file_name.contains(".tmp_") || file_name.starts_with("job_")
         {
             continue;
         }
         total_count += 1;
+        paths.push(path);
+    }
+
+    #[derive(Default)]
+    struct CacheSnapshot {
+        records: HashMap<PathBuf, CachedTaskRecord>,
+    }
+    let snapshot = TASK_CACHE
+        .read()
+        .unwrap()
+        .get(&dir)
+        .map(|c| CacheSnapshot {
+            records: c.records.clone(),
+        })
+        .unwrap_or_default();
+
+    // Phase 2 (no locks): every file read and JSON parse happens here, off
+    // the shared cache lock. The write lock is only taken in phase 3 for the
+    // (in-memory) cache update.
+    let mut current_paths: HashSet<PathBuf> = HashSet::with_capacity(total_count);
+    let mut eligible: Vec<(u64, PathBuf)> = Vec::new();
+    let mut fresh_records: HashMap<PathBuf, CachedTaskRecord> = HashMap::new();
+    for path in paths {
         current_paths.insert(path.clone());
 
-        let meta = entry.metadata().ok();
+        let meta = fs::metadata(&path).ok();
         let mtime = meta.as_ref().and_then(mtime_ms).unwrap_or(0);
         let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
 
@@ -253,11 +272,9 @@ pub fn read_recent_tasks(state: &StateDir, limit: usize) -> (Vec<TaskSummary>, u
         // it to a terminal state within the same mtime granularity (Windows
         // mtime granularity is coarse), and serving the stale projection is
         // exactly what pins a cancelled task under Live Sessions as QUEUED.
-        let cache_hit = dir_cache
-            .records
-            .get(&path)
-            .is_some_and(|c| c.mtime == mtime && c.size == size);
-        let cached_is_terminal = dir_cache.records.get(&path).is_some_and(|c| {
+        let cached = snapshot.records.get(&path);
+        let cache_hit = cached.is_some_and(|c| c.mtime == mtime && c.size == size);
+        let cached_is_terminal = cached.is_some_and(|c| {
             matches!(
                 c.raw_status.as_str(),
                 "completed"
@@ -268,7 +285,7 @@ pub fn read_recent_tasks(state: &StateDir, limit: usize) -> (Vec<TaskSummary>, u
             )
         });
         if cache_hit && cached_is_terminal {
-            eligible.push((dir_cache.records[&path].created_at, path.clone()));
+            eligible.push((cached.unwrap().created_at, path));
             continue;
         }
         let Ok(raw) = fs::read_to_string(&path) else {
@@ -341,7 +358,7 @@ pub fn read_recent_tasks(state: &StateDir, limit: usize) -> (Vec<TaskSummary>, u
             pid,
         };
 
-        dir_cache.records.insert(
+        fresh_records.insert(
             path.clone(),
             CachedTaskRecord {
                 mtime,
@@ -358,30 +375,39 @@ pub fn read_recent_tasks(state: &StateDir, limit: usize) -> (Vec<TaskSummary>, u
         eligible.push((created_at, path));
     }
 
-    // Prune stale cache entries if files were removed
-    if dir_cache.records.len() > total_count + 32 {
-        dir_cache.records.retain(|p, _| current_paths.contains(p));
-    }
-
-    // Sort descending by created_at
-    eligible.sort_by_key(|k| std::cmp::Reverse(k.0));
-
-    let mut all_summaries = Vec::with_capacity(eligible.len().min(100));
-    for (_, path) in eligible.into_iter().take(100) {
-        if let Some(cached) = dir_cache.records.get(&path) {
-            all_summaries.push(cached.summary.clone());
+    // Phase 3 (write lock, memory only): publish the refreshed cache.
+    let (sorted_summaries, total_count) = {
+        let mut cache_map = TASK_CACHE.write().unwrap();
+        let dir_cache = cache_map.entry(dir.clone()).or_default();
+        dir_cache.records.extend(fresh_records);
+        // Prune stale cache entries if files were removed.
+        if dir_cache.records.len() > total_count + 32 {
+            dir_cache.records.retain(|p, _| current_paths.contains(p));
         }
-    }
 
-    dir_cache.sorted_summaries = all_summaries;
-    dir_cache.total_count = total_count;
+        // Sort descending by created_at
+        let mut eligible_sorted = eligible;
+        eligible_sorted.sort_by_key(|k| std::cmp::Reverse(k.0));
 
-    let mut summaries = Vec::with_capacity(limit.min(dir_cache.sorted_summaries.len()));
-    for s in dir_cache.sorted_summaries.iter().take(limit) {
+        let mut all_summaries = Vec::with_capacity(eligible_sorted.len().min(100));
+        for (_, path) in eligible_sorted.iter().take(100) {
+            if let Some(cached) = dir_cache.records.get(path) {
+                all_summaries.push(cached.summary.clone());
+            }
+        }
+
+        dir_cache.sorted_summaries = all_summaries.clone();
+        dir_cache.total_count = total_count;
+        (all_summaries, total_count)
+    };
+
+    let cache_map = TASK_CACHE.read().unwrap();
+    let mut summaries = Vec::with_capacity(limit.min(sorted_summaries.len()));
+    for s in sorted_summaries.iter().take(limit) {
         let mut summary = s.clone();
-        if let Some(cached) = dir_cache
-            .records
-            .get(&state.tasks().join(format!("{}.json", s.id)))
+        if let Some(cached) = cache_map
+            .get(&dir)
+            .and_then(|c| c.records.get(&state.tasks().join(format!("{}.json", s.id))))
         {
             if is_orphaned(
                 &cached.raw_status,
@@ -407,7 +433,9 @@ fn find_task_file(state: &StateDir, id: &str) -> Option<PathBuf> {
         return Some(direct);
     }
 
-    // Check in-memory cache first before disk walk
+    // Check the in-memory cache (read lock only) before the disk walk. Exact
+    // stem match only: a substring match would let a shorter id resolve to an
+    // unrelated longer task file.
     if let Ok(cache_map) = TASK_CACHE.read()
         && let Some(dir_cache) = cache_map.get(&state.tasks())
     {
@@ -416,7 +444,7 @@ fn find_task_file(state: &StateDir, id: &str) -> Option<PathBuf> {
                 return Some(path.clone());
             }
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-            if stem == id || stem.contains(id) {
+            if stem == id {
                 return Some(path.clone());
             }
         }
@@ -429,7 +457,7 @@ fn find_task_file(state: &StateDir, id: &str) -> Option<PathBuf> {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) == Some("json") {
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-            if stem == id || stem.contains(id) {
+            if stem == id {
                 return Some(path);
             }
         }
