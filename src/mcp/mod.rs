@@ -2226,4 +2226,403 @@ mod tests {
             "the retry must catch the late terminal flush instead of reporting a no-record failure"
         );
     }
+
+    // ------------------------------------------------------------------
+    // Handler-surface tests: argument validation, task actions, server
+    // actions, and the live-turn status renderer's edge cases.
+    // ------------------------------------------------------------------
+
+    /// `parse_coworker_args` validation surface: missing arguments, an
+    /// invalid-JSON shape, an empty prompt, a bad reasoning tier, and a
+    /// missing cwd are all typed errors; a valid minimal dispatch clamps
+    /// `timeout_ms` into the safe bounds.
+    #[test]
+    fn parse_coworker_args_validation_surface() {
+        // Missing arguments entirely.
+        let err = CastorMcpServer::parse_coworker_args(None).unwrap_err();
+        assert!(err.contains("Missing arguments"), "{err}");
+
+        // Wrong shape (not an object).
+        let err = CastorMcpServer::parse_coworker_args(Some(json!("nope"))).unwrap_err();
+        assert!(err.contains("Invalid coworker arguments"), "{err}");
+
+        // Empty prompt.
+        let err = CastorMcpServer::parse_coworker_args(Some(json!({"prompt": "  ", "cwd": "/tmp"})))
+            .unwrap_err();
+        assert!(err.contains("Prompt cannot be empty"), "{err}");
+
+        // Bad reasoning tier.
+        let err = CastorMcpServer::parse_coworker_args(Some(json!({
+            "prompt": "do the thing",
+            "cwd": "/tmp",
+            "reasoning_effort": "MAX",
+        })))
+        .unwrap_err();
+        assert!(err.contains("reasoning_effort") || err.contains("tier"), "{err}");
+
+        // Missing / non-directory cwd.
+        let err = CastorMcpServer::parse_coworker_args(Some(json!({"prompt": "x", "cwd": ""})))
+            .unwrap_err();
+        assert!(!err.is_empty());
+
+        // Valid dispatch: timeout clamps into the safe bounds.
+        let params = CastorMcpServer::parse_coworker_args(Some(json!({
+            "prompt": "do the thing",
+            "cwd": std::env::temp_dir().to_string_lossy(),
+            "timeout_ms": 1,
+        })))
+        .expect("valid dispatch must parse");
+        assert!(params.timeout_ms.unwrap() >= 10_000, "timeout must clamp up");
+    }
+
+    /// `handle_task` argument-validation and action surface: missing
+    /// arguments, invalid arguments, an unknown action, and the per-action
+    /// `task_id` requirement all fail fast with a typed error.
+    #[tokio::test]
+    async fn handle_task_argument_and_action_errors() {
+        let server = CastorMcpServer::new(DEFAULT_TOOL_PREFIX);
+
+        // Missing arguments.
+        let res = server.handle_task(None).await;
+        assert_eq!(res.is_error, Some(true));
+        let text = res.content[0].as_text().unwrap().text.clone();
+        assert!(text.contains("Missing arguments"), "{text}");
+
+        // Invalid arguments (wrong sh        // Invalid arguments (wrong shape).
+        let res = server.handle_task(Some(json!("nope"))).await;
+        assert_eq!(res.is_error, Some(true));
+        let text = res.content[0].as_text().unwrap().text.clone();
+        assert!(text.contains("Invalid task arguments"), "{text}");
+
+        // Unknown action.
+        let res = server.handle_task(Some(json!({"action": "teleport"}))).await;
+        assert_eq!(res.is_error, Some(true));
+        let text = res.content[0].as_text().unwrap().text.clone();
+        assert!(text.contains("Unknown action"), "{text}");
+        assert!(text.contains("teleport"), "{text}");
+
+        // `status` without a task_id.
+        let res = server.handle_task(Some(json!({"action": "status"}))).await;
+        assert_eq!(res.is_error, Some(true));
+        let text = res.content[0].as_text().unwrap().text.clone();
+        assert!(text.contains("task_id"), "{text}");
+
+        // `cancel` without a task_id.
+        let res = server.handle_task(Some(json!({"action": "cancel"}))).await;
+        assert_eq!(res.is_error, Some(true));
+        let text = res.content[0].as_text().unwrap().text.clone();
+        assert!(text.contains("task_id"), "{text}");
+
+        // `kill` shares the cancel arm: same task_id requirement.
+        let res = server.handle_task(Some(json!({"action": "kill"}))).await;
+        assert_eq!(res.is_error, Some(true));
+        let text = res.content[0].as_text().unwrap().text.clone();
+        assert!(text.contains("task_id"), "{text}");
+    }
+
+    #[test]
+    fn status_text_includes_live_block_for_queued_task() {
+        let dir = std::env::temp_dir().join(format!(
+            "castor_status_live_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = StateDir::new(&dir);
+        let sess = state.sessions().join("sess_live");
+        std::fs::create_dir_all(&sess).unwrap();
+        std::fs::write(
+            sess.join("events.jsonl"),
+            "{\"type\":\"dispatch\",\"turn\":3,\"metrics\":{\"prompt_tokens\":1200,\"cached_tokens\":800}}\n",
+        )
+        .unwrap();
+
+        let rec = crate::task::registry::TaskRecord {
+            id: "task_live".into(),
+            status: crate::task::registry::TaskStatus::Queued,
+            reason: None,
+            output: None,
+            prompt: "p".into(),
+            cwd: "/tmp".into(),
+            session_id: "sess_live".into(),
+            pid: None,
+            pid_scope: None,
+            heartbeat: 0,
+            created_at: crate::platform::now_epoch_ms(),
+            started_at: None,
+            ended_at: None,
+        };
+        let text = status_text(&state, 18021, &rec);
+        assert!(text.contains("status=queued"), "{text}");
+        assert!(text.contains("turn=3"), "{text}");
+        assert!(text.contains("prompt_tokens=1200"), "{text}");
+        assert!(text.contains("castor wait task_live"), "{text}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `format_live_turn_status` on a ledger larger than the 64 KiB tail
+    /// window: the reader seeks to the tail, drops the possibly-partial
+    /// first line, and still resolves the latest dispatch metrics.
+    #[test]
+    fn format_live_turn_status_reads_tail_of_large_ledger() {
+        let dir = std::env::temp_dir().join(format!(
+            "castor_live_tail_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = StateDir::new(&dir);
+        let rec = crate::task::registry::TaskRecord {
+            id: "task_tail".into(),
+            status: crate::task::registry::TaskStatus::Executing,
+            reason: None,
+            output: None,
+            prompt: "p".into(),
+            cwd: "/tmp".into(),
+            session_id: "sess_tail".into(),
+            pid: None,
+            pid_scope: None,
+            heartbeat: 0,
+            created_at: crate::platform::now_epoch_ms(),
+            started_at: Some(crate::platform::now_epoch_ms()),
+            ended_at: None,
+        };
+
+        let sess = state.sessions().join("sess_tail");
+        std::fs::create_dir_all(&sess).unwrap();
+        let events = sess.join("events.jsonl");
+
+        // Pad well past the 64 KiB tail window with filler events, then a
+        // final dispatch carrying the metrics the status line must surface.
+        let mut ledger = String::new();
+        let filler = "{\"type\":\"filler\",\"pad\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}\n";
+        while ledger.len() < 70 * 1024 {
+            ledger.push_str(filler);
+        }
+        ledger.push_str(
+            "{\"type\":\"dispatch\",\"turn\":9,\"metrics\":{\"prompt_tokens\":4321,\"cached_tokens\":0,\"ttft_ms\":12.4,\"tokens_per_sec\":55.5},\"tool_calls\":[{\"name\":\"bash\"}]}\n",
+        );
+        std::fs::write(&events, ledger).unwrap();
+
+        let line = format_live_turn_status(&state, &rec)
+            .expect("tail-window ledger must yield a status line");
+        assert!(line.contains("turn=9"), "{line}");
+        assert!(line.contains("prompt_tokens=4321"), "{line}");
+        assert!(line.contains("ttft_ms=12"), "{line}");
+        assert!(line.contains("tok_per_s=55.5"), "{line}");
+        assert!(line.contains("last_tool=bash"), "{line}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `format_live_turn_status` surfaces the `tool_result` ledger event as
+    /// the running tool (the real event shape the runner emits).
+    #[test]
+    fn format_live_turn_status_surfaces_tool_result_event() {
+        let dir = std::env::temp_dir().join(format!(
+            "castor_live_tr_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = StateDir::new(&dir);
+        let rec = crate::task::registry::TaskRecord {
+            id: "task_tr".into(),
+            status: crate::task::registry::TaskStatus::Executing,
+            reason: None,
+            output: None,
+            prompt: "p".into(),
+            cwd: "/tmp".into(),
+            session_id: "sess_tr".into(),
+            pid: None,
+            pid_scope: None,
+            heartbeat: 0,
+            created_at: crate::platform::now_epoch_ms(),
+            started_at: Some(crate::platform::now_epoch_ms()),
+            ended_at: None,
+        };
+        let sess = state.sessions().join("sess_tr");
+        std::fs::create_dir_all(&sess).unwrap();
+        std::fs::write(
+            sess.join("events.jsonl"),
+            "{\"type\":\"dispatch\",\"turn\":1}\n{\"type\":\"tool_result\",\"name\":\"read_file\"}\n",
+        )
+        .unwrap();
+        let line = format_live_turn_status(&state, &rec).expect("must yield a line");
+        assert!(line.contains("last_tool=read_file"), "{line}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `resolve_worker_bin` always yields an existing path: with the real
+    /// test binary present it resolves to a path that exists (the dogfood
+    /// candidate, the current exe, or a platform fallback).
+    #[test]
+    fn resolve_worker_bin_returns_existing_path() {
+        let bin = CastorMcpServer::resolve_worker_bin();
+        assert!(bin.exists(), "resolved worker bin must exist: {}", bin.display());
+    }
+
+    /// path. The state-dir / config-load failure branches are exercised by
+    /// the stdio-level tests; here we pin the pure validation surface.
+    #[tokio::test]
+    async fn handle_server_argument_errors() {
+        let server = CastorMcpServer::new(DEFAULT_TOOL_PREFIX);
+
+        // Missing arguments.
+        let res = server.handle_server(None).await;
+        assert_eq!(res.is_error, Some(true));
+        let text = res.content[0].as_text().unwrap().text.clone();
+        assert!(text.contains("Missing arguments"), "{text}");
+
+        // Invalid arguments (wrong shape).
+        let res = server.handle_server(Some(json!("nope"))).await;
+        assert_eq!(res.is_error, Some(true));
+        let text = res.content[0].as_text().unwrap().text.clone();
+        assert!(text.contains("Invalid server arguments"), "{text}");
+
+        // Unknown action: `run_server` returns a typed error string.
+        let res = server.handle_server(Some(json!({"action": "reboot"}))).await;
+        assert_eq!(res.is_error, Some(true));
+        let text = res.content[0].as_text().unwrap().text.clone();
+        assert!(text.contains("unknown action"), "{text}");
+    }
+
+    /// `format_live_turn_status` edge cases: an empty ledger yields `None`,
+    /// malformed JSONL lines are skipped without failing, a dispatch with no
+    /// metrics renders `-` placeholders, and a `tool` (defensive) event
+    /// updates the last-tool field.
+    #[test]
+    fn format_live_turn_status_edge_cases() {
+        let dir = std::env::temp_dir().join(format!(
+            "castor_live_edge_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = StateDir::new(&dir);
+        let rec = crate::task::registry::TaskRecord {
+            id: "task_edge".into(),
+            status: crate::task::registry::TaskStatus::Executing,
+            reason: None,
+            output: None,
+            prompt: "p".into(),
+            cwd: "/tmp".into(),
+            session_id: "sess_edge".into(),
+            pid: None,
+            pid_scope: None,
+            heartbeat: 0,
+            created_at: crate::platform::now_epoch_ms(),
+            started_at: Some(crate::platform::now_epoch_ms()),
+            ended_at: None,
+        };
+
+        // No ledger at all → None.
+        assert!(format_live_turn_status(&state, &rec).is_none());
+
+        let sess = state.sessions().join("sess_edge");
+        std::fs::create_dir_all(&sess).unwrap();
+        let events = sess.join("events.jsonl");
+
+        // Empty file → None (no dispatch ever seen).
+        std::fs::write(&events, "").unwrap();
+        assert!(format_live_turn_status(&state, &rec).is_none());
+
+        // Malformed lines are skipped; a bare dispatch (no metrics) renders
+        // `-` placeholders; the defensive `tool` event updates last_tool.
+        std::fs::write(
+            &events,
+            "{ not json\n\n{\"type\":\"dispatch\",\"turn\":2}\n{\"type\":\"tool\",\"name\":\"bash\"}\n",
+        )
+        .unwrap();
+        let line = format_live_turn_status(&state, &rec).expect("dispatch must yield a line");
+        assert!(line.contains("turn=2"), "{line}");
+        assert!(line.contains("prompt_tokens=-"), "{line}");
+        assert!(line.contains("cached_tokens=-"), "{line}");
+        assert!(line.contains("ttft_ms=-"), "{line}");
+        assert!(line.contains("tok_per_s=-"), "{line}");
+        assert!(line.contains("last_tool=bash"), "{line}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `status_text` renders every terminal and live status shape: the
+    /// failed/rejected reason line, the cancelled one-liner, and the queued
+    /// live block with the wait command.
+    #[test]
+    fn status_text_renders_every_status_shape() {
+        let dir = std::env::temp_dir().join(format!(
+            "castor_status_shapes_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = StateDir::new(&dir);
+
+        let base = || crate::task::registry::TaskRecord {
+            id: "task_shape".into(),
+            status: crate::task::registry::TaskStatus::Queued,
+            reason: None,
+            output: None,
+            prompt: "p".into(),
+            cwd: "/tmp".into(),
+            session_id: "sess_shape".into(),
+            pid: None,
+            pid_scope: None,
+            heartbeat: 0,
+            created_at: crate::platform::now_epoch_ms(),
+            started_at: None,
+            ended_at: None,
+        };
+
+        // Failed with a reason.
+        let mut rec = base();
+        rec.status = crate::task::registry::TaskStatus::Failed;
+        rec.reason = Some("boom".into());
+        let text = status_text(&state, 18021, &rec);
+        assert!(text.contains("status=failed"), "{text}");
+        assert!(text.contains("boom"), "{text}");
+
+        // Failed without a reason: the canned fallback.
+        let mut rec = base();
+        rec.status = crate::task::registry::TaskStatus::Failed;
+        let text = status_text(&state, 18021, &rec);
+        assert!(text.contains("Unknown failure"), "{text}");
+
+        // Rejected decomposition.
+        let mut rec = base();
+        rec.status = crate::task::registry::TaskStatus::RejectedDecomposition;
+        rec.reason = Some("gate".into());
+        let text = status_text(&state, 18021, &rec);
+        assert!(text.contains("status=rejected_decomposition"), "{text}");
+
+        // Cancelled: the one-liner.
+        let mut rec = base();
+        rec.status = crate::task::registry::TaskStatus::Cancelled;
+        let text = status_text(&state, 18021, &rec);
+        assert_eq!(text, "[task] id=task_shape status=cancelled", "{text}");
+
+        // Queued: the live block with the wait command.
+        let rec = base();
+        let text = status_text(&state, 18021, &rec);
+        assert!(text.contains("status=queued"), "{text}");
+        assert!(text.contains("castor wait task_shape"), "{text}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

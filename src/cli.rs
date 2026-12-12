@@ -1285,4 +1285,488 @@ mod tests {
         assert!(html.starts_with("<!doctype html>"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn contracts_markdown_alias_renders_markdown() {
+        // `markdown` is an alias of `full`: both render the markdown shape.
+        let full = run_contracts("all", "full", None, false).unwrap();
+        let markdown = run_contracts("all", "markdown", None, false).unwrap();
+        assert_eq!(full, markdown);
+        assert!(full.contains("cloud.server-instructions"));
+    }
+
+    #[tokio::test]
+    async fn run_with_wait_prints_terminal_task_body() {
+        // `wait` on a task that is already terminal on disk prints the
+        // response body and exits 0 without ever contacting a server.
+        let (dir, _guard) = clean_tmp_dir();
+        let state = state::StateDir::new(dir.clone());
+        state.ensure().unwrap();
+        let now = crate::platform::now_epoch_ms();
+        let rec = task::registry::TaskRecord {
+            id: "task_wait_done".into(),
+            status: task::registry::TaskStatus::Completed,
+            reason: Some("done cleanly".into()),
+            output: Some("the full report".into()),
+            prompt: "p".into(),
+            cwd: ".".into(),
+            session_id: "sess_wait".into(),
+            pid: None,
+            pid_scope: None,
+            heartbeat: now,
+            created_at: now,
+            started_at: Some(now),
+            ended_at: Some(now),
+        };
+        std::fs::create_dir_all(state.tasks()).unwrap();
+        std::fs::write(
+            state.tasks().join("task_wait_done.json"),
+            serde_json::to_string_pretty(&rec).unwrap(),
+        )
+        .unwrap();
+
+        let res = run_with(Cli::parse_from([
+            "castor",
+            "wait",
+            "task_wait_done",
+            "--state-dir",
+            dir.to_str().unwrap(),
+        ]))
+        .await;
+        assert!(res.is_ok(), "wait on a terminal task must succeed: {res:?}");
+    }
+
+    /// Serializes tests that mutate process-global environment variables
+    /// (`CASTOR_STATE_DIR` pins) so they never race each other.
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn run_with_config_prints_effective_config() {
+        // The `config` subcommand renders the effective config; with a
+        // pinned (empty) state dir it succeeds from built-in defaults.
+        let (dir, _guard) = clean_tmp_dir();
+        let _lock = ENV_LOCK.lock().await;
+        // SAFETY: the lock above serializes every env-mutating test;
+        // no other thread reads the environment concurrently.
+        let prev = std::env::var("CASTOR_STATE_DIR").ok();
+        unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
+        let res = run_with(Cli::parse_from(["castor", "config"])).await;
+        match prev {
+            Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
+            None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
+        }
+        assert!(res.is_ok(), "config must render from defaults: {res:?}");
+    }
+
+    #[tokio::test]
+    async fn run_with_sem_child_holds_then_releases_slot() {
+        // The hidden `__sem_child` helper acquires a slot, prints HELD,
+        // holds for the requested duration, then releases it.
+        let (dir, _guard) = clean_tmp_dir();
+        let res = run_with(Cli::parse_from([
+            "castor",
+            "__sem_child",
+            dir.to_str().unwrap(),
+            "task_sem_child_test",
+            "--max-slots",
+            "1",
+            "--hold-secs",
+            "1",
+        ]))
+        .await;
+        assert!(res.is_ok(), "sem child must run to completion: {res:?}");
+    }
+
+    #[tokio::test]
+    async fn run_server_start_without_launch_command_is_typed_error() {
+        // `start` with no launch command configured reports the honest
+        // `NoLaunchCommand` error instead of inventing a launcher.
+        let (state_dir, _guard) = clean_tmp_dir();
+        let state = state::StateDir::new(state_dir);
+        let cfg = server_test_config(&state, 1);
+        let err = run_server("start", &cfg, &state, false).await.unwrap_err();
+        assert!(err.contains("server: "), "{err}");
+        assert!(err.to_lowercase().contains("launch"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn run_server_start_on_healthy_engine_is_already_running() {
+        // `start` against an already-healthy engine short-circuits as a
+        // success ("engine already running"), never a boot attempt.
+        let (state_dir, _guard) = clean_tmp_dir();
+        let state = state::StateDir::new(state_dir);
+        let port = start_models_mock(vec!["test-model".into()]).await;
+        let cfg = server_test_config(&state, port);
+        let (line, ok) = run_server("start", &cfg, &state, false).await.unwrap();
+        assert_eq!(line, "engine already running");
+        assert!(ok);
+    }
+
+    #[tokio::test]
+    async fn run_server_stop_unowned_engine_reports_not_owned() {
+        // `stop` with no stop_command and no engine.pid record refuses to
+        // guess: the honest "not owned" error (the canary port is dead here).
+        let (state_dir, _guard) = clean_tmp_dir();
+        let state = state::StateDir::new(state_dir);
+        let cfg = server_test_config(&state, 1);
+        let err = run_server("stop", &cfg, &state, false).await.unwrap_err();
+        assert!(err.contains("server: "), "{err}");
+        assert!(err.contains("not owned") || err.contains("no stop_command"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn run_server_stop_with_failing_stop_command_surfaces_error() {
+        // A configured stop_command that exits non-zero surfaces its
+        // failure verbatim (prefixed `server: `), never a silent success.
+        let (state_dir, _guard) = clean_tmp_dir();
+        let state = state::StateDir::new(state_dir);
+        let mut cfg = server_test_config(&state, 1);
+        if cfg!(windows) {
+            cfg.stop_command = Some("cmd /c exit 7".into());
+        } else {
+            cfg.stop_command = Some("sh -c 'exit 7'".into());
+        }
+        let err = run_server("stop", &cfg, &state, false).await.unwrap_err();
+        assert!(err.contains("server: "), "{err}");
+        assert!(err.contains("7") || err.contains("exited"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn run_with_install_unknown_client_is_typed_error() {
+        // The `install` dispatch shape: an unknown client fails fast with
+        // the typed error (the arm itself only prints or exits).
+        let err = run_install("nope", None).unwrap_err();
+        assert!(err.contains("unknown client"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn run_with_stats_json_renders_empty_state() {
+        // `stats --json` on an empty state dir renders the all-zero
+        // projection as JSON. The state dir is pinned via the environment
+        // (the stats arm reads `config::load()`).
+        let (dir, _guard) = clean_tmp_dir();
+        let _lock = ENV_LOCK.lock().await;
+        // SAFETY: the lock serializes env-mutating tests; no concurrent
+        // thread reads the environment while the pin is held.
+        let prev = std::env::var("CASTOR_STATE_DIR").ok();
+        unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
+        let res = run_with(Cli::parse_from([
+            "castor",
+            "stats",
+            "--json",
+            "--no-color",
+        ]))
+        .await;
+        match prev {
+            Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
+            None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
+        }
+        assert!(res.is_ok(), "stats --json must run on empty state");
+    }
+
+    #[tokio::test]
+    async fn run_with_stats_since_filter_parses() {
+        // `--since 24h` parses into a `since_ms` bound and still renders.
+        let (dir, _guard) = clean_tmp_dir();
+        let _lock = ENV_LOCK.lock().await;
+        // SAFETY: serialized env mutation, see the sibling test.
+        let prev = std::env::var("CASTOR_STATE_DIR").ok();
+        unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
+        let res = run_with(Cli::parse_from([
+            "castor",
+            "stats",
+            "--json",
+            "--since",
+            "24h",
+            "--no-color",
+        ]))
+        .await;
+        match prev {
+            Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
+            None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
+        }
+        assert!(res.is_ok(), "stats --since must run");
+    }
+
+    #[tokio::test]
+    async fn run_with_stats_since_invalid_is_typed_error() {
+        // An unparseable `--since` duration is a typed error, not a panic.
+        let (dir, _guard) = clean_tmp_dir();
+        let _lock = ENV_LOCK.lock().await;
+        // SAFETY: serialized env mutation, see the sibling test.
+        let prev = std::env::var("CASTOR_STATE_DIR").ok();
+        unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
+        let res = run_with(Cli::parse_from([
+            "castor",
+            "stats",
+            "--since",
+            "not-a-duration",
+        ]))
+        .await;
+        match prev {
+            Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
+            None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
+        }
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("--since"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn run_with_status_server_singleton_lock_exits_cleanly() {
+        // With the singleton lock already held, `status` prints one stderr
+        // line and returns Ok(()): it never fights a live keeper.
+        let (dir, _guard) = clean_tmp_dir();
+        let state = state::StateDir::new(dir.clone());
+        state.ensure().unwrap();
+        let holder = task::wait::StatusServer::new(&state);
+        assert!(holder.try_acquire_lock(), "test must hold the lock first");
+
+        let res = run_with(Cli::parse_from([
+            "castor",
+            "status",
+            "--state-dir",
+            dir.to_str().unwrap(),
+            "--port",
+            "0",
+        ]))
+        .await;
+        holder.release_lock();
+        assert!(res.is_ok(), "locked status must exit cleanly");
+    }
+
+    #[test]
+    fn default_config_path_maps_clients_to_home_locations() {
+        // The home-derived default paths for both known clients (the
+        // override-based install tests never exercise this resolution).
+        let claude = default_config_path("claude");
+        assert!(claude.ends_with(".claude.json"), "{}", claude.display());
+        let anti = default_config_path("antigravity");
+        assert!(
+            anti.ends_with(std::path::Path::new(".gemini").join("config").join("mcp_config.json")),
+            "{}",
+            anti.display()
+        );
+    }
+
+    #[test]
+    fn merge_into_config_replaces_non_object_mcp_servers() {
+        // A corrupt `mcpServers` value (not an object) is replaced with a
+        // fresh object instead of failing the merge.
+        let (dir, _guard) = install_tmp_dir();
+        let cfg = dir.join("mcp_config.json");
+        std::fs::write(
+            &cfg,
+            r#"{"mcpServers": "not-an-object", "other": 1}"#,
+        )
+        .unwrap();
+        let out = run_install("antigravity", Some(&cfg)).unwrap();
+        assert!(out.contains("mcp_config.json"), "{out}");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert!(parsed["mcpServers"]["castor"]["command"].is_string());
+        assert_eq!(parsed["other"], serde_json::json!(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_into_config_tolerates_utf8_bom() {
+        // A UTF-8 BOM (common on Windows-authored config files) is stripped
+        // before parsing: the merge succeeds instead of failing to parse.
+        let (dir, _guard) = install_tmp_dir();
+        let cfg = dir.join("mcp_config.json");
+        std::fs::write(&cfg, "\u{feff}{\"theme\": \"dark\"}").unwrap();
+        let out = run_install("claude", Some(&cfg)).unwrap();
+        assert!(out.contains("mcp_config.json"), "{out}");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(parsed["theme"], serde_json::json!("dark"));
+        assert!(parsed["mcpServers"]["castor"]["command"].is_string());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn contracts_out_to_unwritable_path_is_typed_error() {
+        // Writing the rendered contracts to a path inside a missing
+        // directory fails with the typed `contracts:` prefix.
+        let (dir, _guard) = install_tmp_dir();
+        let missing = dir.join("no_such_dir").join("contracts.html");
+        let err = run_contracts("all", "html", Some(missing.to_str().unwrap()), false)
+            .unwrap_err();
+        assert!(err.contains("contracts: cannot write"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_with_stats_verify_passes_on_consistent_derivation() {
+        // `stats --verify` re-derives cold and cached and compares: on an
+        // empty state dir both derivations agree, so the verify prints OK.
+        let (dir, _guard) = clean_tmp_dir();
+        let _lock = ENV_LOCK.lock().await;
+        // SAFETY: the lock serializes env-mutating tests; no concurrent
+        // thread reads the environment while the pin is held.
+        let prev = std::env::var("CASTOR_STATE_DIR").ok();
+        unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
+        let res = run_with(Cli::parse_from(["castor", "stats", "--verify"])).await;
+        match prev {
+            Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
+            None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
+        }
+        assert!(res.is_ok(), "stats --verify must pass on empty state");
+    }
+
+    #[tokio::test]
+    async fn run_with_stats_by_day_and_extremes_render() {
+        // The `--by-day` and `--extremes` flags flow into the derivation
+        // and still render the card (text mode, color disabled).
+        let (dir, _guard) = clean_tmp_dir();
+        let _lock = ENV_LOCK.lock().await;
+        // SAFETY: serialized env mutation, see the sibling test.
+        let prev = std::env::var("CASTOR_STATE_DIR").ok();
+        unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
+        let res = run_with(Cli::parse_from([
+            "castor",
+            "stats",
+            "--by-day",
+            "--extremes",
+            "--live-only",
+            "--no-color",
+        ]))
+        .await;
+        match prev {
+            Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
+            None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
+        }
+        assert!(res.is_ok(), "stats card must render: {res:?}");
+    }
+
+    #[tokio::test]
+    async fn run_with_wait_without_state_dir_uses_config_default() {
+        // `wait` without `--state-dir` resolves the state dir from the
+        // config (pinned here via the environment); a terminal task on
+        // disk still resolves without any server contact.
+        let (dir, _guard) = clean_tmp_dir();
+        let state = state::StateDir::new(dir.clone());
+        state.ensure().unwrap();
+        let now = crate::platform::now_epoch_ms();
+        let rec = task::registry::TaskRecord {
+            id: "task_wait_default".into(),
+            status: task::registry::TaskStatus::Completed,
+            reason: Some("done".into()),
+            output: None,
+            prompt: "p".into(),
+            cwd: ".".into(),
+            session_id: "sess_wd".into(),
+            pid: None,
+            pid_scope: None,
+            heartbeat: now,
+            created_at: now,
+            started_at: Some(now),
+            ended_at: Some(now),
+        };
+        std::fs::create_dir_all(state.tasks()).unwrap();
+        std::fs::write(
+            state.tasks().join("task_wait_default.json"),
+            serde_json::to_string_pretty(&rec).unwrap(),
+        )
+        .unwrap();
+
+        let _lock = ENV_LOCK.lock().await;
+        // SAFETY: serialized env mutation, see the sibling test.
+        let prev = std::env::var("CASTOR_STATE_DIR").ok();
+        unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
+        let res = run_with(Cli::parse_from([
+            "castor",
+            "wait",
+            "task_wait_default",
+            "--timeout-s",
+            "1",
+        ]))
+        .await;
+        match prev {
+            Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
+            None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
+        }
+        assert!(res.is_ok(), "wait via config state dir must succeed: {res:?}");
+    }
+
+    #[tokio::test]
+    async fn run_with_mcp_arm_is_wired_to_the_stdio_server() {
+        // The `mcp` arm is wired to the stdio MCP server: with no client on
+        // stdin, `serve()` performs its initialize handshake, finds the
+        // connection closed, and returns `ServerInitializeError::ConnectionClosed`
+        // (the wiring itself is proven by reaching the server at all; a full
+        // handshake is covered by the mcp:: tests that drive a real child).
+        let (dir, _guard) = clean_tmp_dir();
+        let _lock = ENV_LOCK.lock().await;
+        // SAFETY: the lock serializes env-mutating tests; no concurrent
+        // thread reads the environment while the pins are held.
+        let prev_state = std::env::var("CASTOR_STATE_DIR").ok();
+        let prev_daemons = std::env::var("CASTOR_DISABLE_DAEMONS").ok();
+        unsafe {
+            std::env::set_var("CASTOR_STATE_DIR", &dir);
+            std::env::set_var("CASTOR_DISABLE_DAEMONS", "1");
+        }
+        let res = run_with(Cli::parse_from(["castor", "mcp"])).await;
+        match prev_state {
+            Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
+            None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
+        }
+        match prev_daemons {
+            Some(v) => unsafe { std::env::set_var("CASTOR_DISABLE_DAEMONS", v) },
+            None => unsafe { std::env::remove_var("CASTOR_DISABLE_DAEMONS") },
+        }
+        let err = res.expect_err("mcp arm must reach the stdio server").to_string();
+        assert!(
+            err.contains("initialize request"),
+            "mcp arm must fail on the stdio handshake, got: {err}"
+        );
+    }
+
+
+    #[tokio::test]
+    async fn run_with_worker_invalid_spec_json_is_typed_error() {
+        // A job spec file that is not valid JSON fails fast with the typed
+        // `invalid job spec JSON` error (the panic-hook install path is
+        // never reached).
+        let (dir, _guard) = clean_tmp_dir();
+        let state = state::StateDir::new(dir.clone());
+        state.ensure().unwrap();
+        let spec_path = dir.join("bad_job.json");
+        std::fs::write(&spec_path, "{ not json").unwrap();
+        let _lock = ENV_LOCK.lock().await;
+        // SAFETY: serialized env mutation, see the sibling test.
+        let prev = std::env::var("CASTOR_STATE_DIR").ok();
+        unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
+        let res = run_with(Cli::parse_from([
+            "castor",
+            "__worker",
+            spec_path.to_str().unwrap(),
+        ]))
+        .await;
+        match prev {
+            Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
+            None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
+        }
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("invalid job spec JSON"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn run_with_worker_missing_spec_is_a_typed_error() {
+        // The `__worker` arm fails fast (typed error, no panic) when the
+        // job spec file does not exist.
+        let (dir, _guard) = clean_tmp_dir();
+        let missing = dir.join("no_such_job.json");
+        let res = run_with(Cli::parse_from([
+            "castor",
+            "__worker",
+            missing.to_str().unwrap(),
+        ]))
+        .await;
+        let err = res.unwrap_err().to_string();
+        assert!(
+            err.contains("cannot read job spec") || err.contains("config:"),
+            "{err}"
+        );
+    }
 }
