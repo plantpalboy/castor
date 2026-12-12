@@ -209,6 +209,47 @@ static TASK_CACHE: LazyLock<RwLock<HashMap<PathBuf, DirectoryTaskCache>>> =
 ///
 /// Employs an in-memory mtime/size cache with terminal-record short-circuiting
 /// to eliminate disk thrashing and cross-filesystem 9P IPC latency on high-frequency polls.
+/// Project one parsed task-record JSON value into a [`TaskSummary`].
+/// Shared by [`read_recent_tasks`] (cache refresh) and `poll_handler`
+/// (single-task fallback) so the field mapping exists in one place.
+fn summary_from_value(
+    val: &Value,
+    fallback_id: &str,
+    mtime: u64,
+) -> TaskSummary {
+    TaskSummary {
+        id: val
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or(fallback_id)
+            .to_string(),
+        status: val
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string(),
+        session_id: val
+            .get("session_id")
+            .or_else(|| val.get("sessionId"))
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        cwd: val.get("cwd").and_then(|v| v.as_str()).map(String::from),
+        prompt: val
+            .get("prompt")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        created_at: val
+            .get("created_at")
+            .and_then(|c| c.as_u64())
+            .unwrap_or(mtime),
+        started_at: val.get("started_at").and_then(|v| v.as_u64()),
+        ended_at: val.get("ended_at").and_then(|v| v.as_u64()),
+        mtime,
+        pid: val.get("pid").and_then(|v| v.as_u64()).map(|p| p as u32),
+    }
+}
+
 pub fn read_recent_tasks(state: &StateDir, limit: usize) -> (Vec<TaskSummary>, usize) {
     let dir = state.tasks();
     let Ok(entries) = fs::read_dir(&dir) else {
@@ -299,56 +340,15 @@ pub fn read_recent_tasks(state: &StateDir, limit: usize) -> (Vec<TaskSummary>, u
             .unwrap_or("unknown")
             .to_string();
 
-        let id = val
-            .get("id")
-            .and_then(|v| v.as_str())
-            .map(String::from)
-            .unwrap_or(file_stem);
-
-        let pid = val.get("pid").and_then(|v| v.as_u64()).map(|p| p as u32);
         let pid_scope = val
             .get("pid_scope")
             .and_then(|v| v.as_str())
             .map(String::from);
         let heartbeat = val.get("heartbeat").and_then(|v| v.as_u64()).unwrap_or(0);
-        let raw_status = val
-            .get("status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown")
-            .to_string();
-
-        let session_id = val
-            .get("session_id")
-            .or_else(|| val.get("sessionId"))
-            .and_then(|v| v.as_str())
-            .map(String::from);
-
-        let cwd = val.get("cwd").and_then(|v| v.as_str()).map(String::from);
-        let prompt = val
-            .get("prompt")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-
-        let created_at = val
-            .get("created_at")
-            .and_then(|c| c.as_u64())
-            .unwrap_or(mtime);
-
-        let started_at = val.get("started_at").and_then(|v| v.as_u64());
-        let ended_at = val.get("ended_at").and_then(|v| v.as_u64());
-        let summary = TaskSummary {
-            id,
-            status: raw_status.clone(),
-            session_id,
-            cwd,
-            prompt,
-            created_at,
-            started_at,
-            ended_at,
-            mtime,
-            pid,
-        };
+        let summary = summary_from_value(&val, &file_stem, mtime);
+        let raw_status = summary.status.clone();
+        let pid = summary.pid;
+        let created_at = summary.created_at;
 
         fresh_records.insert(
             path.clone(),
@@ -701,50 +701,23 @@ async fn poll_handler(
                     let mtime = mtime_ms(&m)?;
                     let raw = fs::read_to_string(&p).ok()?;
                     let val: Value = serde_json::from_str(&raw).ok()?;
-                    let pid = val.get("pid").and_then(|v| v.as_u64()).map(|p| p as u32);
+                    let mut summary = summary_from_value(&val, req_id, mtime);
+                    // Same orphan reconciliation as `read_recent_tasks`: a
+                    // dead worker pid must never display as a ghost LIVE.
                     let pid_scope = val
                         .get("pid_scope")
                         .and_then(|v| v.as_str())
                         .map(String::from);
                     let heartbeat = val.get("heartbeat").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let raw_status = val
-                        .get("status")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("unknown")
-                        .to_string();
-                    Some(TaskSummary {
-                        id: val
-                            .get("id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(req_id)
-                            .to_string(),
-                        // Same orphan reconciliation as `read_recent_tasks`: a
-                        // dead worker pid must never display as a ghost LIVE.
-                        status: if is_orphaned(&raw_status, pid, pid_scope.as_deref(), heartbeat) {
-                            "orphaned".to_string()
-                        } else {
-                            raw_status
-                        },
-                        session_id: val
-                            .get("session_id")
-                            .or_else(|| val.get("sessionId"))
-                            .and_then(|v| v.as_str())
-                            .map(String::from),
-                        cwd: val.get("cwd").and_then(|v| v.as_str()).map(String::from),
-                        prompt: val
-                            .get("prompt")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default()
-                            .to_string(),
-                        created_at: val
-                            .get("created_at")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(mtime),
-                        started_at: val.get("started_at").and_then(|v| v.as_u64()),
-                        ended_at: val.get("ended_at").and_then(|v| v.as_u64()),
-                        mtime,
-                        pid,
-                    })
+                    if is_orphaned(
+                        &summary.status,
+                        summary.pid,
+                        pid_scope.as_deref(),
+                        heartbeat,
+                    ) {
+                        summary.status = "orphaned".to_string();
+                    }
+                    Some(summary)
                 })
             })
     } else {

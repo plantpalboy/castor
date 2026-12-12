@@ -704,43 +704,7 @@ impl CastorMcpServer {
                 };
                 let status_port =
                     crate::task::wait::active_status_port(&state, loaded.config.ports.status);
-                let text = match rec.status {
-                    crate::task::registry::TaskStatus::Completed
-                    | crate::task::registry::TaskStatus::CompletedWithSalvage => {
-                        format!(
-                            "[task] id={} status={}\n{}",
-                            rec.id,
-                            rec.status,
-                            rec.reason.as_deref().unwrap_or("Task completed.")
-                        )
-                    }
-                    crate::task::registry::TaskStatus::Failed
-                    | crate::task::registry::TaskStatus::RejectedDecomposition => {
-                        format!(
-                            "[task] id={} status={}\nReason: {}",
-                            rec.id,
-                            rec.status,
-                            rec.reason.as_deref().unwrap_or("Unknown failure.")
-                        )
-                    }
-                    crate::task::registry::TaskStatus::Cancelled => {
-                        format!("[task] id={} status=cancelled", rec.id)
-                    }
-                    crate::task::registry::TaskStatus::Queued
-                    | crate::task::registry::TaskStatus::Executing => {
-                        let wait = wait_command(status_port, &rec.id);
-                        let mut text = format!("[task] id={} status={}", rec.id, rec.status);
-                        if let Some(live) = format_live_turn_status(&state, &rec) {
-                            text.push('\n');
-                            text.push_str(&live);
-                        }
-                        text.push_str(&format!(
-                            "\nWait (CLI fallback): castor wait {}\nWait: {wait}",
-                            rec.id
-                        ));
-                        text
-                    }
-                };
+                let text = status_text(&state, status_port, &rec);
                 CallToolResult::success(vec![ContentBlock::text(text)])
             }
             "cancel" | "kill" => {
@@ -1032,6 +996,47 @@ pub fn wait_command(status_port: u16, task_id: &str) -> String {
 /// tokens_per_sec, reasoning_tokens}` and an embedded `tool_calls[]`) and
 /// `tool_result` events (carrying a `name`); it does not write a bare
 /// `"type": "tool"` event, though one is accepted here defensively.
+/// Render the canonical `[task] id=... status=...` block for a task record:
+/// terminal states print their recorded reason (or a canned one), while
+/// queued/executing tasks get the live turn status plus the CLI/HTTP wait
+/// commands. Shared by the `status` action arm so the sync-window path and
+/// the status path can never drift apart.
+fn status_text(
+    state: &crate::state::StateDir,
+    status_port: u16,
+    rec: &crate::task::registry::TaskRecord,
+) -> String {
+    use crate::task::registry::TaskStatus;
+    match rec.status {
+        TaskStatus::Completed | TaskStatus::CompletedWithSalvage => format!(
+            "[task] id={} status={}\n{}",
+            rec.id,
+            rec.status,
+            rec.reason.as_deref().unwrap_or("Task completed.")
+        ),
+        TaskStatus::Failed | TaskStatus::RejectedDecomposition => format!(
+            "[task] id={} status={}\nReason: {}",
+            rec.id,
+            rec.status,
+            rec.reason.as_deref().unwrap_or("Unknown failure.")
+        ),
+        TaskStatus::Cancelled => format!("[task] id={} status=cancelled", rec.id),
+        TaskStatus::Queued | TaskStatus::Executing => {
+            let wait = wait_command(status_port, &rec.id);
+            let mut text = format!("[task] id={} status={}", rec.id, rec.status);
+            if let Some(live) = format_live_turn_status(state, rec) {
+                text.push('\n');
+                text.push_str(&live);
+            }
+            text.push_str(&format!(
+                "\nWait (CLI fallback): castor wait {}\nWait: {wait}",
+                rec.id
+            ));
+            text
+        }
+    }
+}
+
 pub fn format_live_turn_status(
     state: &StateDir,
     rec: &crate::task::registry::TaskRecord,

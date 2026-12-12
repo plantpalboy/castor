@@ -377,8 +377,8 @@ impl Default for Stats {
             estimated_electricity_cost_usd: 0.0,
             estimated_energy_kwh: 0.0,
             inference_compute_ms: 0,
-            electricity_rate_usd: DEFAULT_ELECTRICITY_COST_PER_KWH,
-            system_power_watts: (DEFAULT_SYSTEM_POWER_KW * 1000.0).round() as u32,
+            electricity_rate_usd: default_electricity_rate(),
+            system_power_watts: default_system_power_watts(),
             net_savings_usd: 0.0,
             reasoning_ratio: None,
             edit_write_ratio: None,
@@ -405,7 +405,6 @@ impl Default for Stats {
         }
     }
 }
-
 /// Per-UTC-day bucket of session-activity aggregates.
 ///
 /// Keys are civil dates in the `YYYY-MM-DD` form (UTC). `duration_ms` is `None`

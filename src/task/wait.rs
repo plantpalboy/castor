@@ -279,13 +279,13 @@ async fn wait_handler(
     // per-request reap here would re-scan every task on every poll.
     if let Some(rec) = reg.get(&id).await {
         if rec.status.is_terminal() {
-            return terminal_response(&rec).into_response();
+            return task_response(&rec).into_response();
         }
     } else {
         // Not in memory: check disk.
         match reg.read_disk(&id) {
             DiskRead::Ok(rec) if rec.status.is_terminal() => {
-                return terminal_response(&rec).into_response();
+                return task_response(&rec).into_response();
             }
             DiskRead::Ok(_) => {}
             DiskRead::NotFound => {
@@ -317,13 +317,13 @@ async fn wait_handler(
     if let Some(rec) = reg.get(&id).await
         && rec.status.is_terminal()
     {
-        return terminal_response(&rec).into_response();
+        return task_response(&rec).into_response();
     }
     // Also check disk (cross-instance).
     if let DiskRead::Ok(rec) = reg.read_disk(&id)
         && rec.status.is_terminal()
     {
-        return terminal_response(&rec).into_response();
+        return task_response(&rec).into_response();
     }
 
     // Timed out.
@@ -383,12 +383,12 @@ async fn status_handler(
 
     // Memory first.
     if let Some(rec) = reg.get(&id).await {
-        return status_response(&rec).into_response();
+        return task_response(&rec).into_response();
     }
 
     // Disk fallback.
     match reg.read_disk(&id) {
-        DiskRead::Ok(rec) => status_response(&rec).into_response(),
+        DiskRead::Ok(rec) => task_response(&rec).into_response(),
         DiskRead::NotFound => (
             StatusCode::NOT_FOUND,
             json!({"error": "task not found"}).to_string(),
@@ -447,27 +447,10 @@ async fn cancel_all_handler(State(server): State<StatusServer>) -> Response {
 // Response builders
 // ---------------------------------------------------------------------------
 
-/// Build the terminal-response JSON (always 200, never masked).
-fn terminal_response(rec: &TaskRecord) -> (StatusCode, String) {
-    let now = now_ms();
-    let elapsed_s = elapsed_seconds(rec, now);
-    let body = json!({
-        "found": true,
-        "id": rec.id,
-        "status": rec.status,
-        "reason": rec.reason,
-        "session_id": rec.session_id,
-        "cwd": rec.cwd,
-        "elapsed_s": elapsed_s,
-        "created_at": rec.created_at,
-        "started_at": rec.started_at,
-        "ended_at": rec.ended_at,
-    });
-    (StatusCode::OK, body.to_string())
-}
-
-/// Build the status-response JSON with computed `elapsed_s`.
-fn status_response(rec: &TaskRecord) -> (StatusCode, String) {
+/// Build the task-status response JSON (always 200, never masked): the
+/// record's fields plus the computed `elapsed_s`. Shared by the wait
+/// long-poll (terminal records) and the status endpoint.
+fn task_response(rec: &TaskRecord) -> (StatusCode, String) {
     let now = now_ms();
     let elapsed_s = elapsed_seconds(rec, now);
     let body = json!({
@@ -898,7 +881,7 @@ pub async fn run_wait_cli(
     // Fast-path: check if task is already terminal on disk.
     match reg.read_disk(task_id) {
         DiskRead::Ok(rec) if rec.status.is_terminal() => {
-            let (_, body) = terminal_response(&rec);
+            let (_, body) = task_response(&rec);
             return Ok(body);
         }
         DiskRead::Corrupt(msg) => {
@@ -942,7 +925,7 @@ pub async fn run_wait_cli(
     loop {
         match reg.read_disk(task_id) {
             DiskRead::Ok(rec) if rec.status.is_terminal() => {
-                let (_, body) = terminal_response(&rec);
+                let (_, body) = task_response(&rec);
                 return Ok(body);
             }
             DiskRead::Corrupt(msg) => {

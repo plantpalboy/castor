@@ -454,6 +454,61 @@ pub(super) fn parse_chunk_of_sessions(paths: &[PathBuf]) -> Vec<SessionParseResu
     results
 }
 
+/// Record a freshly parsed session projection in the cache and flag the
+/// cache dirty. Shared by the single-threaded and chunked rollup paths.
+pub(super) fn cache_session_projection(
+    name: &str,
+    meta: Option<(u64, u64)>,
+    agg: &SessionAgg,
+    cache_sessions: &mut BTreeMap<String, CachedSession>,
+    cache_dirty: &mut bool,
+) {
+    if let Some((size, mtime)) = meta {
+        cache_sessions.insert(
+            name.to_string(),
+            CachedSession {
+                mtime_ms: mtime,
+                file_size: size,
+                is_final: agg.is_final,
+                agg: agg.clone(),
+            },
+        );
+        *cache_dirty = true;
+    }
+}
+
+/// Fold one session aggregate into `rollup`, honoring the `--since`
+/// window: a session wholly at/after the cutoff folds as-is; one wholly
+/// before it is skipped; a straddling session is re-parsed from its
+/// ledger with the cutoff applied per event. Shared by the
+/// single-threaded and chunked rollup paths so the window semantics
+/// exist in exactly one place.
+pub(super) fn fold_session_with_window(
+    dir: &Path,
+    agg: &SessionAgg,
+    opts: &StatsOptions,
+    rollup: &mut SessionRollup,
+) {
+    if let Some(cutoff) = opts.since_ms {
+        match (agg.first_ms, agg.last_ms) {
+            (Some(f), _) if f >= cutoff => add_session_to_rollup(rollup, agg, opts),
+            (Some(_), Some(l)) if l < cutoff => {}
+            (Some(_), Some(_)) => {
+                let events_path = dir.join("events.jsonl");
+                if let Some(filtered) = fs::read_to_string(events_path)
+                    .ok()
+                    .and_then(|raw| parse_session_events(&raw, opts.since_ms))
+                {
+                    add_session_to_rollup(rollup, &filtered, opts);
+                }
+            }
+            _ => {}
+        }
+    } else {
+        add_session_to_rollup(rollup, agg, opts);
+    }
+}
+
 pub(super) fn process_session_dirs_and_update(
     paths: &[PathBuf],
     opts: &StatsOptions,
@@ -468,38 +523,8 @@ pub(super) fn process_session_dirs_and_update(
             .and_then(|n| n.to_str())
             .unwrap_or_default()
             .to_string();
-        if let Some((size, mtime)) = meta {
-            cache_sessions.insert(
-                name,
-                CachedSession {
-                    mtime_ms: mtime,
-                    file_size: size,
-                    is_final: agg.is_final,
-                    agg: agg.clone(),
-                },
-            );
-            *cache_dirty = true;
-        }
-        if let Some(cutoff) = opts.since_ms {
-            match (agg.first_ms, agg.last_ms) {
-                (Some(f), _) if f >= cutoff => {
-                    add_session_to_rollup(&mut rollup, &agg, opts);
-                }
-                (Some(_), Some(l)) if l < cutoff => {}
-                (Some(_), Some(_)) => {
-                    let events_path = dir.join("events.jsonl");
-                    if let Some(filtered) = fs::read_to_string(events_path)
-                        .ok()
-                        .and_then(|raw| parse_session_events(&raw, opts.since_ms))
-                    {
-                        add_session_to_rollup(&mut rollup, &filtered, opts);
-                    }
-                }
-                _ => {}
-            }
-        } else {
-            add_session_to_rollup(&mut rollup, &agg, opts);
-        }
+        cache_session_projection(&name, meta, &agg, cache_sessions, cache_dirty);
+        fold_session_with_window(&dir, &agg, opts, &mut rollup);
     }
     rollup
 }

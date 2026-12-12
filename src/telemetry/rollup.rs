@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::derive::{
-    FastTask, SessionAgg, get_file_meta, parse_chunk_of_sessions, parse_session_events,
+    FastTask, SessionAgg, get_file_meta, parse_chunk_of_sessions,
     process_session_dirs_and_update, read_dir_or_empty, utc_day,
 };
 use super::*;
@@ -312,38 +312,19 @@ pub(super) fn load_session_rollups_cached(
                             .and_then(|n| n.to_str())
                             .unwrap_or_default()
                             .to_string();
-                        if let Some((size, mtime)) = meta {
-                            cache_sessions.insert(
-                                name,
-                                CachedSession {
-                                    mtime_ms: mtime,
-                                    file_size: size,
-                                    is_final: agg.is_final,
-                                    agg: agg.clone(),
-                                },
-                            );
-                            cache_dirty = true;
-                        }
-                        if let Some(cutoff) = opts.since_ms {
-                            match (agg.first_ms, agg.last_ms) {
-                                (Some(f), _) if f >= cutoff => {
-                                    add_session_to_rollup(&mut chunk_rollup, &agg, opts);
-                                }
-                                (Some(_), Some(l)) if l < cutoff => {}
-                                (Some(_), Some(_)) => {
-                                    let events_path = dir.join("events.jsonl");
-                                    if let Some(filtered) = fs::read_to_string(events_path)
-                                        .ok()
-                                        .and_then(|raw| parse_session_events(&raw, opts.since_ms))
-                                    {
-                                        add_session_to_rollup(&mut chunk_rollup, &filtered, opts);
-                                    }
-                                }
-                                _ => {}
-                            }
-                        } else {
-                            add_session_to_rollup(&mut chunk_rollup, &agg, opts);
-                        }
+                        crate::telemetry::derive::cache_session_projection(
+                            &name,
+                            meta,
+                            &agg,
+                            cache_sessions,
+                            &mut cache_dirty,
+                        );
+                        crate::telemetry::derive::fold_session_with_window(
+                            &dir,
+                            &agg,
+                            opts,
+                            &mut chunk_rollup,
+                        );
                     }
                 }
             }
@@ -353,6 +334,32 @@ pub(super) fn load_session_rollups_cached(
 
     rollup.merge(parsed_rollup);
     (rollup, cache_dirty)
+}
+
+/// Insert a freshly parsed task record into the metrics cache (shared by
+/// the stale-cache and cache-miss branches of [`load_task_metrics_cached`]).
+fn insert_cached_task(
+    cache_tasks: &mut BTreeMap<String, CachedTask>,
+    name: &str,
+    meta: Option<(u64, u64)>,
+    status: &str,
+    ts: Option<u64>,
+    exec: Option<u64>,
+    cache_dirty: &mut bool,
+) {
+    if let Some((size, mtime)) = meta {
+        cache_tasks.insert(
+            name.to_string(),
+            CachedTask {
+                status: status.to_string(),
+                timestamp_ms: ts,
+                execution_ms: exec,
+                file_size: size,
+                mtime_ms: mtime,
+            },
+        );
+        *cache_dirty = true;
+    }
 }
 
 pub(super) fn load_task_metrics_cached(
@@ -397,43 +404,17 @@ pub(super) fn load_task_metrics_cached(
                     cached.execution_ms,
                 )
             } else {
-                let Some(parsed) = parse_task_record(path) else {
+                let Some((status, ts, exec)) = parse_task_record(path) else {
                     continue;
                 };
-                let (status, ts, exec) = parsed;
-                if let Some((size, mtime)) = meta {
-                    cache_tasks.insert(
-                        name.to_string(),
-                        CachedTask {
-                            status: status.clone(),
-                            timestamp_ms: ts,
-                            execution_ms: exec,
-                            file_size: size,
-                            mtime_ms: mtime,
-                        },
-                    );
-                    cache_dirty = true;
-                }
+                insert_cached_task(cache_tasks, name, meta, &status, ts, exec, &mut cache_dirty);
                 (status, ts, exec)
             }
         } else {
-            let Some(parsed) = parse_task_record(path) else {
+            let Some((status, ts, exec)) = parse_task_record(path) else {
                 continue;
             };
-            let (status, ts, exec) = parsed;
-            if let Some((size, mtime)) = meta {
-                cache_tasks.insert(
-                    name.to_string(),
-                    CachedTask {
-                        status: status.clone(),
-                        timestamp_ms: ts,
-                        execution_ms: exec,
-                        file_size: size,
-                        mtime_ms: mtime,
-                    },
-                );
-                cache_dirty = true;
-            }
+            insert_cached_task(cache_tasks, name, meta, &status, ts, exec, &mut cache_dirty);
             (status, ts, exec)
         };
 
