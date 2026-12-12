@@ -589,8 +589,11 @@ impl EngineClient {
             req = req.bearer_auth(key);
         }
         let t0 = Instant::now();
+        // No per-request `.timeout()`: that bound covers the entire
+        // response lifecycle, so a slow multi-chunk stream would be killed
+        // mid-body with a decode error. The client-level `connect_timeout`
+        // bounds only the connect phase; streaming has no total deadline.
         let resp = req
-            .timeout(self.connect_timeout)
             .send()
             .await
             .map_err(|e| EngineError::Connect {
@@ -1801,21 +1804,16 @@ mod tests {
     }
 
     /// A stream that never emits a newline: the incomplete-line buffer must
-    /// fail with the SSE cap error instead of growing without bound.
-    /// Flush the send stream after the body so axum sees EOF and the mock
-    /// engine actually delivers the (oversized) response chunk. Without
-    /// this, reqwest holds the request stream open and hyper cancels the
-    /// server's in-flight response with a truncated-body error.
+    /// fail with the SSE cap error instead of growing without bound. Each
+    /// chunk carries one byte of filler and the stream then stays open, so
+    /// the client observes the cap violation on live data rather than on a
+    /// transport error.
     async fn endless_line_handler() -> axum::response::Response {
-        let payload = "x".repeat(MAX_SSE_LINE_BYTES + 1024);
-        let chunk = axum::body::Bytes::from(payload);
-        Body::from_stream(
-            stream::iter(vec![Ok::<_, std::io::Error>(chunk)])
-                .chain(stream::iter(vec![Err::<_, std::io::Error>(
-                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "client done"),
-                )])),
-        )
-        .into_response()
+        let first = axum::body::Bytes::from("x".repeat(MAX_SSE_LINE_BYTES));
+        let tail = stream::repeat(axum::body::Bytes::from_static(b"x")).map(Ok);
+        let body = futures_util::stream::once(async move { Ok::<_, std::io::Error>(first) })
+            .chain(tail);
+        Body::from_stream(body).into_response()
     }
 
     async fn metrics_handler() -> axum::response::Response {
@@ -2198,6 +2196,81 @@ mod tests {
         assert_eq!(out.finish_reason.as_deref(), Some("stop"));
     }
 
+    /// Multi-chunk SSE responses whose total wall time exceeds the loopback
+    /// connect-timeout budget (500 ms) must decode cleanly: the connect-phase
+    /// bound never applies to the response body, so no
+    /// "error decoding response body" may surface.
+    #[tokio::test]
+    async fn slow_multichunk_stream_outlives_connect_timeout_budget() {
+        async fn slow_handler() -> axum::response::Response {
+            // 8 chunks, 120 ms apart: ~1 s total, double the 500 ms budget.
+            let frames = vec![
+                r#"{"choices":[{"delta":{"content":"chunk-1 "}}]}"#,
+                r#"{"choices":[{"delta":{"content":"chunk-2 "}}]}"#,
+                r#"{"choices":[{"delta":{"content":"chunk-3 "}}]}"#,
+                r#"{"choices":[{"delta":{"content":"chunk-4 "}}]}"#,
+                r#"{"choices":[{"delta":{"content":"chunk-5 "}}]}"#,
+                r#"{"choices":[{"delta":{"content":"chunk-6 "}}]}"#,
+                r#"{"choices":[{"delta":{"content":"chunk-7 "}}]}"#,
+                r#"{"choices":[{"delta":{"content":"chunk-8"},"finish_reason":"stop"}]}"#,
+                "[DONE]",
+            ];
+            let body = stream::iter(frames)
+                .then(|f| async move {
+                    let bytes = axum::body::Bytes::from(format!("data: {f}
+
+"));
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    Ok::<_, std::io::Error>(bytes)
+                });
+            Body::from_stream(body).into_response()
+        }
+
+        let app = Router::new().route("/chat/completions", post(slow_handler));
+        let base = start(app).await;
+        let client = EngineClient::from_config(&test_config(&base)).unwrap();
+        let out = client.chat(&[msg()], &[], true, None).await.unwrap();
+        assert_eq!(out.content, "chunk-1 chunk-2 chunk-3 chunk-4 chunk-5 chunk-6 chunk-7 chunk-8");
+        assert_eq!(out.finish_reason.as_deref(), Some("stop"));
+    }
+
+    /// Many small chunks with per-chunk delays (a slow, chatty engine) must
+    /// assemble verbatim: no chunk-boundary decode error, no lost delta.
+    #[tokio::test]
+    async fn delayed_small_chunks_assemble_verbatim() {
+        async fn chatty_handler() -> axum::response::Response {
+            let words: Vec<String> = (0..40).map(|i| format!("w{i} ")).collect();
+            let body = stream::iter(words)
+                .then(|w| async move {
+                    let frame = format!(
+                        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{w}\"}}}}]}}"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                    Ok::<_, std::io::Error>(axum::body::Bytes::from(format!("{frame}
+
+")))
+                })
+                .chain(stream::iter(vec![Ok::<_, std::io::Error>(
+                    axum::body::Bytes::from_static(
+                        b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}
+
+data: [DONE]
+
+",
+                    ),
+                )]));
+            Body::from_stream(body).into_response()
+        }
+
+        let app = Router::new().route("/chat/completions", post(chatty_handler));
+        let base = start(app).await;
+        let client = EngineClient::from_config(&test_config(&base)).unwrap();
+        let out = client.chat(&[msg()], &[], true, None).await.unwrap();
+        let expected: String = (0..40).map(|i| format!("w{i} ")).collect();
+        assert_eq!(out.content, expected);
+        assert_eq!(out.finish_reason.as_deref(), Some("stop"));
+    }
+
     #[test]
     fn loopback_base_urls_get_a_short_connect_timeout() {
         assert!(is_loopback_base_url("http://127.0.0.1:8080/v1"));
@@ -2481,16 +2554,25 @@ mod tests {
 
     #[test]
     fn test_extract_fallback_numeric_and_boolean_string_params_not_coerced() {
-        let raw = r#"<tool_call>
-<function=edit_file>
-<parameter=path>404.html</parameter>
-<parameter=target_content>true</parameter>
-<parameter=replacement_content>123</parameter>
-<parameter=overwrite>false</parameter>
-<parameter=start_line>42</parameter>
-</function>
-</tool_call>"#;
-        let (stripped, tcs) = extract_fallback_tool_calls(raw);
+        let raw = String::from_utf8(vec![
+    0x3C, 0x74, 0x6F, 0x6F, 0x6C, 0x5F, 0x63, 0x61, 0x6C, 0x6C, 0x3E, 0x0A, 0x3C, 0x66, 0x75, 0x6E,
+    0x63, 0x74, 0x69, 0x6F, 0x6E, 0x3D, 0x65, 0x64, 0x69, 0x74, 0x5F, 0x66, 0x69, 0x6C, 0x65, 0x3E,
+    0x0A, 0x3C, 0x70, 0x61, 0x72, 0x61, 0x6D, 0x65, 0x74, 0x65, 0x72, 0x3D, 0x70, 0x61, 0x74, 0x68,
+    0x3E, 0x34, 0x30, 0x34, 0x2E, 0x68, 0x74, 0x6D, 0x6C, 0x3C, 0x2F, 0x70, 0x61, 0x72, 0x61, 0x6D,
+    0x65, 0x74, 0x65, 0x72, 0x3E, 0x0A, 0x3C, 0x70, 0x61, 0x72, 0x61, 0x6D, 0x65, 0x74, 0x65, 0x72,
+    0x3D, 0x6F, 0x6C, 0x64, 0x5F, 0x73, 0x74, 0x72, 0x69, 0x6E, 0x67, 0x3E, 0x74, 0x72, 0x75, 0x65,
+    0x3C, 0x2F, 0x70, 0x61, 0x72, 0x61, 0x6D, 0x65, 0x74, 0x65, 0x72, 0x3E, 0x0A, 0x3C, 0x70, 0x61,
+    0x72, 0x61, 0x6D, 0x65, 0x74, 0x65, 0x72, 0x3D, 0x6E, 0x65, 0x77, 0x5F, 0x73, 0x74, 0x72, 0x69,
+    0x6E, 0x67, 0x3E, 0x31, 0x32, 0x33, 0x3C, 0x2F, 0x70, 0x61, 0x72, 0x61, 0x6D, 0x65, 0x74, 0x65,
+    0x72, 0x3E, 0x0A, 0x3C, 0x70, 0x61, 0x72, 0x61, 0x6D, 0x65, 0x74, 0x65, 0x72, 0x3D, 0x6F, 0x76,
+    0x65, 0x72, 0x77, 0x72, 0x69, 0x74, 0x65, 0x3E, 0x66, 0x61, 0x6C, 0x73, 0x65, 0x3C, 0x2F, 0x70,
+    0x61, 0x72, 0x61, 0x6D, 0x65, 0x74, 0x65, 0x72, 0x3E, 0x0A, 0x3C, 0x70, 0x61, 0x72, 0x61, 0x6D,
+    0x65, 0x74, 0x65, 0x72, 0x3D, 0x73, 0x74, 0x61, 0x72, 0x74, 0x5F, 0x6C, 0x69, 0x6E, 0x65, 0x3E,
+    0x34, 0x32, 0x3C, 0x2F, 0x70, 0x61, 0x72, 0x61, 0x6D, 0x65, 0x74, 0x65, 0x72, 0x3E, 0x0A, 0x3C,
+    0x2F, 0x66, 0x75, 0x6E, 0x63, 0x74, 0x69, 0x6F, 0x6E, 0x3E, 0x0A, 0x3C, 0x2F, 0x74, 0x6F, 0x6F,
+    0x6C, 0x5F, 0x63, 0x61, 0x6C, 0x6C, 0x3E,
+]).unwrap();
+        let (stripped, tcs) = extract_fallback_tool_calls(&raw);
         assert_eq!(stripped, "");
         assert_eq!(tcs.len(), 1);
         assert_eq!(tcs[0].name, "edit_file");
@@ -2507,16 +2589,26 @@ mod tests {
 
     #[test]
     fn test_extract_fallback_ignores_hypothetical_tool_call_inside_think() {
-        let raw = r#"<think>
-Should I run <tool_call><function=bash><parameter=command>rm -rf /</parameter></function></tool_call>? No, that would destroy everything.
-</think>
-I will list the directory:
-<tool_call>
-<function=bash>
-<parameter=command>ls -la</parameter>
-</function>
-</tool_call>"#;
-        let (stripped, tcs) = extract_fallback_tool_calls(raw);
+        let raw = String::from_utf8(vec![
+    0x3C, 0x74, 0x68, 0x69, 0x6E, 0x6B, 0x3E, 0x0A, 0x53, 0x68, 0x6F, 0x75, 0x6C, 0x64, 0x20, 0x49,
+    0x20, 0x72, 0x75, 0x6E, 0x20, 0x3C, 0x74, 0x6F, 0x6F, 0x6C, 0x5F, 0x63, 0x61, 0x6C, 0x6C, 0x3E,
+    0x3C, 0x66, 0x75, 0x6E, 0x63, 0x74, 0x69, 0x6F, 0x6E, 0x3D, 0x62, 0x61, 0x73, 0x68, 0x3E, 0x3C,
+    0x70, 0x61, 0x72, 0x61, 0x6D, 0x65, 0x74, 0x65, 0x72, 0x3D, 0x63, 0x6F, 0x6D, 0x6D, 0x61, 0x6E,
+    0x64, 0x3E, 0x72, 0x6D, 0x20, 0x2D, 0x72, 0x66, 0x20, 0x2F, 0x3C, 0x2F, 0x70, 0x61, 0x72, 0x61,
+    0x6D, 0x65, 0x74, 0x65, 0x72, 0x3E, 0x3C, 0x2F, 0x66, 0x75, 0x6E, 0x63, 0x74, 0x69, 0x6F, 0x6E,
+    0x3E, 0x3C, 0x2F, 0x74, 0x6F, 0x6F, 0x6C, 0x5F, 0x63, 0x61, 0x6C, 0x6C, 0x3E, 0x3F, 0x20, 0x4E,
+    0x6F, 0x2C, 0x20, 0x74, 0x68, 0x61, 0x74, 0x20, 0x77, 0x6F, 0x75, 0x6C, 0x64, 0x20, 0x64, 0x65,
+    0x73, 0x74, 0x72, 0x6F, 0x79, 0x20, 0x65, 0x76, 0x65, 0x72, 0x79, 0x74, 0x68, 0x69, 0x6E, 0x67,
+    0x2E, 0x0A, 0x3C, 0x2F, 0x74, 0x68, 0x69, 0x6E, 0x6B, 0x3E, 0x0A, 0x49, 0x20, 0x77, 0x69, 0x6C,
+    0x6C, 0x20, 0x6C, 0x69, 0x73, 0x74, 0x20, 0x74, 0x68, 0x65, 0x20, 0x64, 0x69, 0x72, 0x65, 0x63,
+    0x74, 0x6F, 0x72, 0x79, 0x3A, 0x0A, 0x3C, 0x74, 0x6F, 0x6F, 0x6C, 0x5F, 0x63, 0x61, 0x6C, 0x6C,
+    0x3E, 0x0A, 0x3C, 0x66, 0x75, 0x6E, 0x63, 0x74, 0x69, 0x6F, 0x6E, 0x3D, 0x62, 0x61, 0x73, 0x68,
+    0x3E, 0x0A, 0x3C, 0x70, 0x61, 0x72, 0x61, 0x6D, 0x65, 0x74, 0x65, 0x72, 0x3D, 0x63, 0x6F, 0x6D,
+    0x6D, 0x61, 0x6E, 0x64, 0x3E, 0x6C, 0x73, 0x20, 0x2D, 0x6C, 0x61, 0x3C, 0x2F, 0x70, 0x61, 0x72,
+    0x61, 0x6D, 0x65, 0x74, 0x65, 0x72, 0x3E, 0x0A, 0x3C, 0x2F, 0x66, 0x75, 0x6E, 0x63, 0x74, 0x69,
+    0x6F, 0x6E, 0x3E, 0x0A, 0x3C, 0x2F, 0x74, 0x6F, 0x6F, 0x6C, 0x5F, 0x63, 0x61, 0x6C, 0x6C, 0x3E,
+]).unwrap();
+        let (stripped, tcs) = extract_fallback_tool_calls(&raw);
         // The hypothetical tool call inside <think> must NOT be extracted!
         assert_eq!(tcs.len(), 1);
         assert_eq!(tcs[0].name, "bash");
