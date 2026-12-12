@@ -84,8 +84,7 @@ pub enum Command {
         #[arg(long)]
         out: Option<String>,
         /// Drift-verification gate: exit non-zero when CLAUDE.md/GEMINI.md
-        /// diverge from the canonical protocol or any contract cites a
-        /// deleted v1 module path
+        /// diverge from the canonical protocol
         #[arg(long)]
         check: bool,
     },
@@ -463,7 +462,7 @@ fn run_contracts(
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let report = crate::contracts::render::run_check(&root);
         if report.ok() {
-            return Ok("contracts check: OK (docs canonical, no deleted v1 paths)".to_string());
+            return Ok("contracts check: OK (docs canonical)".to_string());
         }
         let mut msg = String::from("contracts check: DRIFT DETECTED\n");
         for f in &report.failures {
@@ -567,7 +566,6 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             let res = server.clone().serve(port).await;
-            let _ = std::fs::remove_file(state.ports().join("status.port"));
             let _ = std::fs::remove_file(task::wait::status_port_file(&state));
             server.release_lock();
             res?;

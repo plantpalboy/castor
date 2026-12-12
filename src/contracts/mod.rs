@@ -57,10 +57,6 @@ pub fn all_contracts() -> Vec<ContractEntry> {
 mod tests {
     use super::{render, *};
 
-    /// v1 module paths that no longer exist in v2.0.0; no contract body may
-    /// reference them.
-    const DELETED_V1_PATHS: [&str; 4] = ["src/proxy", "src/evals", "src/evo", "src/pruner"];
-
     #[test]
     fn every_entry_body_is_non_empty() {
         for e in all_contracts() {
@@ -145,19 +141,6 @@ mod tests {
     }
 
     #[test]
-    fn bodies_cite_no_deleted_v1_module_paths() {
-        for e in all_contracts() {
-            for path in DELETED_V1_PATHS {
-                assert!(
-                    !e.body.contains(path),
-                    "contract '{}' references deleted v1 path '{path}'",
-                    e.id
-                );
-            }
-        }
-    }
-
-    #[test]
     fn rendered_formats_carry_the_full_registry() {
         // The `--format json` / `--format html` renderers must present every
         // registered contract (and nothing from a deleted v1 path).
@@ -181,9 +164,6 @@ mod tests {
         assert!(html.contains("<!doctype html>"));
         for e in &entries {
             assert!(html.contains(e.id), "html missing {}", e.id);
-        }
-        for path in DELETED_V1_PATHS {
-            assert!(!html.contains(path), "html cites deleted v1 path '{path}'");
         }
     }
 }

@@ -523,7 +523,6 @@ impl TaskRegistry {
     pub fn reap_orphans_disk_sync(&self) -> usize {
         const STALE_HEARTBEAT_MS: u64 = 60_000; // 60 s
         pub const STALE_QUEUED_MS: u64 = 5 * 60 * 1000; // 5 min
-        const STALE_QUEUE_MS: u64 = STALE_QUEUED_MS;
         let now = now_ms();
         let dir = self.state.tasks();
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -584,7 +583,7 @@ impl TaskRegistry {
                     {
                         continue;
                     }
-                    if now.saturating_sub(rec.created_at) < STALE_QUEUE_MS {
+                    if now.saturating_sub(rec.created_at) < STALE_QUEUED_MS {
                         continue;
                     }
                     rec.status = TaskStatus::Cancelled;

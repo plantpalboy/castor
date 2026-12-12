@@ -17,7 +17,7 @@ echo "[kill_all_tasks:wsl] 1. Notifying local status coordinator..."
 # This host's scope-stamped port file (written by this OS's status server),
 # then the legacy unscoped file, then the configured default port.
 NOTIFIED=0
-for port_file in "$STATE_DIR"/ports/status.*.port "$STATE_DIR"/ports/status.port; do
+for port_file in "$STATE_DIR"/ports/status.*.port; do
   [ -f "$port_file" ] || continue
   PORT=$(tr -dc '0-9' < "$port_file" 2>/dev/null)
   [ -n "$PORT" ] || continue

@@ -4,11 +4,9 @@
 
 use std::path::Path;
 
-use super::{Audience, all_contracts};
-
-/// The v1 module paths that no longer exist in v2.0.0. No contract body may
-/// cite them.
-pub const DELETED_V1_PATHS: [&str; 4] = ["src/proxy", "src/evals", "src/evo", "src/pruner"];
+use super::Audience;
+#[cfg(test)]
+use super::all_contracts;
 
 /// Filter the registry by audience.
 pub fn filter(
@@ -185,7 +183,6 @@ impl DriftReport {
 /// Run the drift gate:
 /// - `CLAUDE.md` and `GEMINI.md` must both equal `cloud::LEAD_ARCHITECT_PROTOCOL`
 ///   byte-for-byte (relative to the crate root).
-/// - No contract body may cite a deleted v1 module path.
 pub fn run_check(repo_root: &Path) -> DriftReport {
     let mut report = DriftReport::default();
     let claude = repo_root.join("CLAUDE.md");
@@ -206,16 +203,6 @@ pub fn run_check(repo_root: &Path) -> DriftReport {
         }
     }
 
-    for e in all_contracts() {
-        for path in DELETED_V1_PATHS {
-            if e.body.contains(path) {
-                report.failures.push(format!(
-                    "contract '{}' cites deleted v1 path '{path}'",
-                    e.id
-                ));
-            }
-        }
-    }
     report
 }
 
@@ -266,19 +253,13 @@ mod tests {
     }
 
     #[test]
-    fn agents_md_has_no_stale_defaults_and_no_v1_paths() {
+    fn agents_md_has_no_stale_defaults() {
         let text =
             std::fs::read_to_string(repo_root().join("AGENTS.md")).expect("AGENTS.md unreadable");
         assert!(
             !text.contains("local-token"),
             "AGENTS.md carries the stale `local-token` API-key default"
         );
-        for path in DELETED_V1_PATHS {
-            assert!(
-                !text.contains(path),
-                "AGENTS.md cites deleted v1 path '{path}'"
-            );
-        }
     }
 
     #[test]

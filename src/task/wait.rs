@@ -75,7 +75,7 @@ impl StatusServer {
 
     fn try_acquire_lock_result(&self) -> std::io::Result<AcquireResult> {
         let ttl = 30_000; // 30 s TTL; liveness-checked against active holder pid.
-        self.inner.locks.acquire_live("status", ttl)
+        self.inner.locks.acquire("status", ttl)
     }
 
     /// Acquire the singleton lock, retrying up to `retries` times with `delay_ms`
@@ -547,19 +547,10 @@ pub fn status_port_file(state: &StateDir) -> std::path::PathBuf {
 }
 
 /// Read the active status port recorded by a running status server, falling back
-/// to `default_port` if absent or invalid. Reads this host's scope-stamped
-/// file first; falls back to the legacy unscoped `status.port` (written by
-/// older binaries, or by the other OS sharing the state dir) only when it is
-/// reachable — a port recorded by the *other* OS is useless here, and the
-/// caller's probes will simply find nothing and spawn a local server.
+/// to `default_port` if absent or invalid. Reads this host's scope-stamped port
+/// file only.
 pub fn active_status_port(state: &StateDir, default_port: u16) -> u16 {
-    if let Some(port) = std::fs::read_to_string(status_port_file(state))
-        .ok()
-        .and_then(|s| s.trim().parse::<u16>().ok())
-    {
-        return port;
-    }
-    std::fs::read_to_string(state.ports().join("status.port"))
+    std::fs::read_to_string(status_port_file(state))
         .ok()
         .and_then(|s| s.trim().parse::<u16>().ok())
         .unwrap_or(default_port)
@@ -592,7 +583,6 @@ pub async fn ensure_status_server(state: &StateDir, port: u16) {
     let mut active_port = recorded_port;
     let mut already_up = probe_status_port_for_state(state, recorded_port).await;
     if !already_up && recorded_port != port {
-        let _ = std::fs::remove_file(state.ports().join("status.port"));
         let _ = std::fs::remove_file(status_port_file(state));
         if probe_status_port_for_state(state, port).await {
             active_port = port;
@@ -1151,8 +1141,7 @@ mod tests {
     #[tokio::test]
     async fn status_port_file_is_scope_stamped_and_isolated() {
         // Two state dirs on one host: each records its own scope-stamped
-        // port file; the stamped name carries the host scope token and the
-        // legacy unscoped file is only a fallback read.
+        // port file; the stamped name carries the host scope token.
         let (state, _guard) = tmp_state();
         let file = status_port_file(&state);
         let name = file.file_name().unwrap().to_string_lossy().into_owned();
@@ -1166,12 +1155,6 @@ mod tests {
         std::fs::create_dir_all(state.ports()).unwrap();
         std::fs::write(&file, "4321").unwrap();
         assert_eq!(active_status_port(&state, 18021), 4321);
-
-        // The legacy unscoped file is a fallback only when the stamped one
-        // is absent.
-        std::fs::remove_file(&file).unwrap();
-        std::fs::write(state.ports().join("status.port"), "5555").unwrap();
-        assert_eq!(active_status_port(&state, 18021), 5555);
     }
 
     #[tokio::test]
@@ -1419,7 +1402,7 @@ mod tests {
 
         // Spawn server on the blocked port. The server should hit AddrInUse on blocked_port
         // and fall back to one of candidate ports [port, 18023, 18024, 18025, 0],
-        // then write the bound port to <state>/ports/status.port.
+        // then write the bound port to the scope-stamped port file.
         let server_clone = server.clone();
         tokio::spawn(async move {
             let _ = server_clone.serve(blocked_port).await;
@@ -1438,7 +1421,7 @@ mod tests {
 
         assert_ne!(
             active_port, 0,
-            "status server must bind to fallback port and write status.port"
+            "status server must bind to fallback port and write the scope-stamped port file"
         );
         assert_ne!(
             active_port, blocked_port,
@@ -1631,17 +1614,18 @@ mod tests {
         let live_addr = StatusServer::new(&state).serve_ephemeral().await.unwrap();
         let live_port = live_addr.port();
 
-        // Write a stale port into <state>/ports/status.port pointing at an unreachable port.
+        // Write a stale port into this host's scope-stamped port file, pointing
+        // at an unreachable port.
         let unused = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let stale_port = unused.local_addr().unwrap().port();
         drop(unused);
-        let port_file = state.ports().join("status.port");
+        let port_file = status_port_file(&state);
         std::fs::write(&port_file, stale_port.to_string()).unwrap();
 
         ensure_status_server(&state, live_port).await;
         assert!(
             !port_file.exists(),
-            "stale status.port must be removed when configured default port is live"
+            "stale port file must be removed when configured default port is live"
         );
     }
 

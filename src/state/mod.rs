@@ -201,13 +201,6 @@ impl Locks {
         self.acquire_with(name, ttl_ms)
     }
 
-    /// Alias of [`Locks::acquire`]: dead-pid reaping is now the default for
-    /// every lockfile, so the historic `acquire_live` variant used by
-    /// long-lived singleton daemons (`status`) no longer differs.
-    pub fn acquire_live(&self, name: &str, ttl_ms: u64) -> io::Result<AcquireResult> {
-        self.acquire_with(name, ttl_ms)
-    }
-
     fn acquire_with(&self, name: &str, ttl_ms: u64) -> io::Result<AcquireResult> {
         fs::create_dir_all(&self.dir)?;
         let path = self.path(name);
@@ -326,7 +319,7 @@ impl Locks {
 
     /// Refresh the `held_at` timestamp of lock `name` if owned by this
     /// process, keeping a long-lived daemon's lock fresh (never stale) so
-    /// other instances' `acquire_live`/`acquire` never reclaim it while the
+    /// other instances' `acquire` never reclaim it while the
     /// holder is alive. Returns `Ok(true)` when refreshed, or `Ok(false)` if
     /// the lock is absent or currently owned by another pid.
     pub fn refresh(&self, name: &str, ttl_ms: u64) -> io::Result<bool> {
@@ -617,7 +610,7 @@ mod tests {
     }
 
     #[test]
-    fn acquire_live_reclaims_dead_pid_within_ttl() {
+    fn acquire_reclaims_dead_pid_within_ttl() {
         let (dir, _guard) = tmp_dir();
         let locks = Locks::new(&dir);
         #[cfg(unix)]
@@ -633,7 +626,7 @@ mod tests {
         let now = now_millis();
         write_lock_file(&locks.path("live_dead"), dead_pid, now, 60_000).unwrap();
         assert_eq!(
-            locks.acquire_live("live_dead", 60_000).unwrap(),
+            locks.acquire("live_dead", 60_000).unwrap(),
             AcquireResult::Acquired
         );
         let info = read_lock(&locks.path("live_dead")).unwrap().unwrap();
@@ -641,15 +634,15 @@ mod tests {
     }
 
     #[test]
-    fn acquire_live_respects_live_pid_within_ttl() {
+    fn acquire_respects_live_pid_within_ttl() {
         let (dir, _guard) = tmp_dir();
         let locks = Locks::new(&dir);
         assert_eq!(
-            locks.acquire_live("live_alive", 60_000).unwrap(),
+            locks.acquire("live_alive", 60_000).unwrap(),
             AcquireResult::Acquired
         );
         assert_eq!(
-            locks.acquire_live("live_alive", 60_000).unwrap(),
+            locks.acquire("live_alive", 60_000).unwrap(),
             AcquireResult::HeldBy {
                 pid: std::process::id()
             }
@@ -657,7 +650,7 @@ mod tests {
     }
 
     #[test]
-    fn acquire_live_concurrent_contention_single_winner() {
+    fn acquire_concurrent_contention_single_winner() {
         let (dir, _guard) = tmp_dir();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
         let mut handles = Vec::new();
@@ -667,7 +660,7 @@ mod tests {
             handles.push(std::thread::spawn(move || {
                 let locks = Locks::new(&d);
                 b.wait();
-                locks.acquire_live("race_live", 60_000).unwrap()
+                locks.acquire("race_live", 60_000).unwrap()
             }));
         }
         let outcomes: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
@@ -680,7 +673,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn acquire_live_reclaims_unreaped_linux_zombie() {
+    fn acquire_reclaims_unreaped_linux_zombie() {
         let (dir, _guard) = tmp_dir();
         let locks = Locks::new(&dir);
         let mut child = std::process::Command::new("true").spawn().unwrap();
@@ -710,7 +703,7 @@ mod tests {
         let now = now_millis();
         write_lock_file(&locks.path("zombie_live"), zombie_pid, now, 60_000).unwrap();
         assert_eq!(
-            locks.acquire_live("zombie_live", 60_000).unwrap(),
+            locks.acquire("zombie_live", 60_000).unwrap(),
             AcquireResult::Acquired
         );
         let _ = child.wait();
