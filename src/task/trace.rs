@@ -19,7 +19,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::state::StateDir;
-use crate::platform::pid_alive;
 
 /// Embedded single-file workbench frontend (compiled directly into the binary).
 /// The `__CASTOR_VERSION__` token is substituted with the live `CARGO_PKG_VERSION`
@@ -157,12 +156,30 @@ fn default_headers() -> HeaderMap {
 /// `executing` *without* a pid is the in-flight race between the registry
 /// write and the worker spawn, so it is treated as alive to avoid flapping a
 /// healthy task to `orphaned` for a poll cycle.
-fn is_orphaned(status: &str, pid: Option<u32>) -> bool {
+///
+/// `pid_scope` is the namespace that minted `pid`. State dirs are shared
+/// across an OS boundary (a WSL distro's `~/.castor` symlinked to
+/// `/mnt/c/Users/<user>/.castor`), so a Linux reader can see a Windows worker's
+/// pid — which no Linux process owns. Probing it would report a healthy worker
+/// as dead, so a foreign-scope pid is never probed; its heartbeat decides
+/// instead (the worker refreshes it every few seconds).
+fn is_orphaned(status: &str, pid: Option<u32>, pid_scope: Option<&str>, heartbeat: u64) -> bool {
     if status != "executing" {
         return false;
     }
-    matches!(pid, Some(p) if !pid_alive(p))
+    let Some(p) = pid else {
+        return false;
+    };
+    if crate::platform::pid_scope_is_local(pid_scope) {
+        return !crate::platform::pid_alive(p);
+    }
+    crate::platform::now_epoch_ms().saturating_sub(heartbeat) >= STALE_HEARTBEAT_MS
 }
+
+/// A cross-namespace task whose heartbeat has not moved for this long is
+/// treated as dead. Matches the boot reaper's grace in
+/// [`crate::task::registry`] so display and durable reconciliation agree.
+const STALE_HEARTBEAT_MS: u64 = 60_000;
 
 #[derive(Debug, Clone)]
 struct CachedTaskRecord {
@@ -171,6 +188,10 @@ struct CachedTaskRecord {
     created_at: u64,
     raw_status: String,
     pid: Option<u32>,
+    /// Namespace of `pid` (see `is_orphaned`); `None` on legacy records.
+    pid_scope: Option<String>,
+    /// Epoch ms of the worker's last heartbeat.
+    heartbeat: u64,
     summary: TaskSummary,
 }
 
@@ -270,6 +291,11 @@ pub fn read_recent_tasks(state: &StateDir, limit: usize) -> (Vec<TaskSummary>, u
             .unwrap_or(file_stem);
 
         let pid = val.get("pid").and_then(|v| v.as_u64()).map(|p| p as u32);
+        let pid_scope = val
+            .get("pid_scope")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let heartbeat = val.get("heartbeat").and_then(|v| v.as_u64()).unwrap_or(0);
         let raw_status = val
             .get("status")
             .and_then(|v| v.as_str())
@@ -323,6 +349,8 @@ pub fn read_recent_tasks(state: &StateDir, limit: usize) -> (Vec<TaskSummary>, u
                 created_at,
                 raw_status,
                 pid,
+                pid_scope,
+                heartbeat,
                 summary,
             },
         );
@@ -355,7 +383,12 @@ pub fn read_recent_tasks(state: &StateDir, limit: usize) -> (Vec<TaskSummary>, u
             .records
             .get(&state.tasks().join(format!("{}.json", s.id)))
         {
-            if is_orphaned(&cached.raw_status, cached.pid) {
+            if is_orphaned(
+                &cached.raw_status,
+                cached.pid,
+                cached.pid_scope.as_deref(),
+                cached.heartbeat,
+            ) {
                 summary.status = "orphaned".to_string();
             } else {
                 summary.status = cached.raw_status.clone();
@@ -409,6 +442,34 @@ pub fn parse_task_trace(state: &StateDir, task_id: &str) -> Option<TaskTraceResp
     let task_path = find_task_file(state, task_id)?;
     let raw_task = fs::read_to_string(&task_path).ok()?;
     let task_val: Value = serde_json::from_str(&raw_task).ok()?;
+
+    // The inspector must agree with the sidebar: apply the same orphan
+    // projection `read_recent_tasks` uses. The durable record stays visible
+    // under `raw_status`, so the projection never hides what is on disk.
+    let mut task_val = task_val;
+    let raw_status = task_val
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let pid = task_val
+        .get("pid")
+        .and_then(|v| v.as_u64())
+        .map(|p| p as u32);
+    let pid_scope = task_val
+        .get("pid_scope")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let heartbeat = task_val
+        .get("heartbeat")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if is_orphaned(&raw_status, pid, pid_scope.as_deref(), heartbeat)
+        && let Some(obj) = task_val.as_object_mut()
+    {
+        obj.insert("raw_status".into(), Value::String(raw_status));
+        obj.insert("status".into(), Value::String("orphaned".into()));
+    }
 
     let session_id = task_val
         .get("session_id")
@@ -621,6 +682,11 @@ async fn poll_handler(
                     let raw = fs::read_to_string(&p).ok()?;
                     let val: Value = serde_json::from_str(&raw).ok()?;
                     let pid = val.get("pid").and_then(|v| v.as_u64()).map(|p| p as u32);
+                    let pid_scope = val
+                        .get("pid_scope")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    let heartbeat = val.get("heartbeat").and_then(|v| v.as_u64()).unwrap_or(0);
                     let raw_status = val
                         .get("status")
                         .and_then(|v| v.as_str())
@@ -634,7 +700,7 @@ async fn poll_handler(
                             .to_string(),
                         // Same orphan reconciliation as `read_recent_tasks`: a
                         // dead worker pid must never display as a ghost LIVE.
-                        status: if is_orphaned(&raw_status, pid) {
+                        status: if is_orphaned(&raw_status, pid, pid_scope.as_deref(), heartbeat) {
                             "orphaned".to_string()
                         } else {
                             raw_status
@@ -1006,7 +1072,7 @@ mod tests {
 
         let pid = dead_pid();
         assert!(
-            !pid_alive(pid),
+            !crate::platform::pid_alive(pid),
             "test precondition: reaped pid must be dead"
         );
 
@@ -1106,10 +1172,7 @@ mod tests {
     /// status the UI's `isLiveStatus` excludes), not a stale `queued`/`executing`.
     #[test]
     fn test_read_recent_tasks_reflects_late_cancel_not_stale_queued() {
-        let root = std::env::temp_dir().join(format!(
-            "castor_trace_cancel_{}",
-            std::process::id()
-        ));
+        let root = std::env::temp_dir().join(format!("castor_trace_cancel_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let state = StateDir::new(&root);
 
@@ -1137,17 +1200,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Cross-namespace guard: a pid minted by another OS (a Windows worker seen
+    /// by a WSL status server over the same state dir) is not probeable here —
+    /// `pid_alive` reports "dead" for a healthy process. The heartbeat decides,
+    /// with the same 60 s grace the boot reaper uses.
+    #[test]
+    fn test_is_orphaned_trusts_heartbeat_for_foreign_pid_namespace() {
+        use crate::platform::now_epoch_ms;
+        let dead = 999_999;
+        let now = now_epoch_ms();
+        let foreign = Some("some_other_os:test");
+
+        assert!(
+            !is_orphaned("executing", Some(dead), foreign, now),
+            "a foreign-namespace pid with a fresh heartbeat must never be orphaned"
+        );
+        assert!(
+            is_orphaned("executing", Some(dead), foreign, now - 61_000),
+            "a foreign-namespace pid whose heartbeat went stale is a ghost"
+        );
+        // A local pid is still probed directly, heartbeat or not.
+        assert!(
+            is_orphaned("executing", Some(dead), None, now),
+            "a dead local pid is orphaned immediately"
+        );
+    }
+
     /// An `executing` task with a *live* pid (this process) must NOT be flagged
-    /// as orphaned — the liveness probe is conservative about false positives.
+    /// as orphaned - the liveness probe is conservative about false positives.
     #[test]
     fn test_is_orphaned_respects_live_pid() {
         let self_pid = std::process::id();
-        assert!(pid_alive(self_pid), "our own pid must be alive");
-        assert!(!is_orphaned("executing", Some(self_pid)));
+        assert!(
+            crate::platform::pid_alive(self_pid),
+            "our own pid must be alive"
+        );
+        assert!(!is_orphaned("executing", Some(self_pid), None, 0));
         // No pid yet (spawn race): never a false positive.
-        assert!(!is_orphaned("executing", None));
+        assert!(!is_orphaned("executing", None, None, 0));
         // Terminal statuses are never orphans.
-        assert!(!is_orphaned("completed", Some(999_999)));
+        assert!(!is_orphaned("completed", Some(999_999), None, 0));
     }
 
     /// `/api/context` returns the config's `max_context` when present and

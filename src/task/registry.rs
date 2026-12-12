@@ -84,6 +84,15 @@ pub struct TaskRecord {
     /// Worker pid while executing; `None` until the worker is spawned.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+    /// Pid namespace the `pid` belongs to (`platform::host_scope`). `None` on
+    /// records written before the stamp existed, which are assumed local.
+    ///
+    /// A reader whose own scope differs (a Windows worker's pid seen by a WSL
+    /// status server over the same state dir) must never call `pid_alive` on
+    /// it: the pid is simply absent from that namespace and a liveness probe
+    /// would report a healthy worker as dead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid_scope: Option<String>,
     /// Epoch ms of the last heartbeat.
     #[serde(default)]
     pub heartbeat: u64,
@@ -305,6 +314,7 @@ impl TaskRegistry {
             cwd: cwd_str,
             session_id: session_id_str,
             pid: None,
+            pid_scope: None,
             heartbeat: now,
             turns_budget: 0,
             created_at: now,
@@ -467,6 +477,11 @@ impl TaskRegistry {
             let Some(pid) = rec.pid else {
                 continue;
             };
+            // A pid from another OS/pid namespace (shared state dir read from
+            // WSL) is not probeable here; never declare it dead.
+            if !crate::platform::pid_scope_is_local(rec.pid_scope.as_deref()) {
+                continue;
+            }
             if pid_alive(pid) {
                 continue;
             }
@@ -559,7 +574,12 @@ impl TaskRegistry {
                     }
                 }
                 TaskStatus::Queued => {
+                    // A pid from another OS/pid namespace (shared state dir
+                    // read from WSL) is not probeable here; treat the record
+                    // like `reap_orphans` does and never let a foreign pid
+                    // keep (or falsely end) the task alive.
                     if let Some(p) = rec.pid
+                        && crate::platform::pid_scope_is_local(rec.pid_scope.as_deref())
                         && pid_alive(p)
                     {
                         continue;
@@ -610,8 +630,11 @@ impl TaskRegistry {
     /// terminal state first (its worker completed/failed while the cancel was
     /// in flight) keeps that state — the operator request simply no-ops.
     /// Only `NotFound` is an error.
-    pub async fn cancel(&self, id: &str, reason: Option<String>) -> Result<TaskRecord, RegistryError>
-    {
+    pub async fn cancel(
+        &self,
+        id: &str,
+        reason: Option<String>,
+    ) -> Result<TaskRecord, RegistryError> {
         let now = now_ms();
         let mut map = self.inner.tasks.lock().await;
         // Disk mirror first: the cancelling process is frequently a different
@@ -921,6 +944,50 @@ mod tests {
         assert_eq!(reg.get(&id).await.unwrap().status, TaskStatus::Executing);
     }
 
+    #[tokio::test]
+    async fn reap_orphans_disk_skips_pid_alive_for_foreign_scope_queued() {
+        // A queued task stamped with a FOREIGN-scope pid (shared Windows/WSL
+        // state dir): the reaper must never probe that pid with pid_alive —
+        // the probe is meaningless across namespaces. With an old created_at
+        // the record is cancelled on the normal stale-queue rule, and the
+        // foreign pid never influenced the decision either way.
+        let (state, _guard) = tmp_state();
+        let reg = TaskRegistry::new(&state);
+        let now = now_ms();
+        let old = now - 10 * 60_000; // past the 5-minute stale-queue threshold
+        let id = generate_task_id("sess_foreign_q", "p");
+        write_raw_task(
+            &state,
+            &id,
+            &TaskRecord {
+                id: id.clone(),
+                status: TaskStatus::Queued,
+                reason: None,
+                prompt: "p".into(),
+                cwd: "/tmp".into(),
+                session_id: "sess_foreign_q".into(),
+                // Pid 1 would read as ALIVE if probed locally; with the
+                // foreign scope it must not be probed at all, so the stale
+                // rule cancels the record.
+                pid: Some(1),
+                pid_scope: Some("foreign-os-scope".into()),
+                heartbeat: old,
+                turns_budget: 0,
+                created_at: old,
+                started_at: None,
+                ended_at: None,
+            },
+        );
+        assert_eq!(reg.reap_orphans_disk().await, 1);
+        let rec = reg.read_disk(&id);
+        match rec {
+            DiskRead::Ok(r) => {
+                assert_eq!(r.status, TaskStatus::Cancelled);
+            }
+            other => panic!("expected a reaped record, got {other:?}"),
+        }
+    }
+
     /// Write a raw task record straight to the disk mirror (bypassing the
     /// registry) so the boot reaper's input can carry arbitrary timestamps /
     /// pids that the live lifecycle would not permit.
@@ -957,6 +1024,7 @@ mod tests {
                 session_id: "a".into(),
                 pid: Some(dead),
                 heartbeat: old,
+                pid_scope: None,
                 turns_budget: 0,
                 created_at: old,
                 started_at: Some(old),
@@ -975,6 +1043,7 @@ mod tests {
                 session_id: "b".into(),
                 pid: None,
                 heartbeat: old,
+                pid_scope: None,
                 turns_budget: 0,
                 created_at: old,
                 started_at: None,
@@ -993,6 +1062,7 @@ mod tests {
                 session_id: "c".into(),
                 pid: None,
                 heartbeat: now,
+                pid_scope: None,
                 turns_budget: 0,
                 created_at: now,
                 started_at: None,
@@ -1011,6 +1081,7 @@ mod tests {
                 session_id: "d".into(),
                 pid: Some(std::process::id() as u32),
                 heartbeat: now,
+                pid_scope: None,
                 turns_budget: 0,
                 created_at: now,
                 started_at: Some(now),
@@ -1029,6 +1100,7 @@ mod tests {
                 session_id: "e".into(),
                 pid: Some(dead),
                 heartbeat: old,
+                pid_scope: None,
                 turns_budget: 0,
                 created_at: old,
                 started_at: Some(old),
@@ -1101,6 +1173,7 @@ mod tests {
                 session_id: "grace".into(),
                 pid: Some(dead),
                 heartbeat: now,
+                pid_scope: None,
                 turns_budget: 10,
                 created_at: now,
                 started_at: Some(now),
@@ -1127,6 +1200,7 @@ mod tests {
                 session_id: "grace".into(),
                 pid: Some(dead),
                 heartbeat: stale,
+                pid_scope: None,
                 turns_budget: 10,
                 created_at: stale,
                 started_at: Some(stale),
@@ -1191,6 +1265,7 @@ mod tests {
             gate.slot_path(0),
             serde_json::to_string(&Slot {
                 tenant: dead,
+                pid_scope: None,
                 task_id: "task_ghost_never_created".into(),
                 at: now,
             })
@@ -1203,6 +1278,7 @@ mod tests {
             gate.slot_path(1),
             serde_json::to_string(&Slot {
                 tenant: me,
+                pid_scope: None,
                 task_id: "task_live_owner".into(),
                 at: now,
             })
@@ -1219,10 +1295,7 @@ mod tests {
             !gate.slot_path(0).exists(),
             "dead-owner slot must be reclaimed"
         );
-        assert!(
-            gate.slot_path(1).exists(),
-            "live-owner slot must be kept"
-        );
+        assert!(gate.slot_path(1).exists(), "live-owner slot must be kept");
 
         // Idempotent: a second pass reaps nothing.
         assert_eq!(reg.reap_slots().await, 0);

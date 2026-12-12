@@ -46,6 +46,10 @@ const TASK_POLL_MS: u64 = 250;
 pub struct Slot {
     /// Owning tenant (process id).
     pub tenant: u32,
+    /// Pid namespace the tenant pid belongs to (`platform::host_scope`).
+    /// `None` on leases written before the stamp existed (assumed local).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid_scope: Option<String>,
     /// Task id bound to this slot.
     pub task_id: String,
     /// Epoch ms at which the slot was claimed.
@@ -194,10 +198,15 @@ impl TaskGate {
         let _ = fs::create_dir_all(&self.inner.slots_dir);
         let tenant = std::process::id() as u32;
 
-        match fs::OpenOptions::new().create_new(true).write(true).open(&path) {
+        match fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+        {
             Ok(_f) => {
                 let slot = Slot {
                     tenant,
+                    pid_scope: Some(crate::platform::host_scope().to_string()),
                     task_id: task_id.to_string(),
                     at: now_ms(),
                 };
@@ -225,15 +234,25 @@ impl TaskGate {
         let existing = read_slot(&path);
         match &existing {
             None if fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) => return None,
+            // A lease whose owner pid lives in another OS/pid namespace (a WSL
+            // status server looking at a Windows worker's lease over a shared
+            // state dir) cannot be probed here; treat it as alive so a live
+            // worker is never double-booked onto the same GPU.
+            Some(s) if !crate::platform::pid_scope_is_local(s.pid_scope.as_deref()) => return None,
             Some(s) if pid_alive(s.tenant) => return None,
             _ => {
                 let _ = fs::remove_file(&path);
             }
         }
-        match fs::OpenOptions::new().create_new(true).write(true).open(&path) {
+        match fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+        {
             Ok(_f) => {
                 let slot = Slot {
                     tenant,
+                    pid_scope: Some(crate::platform::host_scope().to_string()),
                     task_id: task_id.to_string(),
                     at: now_ms(),
                 };
@@ -271,6 +290,7 @@ impl TaskGate {
                 continue;
             }
             if let Some(slot) = read_slot(&path)
+                && crate::platform::pid_scope_is_local(slot.pid_scope.as_deref())
                 && !pid_alive(slot.tenant)
                 && fs::remove_file(&path).is_ok()
             {
@@ -363,7 +383,8 @@ impl SlotGuard {
         // unlinking it would steal that live slot.
         if let Some(cur) = read_slot(&self.path)
             && (cur.tenant != me || cur.task_id != self.slot.task_id)
-            && pid_alive(cur.tenant)
+            && (!crate::platform::pid_scope_is_local(cur.pid_scope.as_deref())
+                || pid_alive(cur.tenant))
         {
             return;
         }
@@ -374,7 +395,12 @@ impl SlotGuard {
         // abort on their own task-record poll (the authoritative cancel
         // detector); this wake only advances the FIFO head.
         let woken = {
-            let mut w = self.gate.inner.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            let mut w = self
+                .gate
+                .inner
+                .waiters
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(&head) = w.queue.front() {
                 w.queue.pop_front();
                 w.channels.remove(&head)
@@ -468,6 +494,7 @@ mod tests {
             gate.slot_path(0),
             serde_json::to_string(&Slot {
                 tenant: dead,
+                pid_scope: None,
                 task_id: "ghost".into(),
                 at: now_ms(),
             })
@@ -496,6 +523,7 @@ mod tests {
             session_id: "s".into(),
             pid: None,
             heartbeat: now_ms(),
+            pid_scope: None,
             turns_budget: 10,
             created_at: now_ms(),
             started_at: None,
@@ -548,6 +576,7 @@ mod tests {
         // (the holder's guard is now stale, as after a crash-and-restart).
         let foreign = Slot {
             tenant: std::process::id() as u32,
+            pid_scope: Some(crate::platform::host_scope().to_string()),
             task_id: "worker-B".into(),
             at: now_ms(),
         };

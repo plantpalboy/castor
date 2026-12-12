@@ -158,7 +158,9 @@ impl StatusServer {
             })
         };
 
-        let candidate_ports = [port, 18023, 18024, 18025, 0];
+        // One ordered, deduplicated candidate list shared with the bring-up
+        // probes and the wait CLI, so every site considers the same ports.
+        let candidate_ports = status_port_candidates(port);
         let mut bound_listener = None;
         for &p in &candidate_ports {
             if p != 0
@@ -202,11 +204,19 @@ impl StatusServer {
         let bound_port = bound_addr.port();
         eprintln!("[castor-status] listening on {bound_addr}");
 
-        // Record active port atomically into <state>/ports/status.port.
+        // Record active port atomically into the scope-stamped port file:
+        // a Windows server and a WSL server sharing one state dir must never
+        // clobber or delete each other's record (each OS loopback is a
+        // separate address space, so each keeps its own).
         let ports_dir = self.inner.registry.state_dir().ports();
         let _ = std::fs::create_dir_all(&ports_dir);
-        let port_file = ports_dir.join("status.port");
-        let tmp_port_file = ports_dir.join(format!(".status.port.tmp.{}", std::process::id()));
+        let port_file = status_port_file(self.inner.registry.state_dir());
+
+        let tmp_port_file = ports_dir.join(format!(
+            ".{}.port.tmp.{}",
+            status_port_file_name(),
+            std::process::id()
+        ));
         if std::fs::write(&tmp_port_file, bound_port.to_string()).is_ok() {
             if std::fs::rename(&tmp_port_file, &port_file).is_err() {
                 let _ = std::fs::remove_file(&tmp_port_file);
@@ -413,7 +423,11 @@ async fn cancel_all_handler(State(server): State<StatusServer>) -> Response {
     let mut cancelled: Vec<String> = Vec::new();
     for t in tasks {
         if !t.status.is_terminal() {
-            if let Some(pid) = t.pid {
+            // Never signal a foreign-scope pid (shared Windows/WSL state
+            // dir): the recorded pid names a process in another namespace.
+            if let Some(pid) = t.pid
+                && crate::platform::pid_scope_is_local(t.pid_scope.as_deref())
+            {
                 crate::platform::kill_process_tree(pid);
             }
             // Idempotent cancel: never errors on a task whose worker reached
@@ -496,11 +510,56 @@ fn elapsed_seconds(rec: &TaskRecord, now: u64) -> u64 {
 // Spawn helper (used by the `mcp` subcommand)
 // ---------------------------------------------------------------------------
 
+/// The canonical fallback status port (matches `config.ports.status`'s
+/// built-in default): the first candidate when no config override applies.
+pub const DEFAULT_STATUS_PORT: u16 = 18021;
+
+/// Ordered, deduplicated status-server port candidates: the configured (or
+/// given) port first, then the canonical fallback and the documented
+/// alternates, then `0` (ephemeral). Shared by [`StatusServer::serve`], the
+/// bring-up probes, and the wait CLI so every site considers the same ports.
+pub fn status_port_candidates(preferred: u16) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    for p in [preferred, DEFAULT_STATUS_PORT, 18023, 18024, 18025] {
+        if p != 0 && !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out.push(0);
+    out
+}
+
+/// Scope-stamped port-file name: `status.<scope-token>.port`. The token
+/// replaces path/host separators so the file name stays portable across the
+/// Windows/WSL boundary (`windows`, `linux-<boot-id-prefix>`, …).
+pub fn status_port_file_name() -> String {
+    let scope = crate::platform::host_scope();
+    let token: String = scope
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+        .collect();
+    format!("status.{token}.port")
+}
+
+/// The scope-stamped port file for this host's status server.
+pub fn status_port_file(state: &StateDir) -> std::path::PathBuf {
+    state.ports().join(status_port_file_name())
+}
+
 /// Read the active status port recorded by a running status server, falling back
-/// to `default_port` if absent or invalid.
+/// to `default_port` if absent or invalid. Reads this host's scope-stamped
+/// file first; falls back to the legacy unscoped `status.port` (written by
+/// older binaries, or by the other OS sharing the state dir) only when it is
+/// reachable — a port recorded by the *other* OS is useless here, and the
+/// caller's probes will simply find nothing and spawn a local server.
 pub fn active_status_port(state: &StateDir, default_port: u16) -> u16 {
-    let port_file = state.ports().join("status.port");
-    std::fs::read_to_string(&port_file)
+    if let Some(port) = std::fs::read_to_string(status_port_file(state))
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+    {
+        return port;
+    }
+    std::fs::read_to_string(state.ports().join("status.port"))
         .ok()
         .and_then(|s| s.trim().parse::<u16>().ok())
         .unwrap_or(default_port)
@@ -534,6 +593,7 @@ pub async fn ensure_status_server(state: &StateDir, port: u16) {
     let mut already_up = probe_status_port_for_state(state, recorded_port).await;
     if !already_up && recorded_port != port {
         let _ = std::fs::remove_file(state.ports().join("status.port"));
+        let _ = std::fs::remove_file(status_port_file(state));
         if probe_status_port_for_state(state, port).await {
             active_port = port;
             already_up = true;
@@ -864,11 +924,20 @@ pub async fn run_wait_cli(
         _ => {}
     }
 
-    let port = override_port.unwrap_or_else(|| active_status_port(state, 18021));
+    let port = override_port.unwrap_or_else(|| active_status_port(state, DEFAULT_STATUS_PORT));
 
-    let candidate_urls = vec![format!(
-        "http://127.0.0.1:{port}/task/{task_id}/wait?timeout_s={timeout_s}"
-    )];
+    // Every candidate port that could host this state dir's status server,
+    // in the same order the server itself binds them: a server that fell
+    // back off the configured port is still found.
+    let mut candidate_urls = Vec::new();
+    for p in status_port_candidates(port) {
+        if p == 0 {
+            continue;
+        }
+        candidate_urls.push(format!(
+            "http://127.0.0.1:{p}/task/{task_id}/wait?timeout_s={timeout_s}"
+        ));
+    }
 
     let http_client = reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_s.saturating_add(5)))
@@ -972,7 +1041,10 @@ mod tests {
 
         // Seed two active tasks and one already-terminal task.
         let id_q = reg.create("queued dispatch", "/tmp", "sq").await.unwrap();
-        let id_e = reg.create("executing dispatch", "/tmp", "se").await.unwrap();
+        let id_e = reg
+            .create("executing dispatch", "/tmp", "se")
+            .await
+            .unwrap();
         let _ = reg
             .transition(&id_e, TaskStatus::Executing, None)
             .await
@@ -986,10 +1058,16 @@ mod tests {
         let (status, body) = http_post(&addr, "/tasks/cancel_all").await;
         assert_eq!(status, 200);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(v["cancelled"], 2, "both active tasks must be cancelled: {body}");
+        assert_eq!(
+            v["cancelled"], 2,
+            "both active tasks must be cancelled: {body}"
+        );
         let ids: Vec<String> = serde_json::from_value(v["task_ids"].clone()).unwrap();
         assert!(ids.contains(&id_q) && ids.contains(&id_e), "ids: {ids:?}");
-        assert!(!ids.contains(&id_d), "terminal task must not be listed: {ids:?}");
+        assert!(
+            !ids.contains(&id_d),
+            "terminal task must not be listed: {ids:?}"
+        );
 
         // Both records are now cancelled on disk.
         let q = reg.read_disk(&id_q);
@@ -1013,6 +1091,87 @@ mod tests {
         let v2: serde_json::Value = serde_json::from_str(&body2).unwrap();
         assert_eq!(v2["cancelled"], 0);
         assert_eq!(v2["task_ids"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancel_all_never_signals_a_foreign_scope_pid() {
+        // A task whose worker pid belongs to a foreign OS/pid namespace
+        // (shared Windows/WSL state dir): the endpoint must cancel the
+        // record but NEVER kill_process_tree the pid — pid 1 would be
+        // signalled by a scope-blind build (on Windows taskkill /F /T /PID 1
+        // fails harmlessly, on Unix kill(-1) would be catastrophic; the
+        // assertion below is on the record + the absence of any kill path).
+        let (state, _guard) = tmp_state();
+        let server = StatusServer::new(&state);
+        let reg = server.inner.registry.clone();
+        let addr = server.serve_ephemeral().await.unwrap();
+
+        let id = reg.create("foreign worker", "/tmp", "sf").await.unwrap();
+        let _ = reg
+            .transition(&id, TaskStatus::Executing, None)
+            .await
+            .unwrap();
+        let _ = reg
+            .update(&id, |r| {
+                r.pid = Some(1);
+                r.pid_scope = Some("foreign-os-scope".into());
+            })
+            .await
+            .unwrap();
+
+        let (status, body) = http_post(&addr, "/tasks/cancel_all").await;
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["cancelled"], 1);
+        match reg.read_disk(&id) {
+            crate::task::registry::DiskRead::Ok(rec) => {
+                assert_eq!(rec.status, TaskStatus::Cancelled);
+            }
+            other => panic!("record must be cancelled on disk: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn status_port_candidates_are_deduped_and_ordered() {
+        // The configured port leads; duplicates collapse; ephemeral 0 last.
+        let c = status_port_candidates(18021);
+        assert_eq!(c.first(), Some(&18021));
+        assert_eq!(c.last(), Some(&0));
+        let mut seen = std::collections::HashSet::new();
+        for p in &c {
+            assert!(seen.insert(*p), "duplicate candidate {p}");
+        }
+        assert!(c.contains(&18023) && c.contains(&18024) && c.contains(&18025));
+        // A custom port is honored and does not duplicate the default.
+        let c2 = status_port_candidates(19099);
+        assert_eq!(c2.first(), Some(&19099));
+        assert!(!c2.contains(&19099) || c2.iter().filter(|&&p| p == 19099).count() == 1);
+    }
+
+    #[tokio::test]
+    async fn status_port_file_is_scope_stamped_and_isolated() {
+        // Two state dirs on one host: each records its own scope-stamped
+        // port file; the stamped name carries the host scope token and the
+        // legacy unscoped file is only a fallback read.
+        let (state, _guard) = tmp_state();
+        let file = status_port_file(&state);
+        let name = file.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("status."), "{name}");
+        assert!(name.ends_with(".port"), "{name}");
+        assert!(
+            name.contains(crate::platform::host_scope().split(':').next().unwrap()),
+            "port file must carry the host scope token: {name}"
+        );
+
+        std::fs::create_dir_all(state.ports()).unwrap();
+        std::fs::write(&file, "4321").unwrap();
+        assert_eq!(active_status_port(&state, 18021), 4321);
+
+        // The legacy unscoped file is a fallback only when the stamped one
+        // is absent.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(state.ports().join("status.port"), "5555").unwrap();
+        assert_eq!(active_status_port(&state, 18021), 5555);
     }
 
     #[tokio::test]
