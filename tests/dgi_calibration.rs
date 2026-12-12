@@ -19,8 +19,8 @@
 
 use std::time::{Duration, Instant};
 
-use castor::mcp::dgi::{evaluate_configured_model_probe_with_metrics, DgiVerdict};
-use serde_json::{json, Value};
+use castor::mcp::dgi::{DgiVerdict, evaluate_configured_model_probe_with_metrics};
+use serde_json::{Value, json};
 
 /// Margin sweep thresholds (reject iff `delta_z > threshold`).
 const SWEEP: &[f64] = &[
@@ -58,10 +58,10 @@ fn repo_root() -> std::path::PathBuf {
 }
 
 fn load_examples(path: &std::path::Path) -> Vec<Example> {
-    let raw = std::fs::read_to_string(path)
-        .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    let val: Value = serde_json::from_str(&raw)
-        .unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
+    let raw =
+        std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let val: Value =
+        serde_json::from_str(&raw).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
     val["examples"]
         .as_array()
         .unwrap_or_else(|| panic!("{}: missing examples array", path.display()))
@@ -76,10 +76,10 @@ fn load_examples(path: &std::path::Path) -> Vec<Example> {
 }
 
 fn load_anchors(path: &std::path::Path) -> Vec<Example> {
-    let raw = std::fs::read_to_string(path)
-        .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    let val: Value = serde_json::from_str(&raw)
-        .unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
+    let raw =
+        std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let val: Value =
+        serde_json::from_str(&raw).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
     let obj = val["anchors"]
         .as_object()
         .unwrap_or_else(|| panic!("{}: missing anchors object", path.display()));
@@ -125,7 +125,12 @@ struct Confusion {
 }
 
 fn confusion(records: &[&ProbeRecord], threshold: f64) -> Confusion {
-    let mut c = Confusion { tp: 0, fp: 0, tn: 0, fn_: 0 };
+    let mut c = Confusion {
+        tp: 0,
+        fp: 0,
+        tn: 0,
+        fn_: 0,
+    };
     for r in records {
         let predicted_reject = verdict_at(r.margin, threshold) == "REJECT";
         match (r.ground_truth == "OVERLOADED", predicted_reject) {
@@ -250,25 +255,40 @@ fn sha256_hex(input: &str) -> String {
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
         }
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let t2 = s0.wrapping_add(maj);
-            hh = g; g = f; f = e;
+            hh = g;
+            g = f;
+            f = e;
             e = d.wrapping_add(t1);
-            d = c; c = b; b = a;
+            d = c;
+            c = b;
+            b = a;
             a = t1.wrapping_add(t2);
         }
-        h[0] = h[0].wrapping_add(a); h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c); h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e); h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g); h[7] = h[7].wrapping_add(hh);
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
     }
     h.iter().map(|x| format!("{x:08x}")).collect()
 }
@@ -364,7 +384,10 @@ async fn live_dgi_calibration_sweep() {
         .build()
         .expect("reqwest client");
 
-    println!("probing calibration_balanced ({} prompts)...", calibration.len());
+    println!(
+        "probing calibration_balanced ({} prompts)...",
+        calibration.len()
+    );
     let cal_records = probe_split(&cfg, &http, &calibration, "calibration_balanced").await;
     println!("probing field_eval ({} prompts)...", field.len());
     let fld_records = probe_split(&cfg, &http, &field, "field_eval").await;
@@ -400,7 +423,11 @@ async fn live_dgi_calibration_sweep() {
         if !ok {
             println!(
                 "  MISS {}: gt={} expected={} verdict={} margin={:.3}",
-                r.id, r.ground_truth, expected_verdict(&r.ground_truth), r.verdict_at_default, r.margin
+                r.id,
+                r.ground_truth,
+                expected_verdict(&r.ground_truth),
+                r.verdict_at_default,
+                r.margin
             );
         }
     }
@@ -408,7 +435,12 @@ async fn live_dgi_calibration_sweep() {
     // --- Summary table + report ----------------------------------------------
     let summary_table: Vec<Value> = SWEEP
         .iter()
-        .flat_map(|&t| [sweep_row("calibration_balanced", &cal_refs, t), sweep_row("field_eval", &fld_refs, t)])
+        .flat_map(|&t| {
+            [
+                sweep_row("calibration_balanced", &cal_refs, t),
+                sweep_row("field_eval", &fld_refs, t),
+            ]
+        })
         .collect();
 
     // Best-F1 margin per split (for the calibration verdict printed below).
@@ -428,7 +460,10 @@ async fn live_dgi_calibration_sweep() {
     let (fld_best_t, fld_best_f1) = best(&fld_refs);
     println!(
         "\nbest-F1 margins: calibration_balanced {:.2} (f1 {}), field_eval {:.2} (f1 {})",
-        cal_best_t, fmt3(cal_best_f1), fld_best_t, fmt3(fld_best_f1)
+        cal_best_t,
+        fmt3(cal_best_f1),
+        fld_best_t,
+        fmt3(fld_best_f1)
     );
 
     let report = json!({

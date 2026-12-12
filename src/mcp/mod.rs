@@ -234,16 +234,20 @@ fn worker_bin_name() -> String {
 /// 3. The platform fallback `target/{release,debug}/castor{EXE_SUFFIX}`
 ///    (debug preferred) when `current_exe` no longer exists (e.g. deleted
 ///    by a rebuild).
-fn resolve_worker_bin_with(current_exe: &std::path::Path, cwd: &std::path::Path) -> std::path::PathBuf {
+fn resolve_worker_bin_with(
+    current_exe: &std::path::Path,
+    cwd: &std::path::Path,
+) -> std::path::PathBuf {
     let name = worker_bin_name();
     let release_bin = cwd.join("target").join("release").join(&name);
     let debug_bin = cwd.join("target").join("debug").join(&name);
 
     // 1. Dogfood a freshly built canonical binary newer than current_exe.
-    let exe_mtime = std::fs::metadata(current_exe).and_then(|m| m.modified()).ok();
+    let exe_mtime = std::fs::metadata(current_exe)
+        .and_then(|m| m.modified())
+        .ok();
     for candidate in [&release_bin, &debug_bin] {
-        let Some(cand_mtime) = std::fs::metadata(candidate).and_then(|m| m.modified()).ok()
-        else {
+        let Some(cand_mtime) = std::fs::metadata(candidate).and_then(|m| m.modified()).ok() else {
             continue;
         };
         // Require a meaningfully newer candidate so same-second rebuilds
@@ -354,8 +358,7 @@ impl CastorMcpServer {
     /// Resolve the path to the castor worker binary (see
     /// [`resolve_worker_bin_with`]).
     fn resolve_worker_bin() -> std::path::PathBuf {
-        let exe =
-            std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("castor"));
+        let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("castor"));
         let cwd = std::env::current_dir().unwrap_or_default();
         resolve_worker_bin_with(&exe, &cwd)
     }
@@ -393,7 +396,9 @@ impl CastorMcpServer {
 
         // Auto-generated ids carry a monotonic/atomic sequence suffix so two
         // dispatches in the same millisecond never collide.
-        let session_id = params.session_id.unwrap_or_else(generate_default_session_id);
+        let session_id = params
+            .session_id
+            .unwrap_or_else(generate_default_session_id);
 
         let registry = crate::task::registry::TaskRegistry::new(&state);
         let task_id = match registry.create(&params.prompt, &cwd, &session_id).await {
@@ -465,9 +470,16 @@ impl CastorMcpServer {
         match cmd.spawn() {
             Ok(mut child) => {
                 if let Some(pid) = child.id() {
+                    let scope = crate::platform::host_scope().to_string();
                     let _ = registry
                         .update(&task_id, |r| {
                             r.pid = Some(pid);
+                            // Stamp the pid namespace atomically with the pid
+                            // itself: a reader (a status server across the
+                            // Windows/WSL boundary sharing this state dir) must
+                            // never observe a pid with no scope and assume it
+                            // is local to the reader's namespace.
+                            r.pid_scope = Some(scope);
                         })
                         .await;
                 }
@@ -531,7 +543,9 @@ impl CastorMcpServer {
                                         "Worker exited without a recorded outcome.".to_string()
                                     });
                                     return CallToolResult::error(vec![ContentBlock::text(
-                                        format!("Task '{task_id}' ended with status '{other}': {reason}"),
+                                        format!(
+                                            "Task '{task_id}' ended with status '{other}': {reason}"
+                                        ),
                                     )]);
                                 }
                             }
@@ -546,9 +560,9 @@ impl CastorMcpServer {
                                 Some("Worker exited before recording a task status.".into()),
                             )
                             .await;
-                        return CallToolResult::error(vec![ContentBlock::text(
-                            format!("Task '{task_id}' worker exited before recording a status."),
-                        )]);
+                        return CallToolResult::error(vec![ContentBlock::text(format!(
+                            "Task '{task_id}' worker exited before recording a status."
+                        ))]);
                     }
                 }
             }
@@ -656,9 +670,11 @@ impl CastorMcpServer {
                 let mut count = 0;
                 for t in tasks {
                     if !t.status.is_terminal() {
-                        if let Some(pid) = t.pid {
-                            crate::platform::kill_process_tree(pid);
-                        }
+                        // Never signal a pid from a foreign OS/pid namespace
+                        // (a shared Windows/WSL state dir): the recorded pid
+                        // means nothing here, and the local process wearing
+                        // that number is an unrelated innocent.
+                        kill_task_tree_if_local(t.pid, t.pid_scope.as_deref());
                         // Idempotent cancel: never errors on a task whose
                         // worker reached a different terminal state first.
                         let _ = registry
@@ -749,9 +765,8 @@ impl CastorMcpServer {
                         ))]);
                     }
                 };
-                if let Some(pid) = rec.pid {
-                    crate::platform::kill_process_tree(pid);
-                }
+                // Foreign-scope pids are never signalled (see cancel_all).
+                kill_task_tree_if_local(rec.pid, rec.pid_scope.as_deref());
                 // Idempotent cancel: stamps terminal `cancelled` + `ended_at`
                 // on the disk mirror (what the Trace UI reads) even if the
                 // worker races to a different terminal state concurrently, and
@@ -866,16 +881,31 @@ impl CastorMcpServer {
             }
         };
 
+        let state_dir = std::env::var("CASTOR_STATE_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| crate::config::default_state_dir());
         let loaded = match crate::config::load() {
             Ok(c) => c,
             Err(e) => {
+                // Name the file the failure came from: a shared Windows/WSL
+                // `~/.castor/config.json` edited from either side is the
+                // usual suspect, and the bare error hides which one.
                 return CallToolResult::error(vec![ContentBlock::text(format!(
-                    "Config error: {e}"
+                    "Config error (state dir {}): {e}",
+                    state_dir.display()
                 ))]);
             }
         };
         let state = crate::state::StateDir::from_config(&loaded.config);
-        let _ = state.ensure();
+        // Surface state-dir bring-up failures: a read-only or
+        // cross-boundary-symlinked state dir makes every later step fail
+        // opaquely, so report it here instead of discarding the error.
+        if let Err(e) = state.ensure() {
+            return CallToolResult::error(vec![ContentBlock::text(format!(
+                "State dir error at {}: {e}",
+                state.root().display()
+            ))]);
+        }
 
         match crate::run_server(
             &params.action,
@@ -894,6 +924,20 @@ impl CastorMcpServer {
             }
             Err(msg) => CallToolResult::error(vec![ContentBlock::text(msg)]),
         }
+    }
+}
+
+/// Kill a task's worker process tree unless its pid belongs to a foreign
+/// OS/pid namespace. A state dir shared across the Windows/WSL boundary can
+/// carry a record whose `pid` names a process on the *other* OS: probing or
+/// signalling it here would hit an unrelated local process wearing the same
+/// number (or fail outright). `None` scopes are legacy records, assumed
+/// local.
+fn kill_task_tree_if_local(pid: Option<u32>, scope: Option<&str>) {
+    if let Some(pid) = pid
+        && crate::platform::pid_scope_is_local(scope)
+    {
+        crate::platform::kill_process_tree(pid);
     }
 }
 
@@ -1290,18 +1334,26 @@ mod tests {
         // schemars emits `#[schemars(with)]` enums as `$ref` + `$defs` with
         // oneOf consts; the enum values live in `$defs.<Name>.oneOf[*].const`
         // and the property carries the `$ref`.
-        let resolve_const_enum = |schema: &serde_json::Map<String, Value>, prop: &str| -> Option<Vec<String>> {
-            let prop_def = schema.get("properties")?.get(prop)?;
-            let ref_name = prop_def.get("$ref")?.as_str()?.trim_start_matches("#/$defs/");
-            let one_of = schema.get("$defs")?.get(ref_name)?.get("oneOf")?.as_array()?;
-            Some(
-                one_of
-                    .iter()
-                    .filter_map(|v| v.get("const")?.as_str())
-                    .map(str::to_lowercase)
-                    .collect(),
-            )
-        };
+        let resolve_const_enum =
+            |schema: &serde_json::Map<String, Value>, prop: &str| -> Option<Vec<String>> {
+                let prop_def = schema.get("properties")?.get(prop)?;
+                let ref_name = prop_def
+                    .get("$ref")?
+                    .as_str()?
+                    .trim_start_matches("#/$defs/");
+                let one_of = schema
+                    .get("$defs")?
+                    .get(ref_name)?
+                    .get("oneOf")?
+                    .as_array()?;
+                Some(
+                    one_of
+                        .iter()
+                        .filter_map(|v| v.get("const")?.as_str())
+                        .map(str::to_lowercase)
+                        .collect(),
+                )
+            };
 
         let task_schema = tools[1].input_schema.as_ref();
         let task_enum = resolve_const_enum(task_schema, "action")
@@ -1319,7 +1371,10 @@ mod tests {
         expected.sort();
         let mut got = server_enum.clone();
         got.sort();
-        assert_eq!(got, expected, "server action enum mismatch: {server_enum:?}");
+        assert_eq!(
+            got, expected,
+            "server action enum mismatch: {server_enum:?}"
+        );
     }
 
     #[test]
@@ -1905,6 +1960,7 @@ mod tests {
             session_id: session_id.into(),
             pid: None,
             heartbeat: 0,
+            pid_scope: None,
             turns_budget: 8,
             created_at: 0,
             started_at: Some(0),
@@ -2006,7 +2062,10 @@ mod tests {
         // (`.exe` on Windows) so a spawned worker can actually exec them.
         let name = worker_bin_name();
         if cfg!(windows) {
-            assert!(name.ends_with(".exe"), "worker bin name must carry .exe: {name}");
+            assert!(
+                name.ends_with(".exe"),
+                "worker bin name must carry .exe: {name}"
+            );
         } else {
             assert_eq!(name, "castor");
         }
@@ -2014,5 +2073,65 @@ mod tests {
         // the unmodified current_exe (never a suffix-less castor).
         let bin = CastorMcpServer::resolve_worker_bin();
         assert!(bin.exists() || bin.to_string_lossy().ends_with(&name));
+    }
+
+    /// Seed a task record whose pid belongs to a foreign OS/pid namespace and
+    /// whose pid (1) would look ALIVE to a local probe. A scope-blind kill
+    /// path would `kill_process_tree(1)`; the scope guard must skip it while
+    /// still cancelling the record. Returns the task id.
+    fn seed_foreign_scope_task(state: &crate::state::StateDir, id: &str) {
+        let dir = state.tasks();
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = serde_json::json!({
+            "id": id,
+            "status": "executing",
+            "prompt": "foreign worker",
+            "cwd": "/tmp",
+            "session_id": "sf",
+            "pid": 1,
+            "pid_scope": "foreign-os-scope",
+            "heartbeat": crate::platform::now_epoch_ms(),
+            "turns_budget": 0,
+            "created_at": crate::platform::now_epoch_ms(),
+            "started_at": crate::platform::now_epoch_ms(),
+        });
+        std::fs::write(dir.join(format!("{id}.json")), rec.to_string()).unwrap();
+    }
+
+    #[test]
+    fn kill_task_tree_if_local_skips_foreign_scopes() {
+        // The guard both MCP kill paths go through: a foreign scope must
+        // never reach kill_process_tree. Pid 1 is the tripwire — a
+        // scope-blind call would taskkill/SIGKILL it.
+        assert!(!crate::platform::pid_scope_is_local(Some("foreign-os")));
+        assert!(crate::platform::pid_scope_is_local(Some(crate::platform::host_scope())));
+        // Legacy unscoped records are assumed local (documented contract).
+        assert!(crate::platform::pid_scope_is_local(None));
+        // Inert foreign call: must not panic or signal anything.
+        kill_task_tree_if_local(Some(1), Some("foreign-os"));
+    }
+
+    #[tokio::test]
+    async fn seeded_foreign_scope_task_is_skipped_by_reaper_and_cancelled() {
+        // End-to-end at the data layer the MCP handlers act on: a seeded
+        // foreign-scope executing record is left alone by the scope-aware
+        // disk reaper (the foreign pid is never probed), and the registry
+        // cancel path terminalizes it without touching the pid.
+        let guard = crate::platform::TempDirGuard::new("castor-mcp-foreign-data");
+        let state = crate::state::StateDir::new(guard.path().to_path_buf());
+        state.ensure().unwrap();
+        seed_foreign_scope_task(&state, "task_foreign_data_1");
+        let reg = crate::task::registry::TaskRegistry::new(&state);
+
+        let _ = reg.reap_orphans_disk().await;
+        let rec = reg.get("task_foreign_data_1").await.unwrap();
+        assert_eq!(rec.status, crate::task::registry::TaskStatus::Executing);
+        assert_eq!(rec.pid_scope.as_deref(), Some("foreign-os-scope"));
+
+        let _ = reg
+            .cancel("task_foreign_data_1", Some("Cancelled by request.".into()))
+            .await;
+        let rec = reg.get("task_foreign_data_1").await.unwrap();
+        assert_eq!(rec.status, crate::task::registry::TaskStatus::Cancelled);
     }
 }

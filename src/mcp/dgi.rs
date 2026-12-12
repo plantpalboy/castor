@@ -264,11 +264,7 @@ fn token0_verdict_and_margin(
 ) -> Option<(DgiVerdict, f64)> {
     let step = choice.get("logprobs")?.get("content")?.get(0)?;
     let top = step.get("top_logprobs")?.as_array()?;
-    verdict_and_margin_from_top_logprobs(
-        &serde_json::Value::Array(top.clone()),
-        reject_margin,
-    )
-    .ok()
+    verdict_and_margin_from_top_logprobs(&serde_json::Value::Array(top.clone()), reject_margin).ok()
 }
 
 /// Wrap a dispatch prompt in the neutralizing `<dispatch>` envelope. Any
@@ -307,7 +303,10 @@ fn probe_request(model: &str, prompt: &str, config: &crate::config::Config) -> s
     body.insert("temperature".into(), json!(0));
     body.insert("logprobs".into(), json!(true));
     body.insert("top_logprobs".into(), json!(20));
-    body.insert("reasoning_effort".into(), json!(config.dgi_reasoning_effort));
+    body.insert(
+        "reasoning_effort".into(),
+        json!(config.dgi_reasoning_effort),
+    );
     body.insert(
         "chat_template_kwargs".into(),
         json!({"enable_thinking": false}),
@@ -355,9 +354,7 @@ fn discrete_verdict_from_content(
         .chars()
         .take(4)
         .collect();
-    if head.len() >= 2
-        && head.starts_with(&VERDICT_ADMIT[..2])
-        && VERDICT_ADMIT.starts_with(&head)
+    if head.len() >= 2 && head.starts_with(&VERDICT_ADMIT[..2]) && VERDICT_ADMIT.starts_with(&head)
     {
         return Ok((DgiVerdict::Admit, "probe"));
     }
@@ -414,7 +411,7 @@ fn decode_probe_response_with_margin(
             return Err(format!(
                 "dispatch gate response finish_reason {:?} is not length/stop",
                 other
-            ))
+            ));
         }
     }
     if let Some((verdict, margin)) = token0_verdict_and_margin(choice, reject_margin) {
@@ -552,8 +549,16 @@ pub async fn warm_session_bypass(
         let messages: Vec<crate::engine::Message> = msgs
             .iter()
             .map(|m| crate::engine::Message {
-                role: m.get("role").and_then(|r| r.as_str()).unwrap_or("").to_string(),
-                content: m.get("content").and_then(|c| c.as_str()).unwrap_or("").to_string(),
+                role: m
+                    .get("role")
+                    .and_then(|r| r.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                content: m
+                    .get("content")
+                    .and_then(|c| c.as_str())
+                    .unwrap_or("")
+                    .to_string(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
             })
@@ -681,8 +686,8 @@ mod tests {
         let state = crate::state::StateDir::new(&dir);
         let _ = state.ensure();
         // Hermetic defaults: never read the live user `config.json`.
-        let loaded = crate::config::load_isolated_defaults()
-            .expect("builtin default config must load");
+        let loaded =
+            crate::config::load_isolated_defaults().expect("builtin default config must load");
         // Drop the isolated-config dir immediately: `state_dir` is overridden
         // below, and an end-of-run drain would race parallel test modules.
         crate::config::remove_isolated_cfg_dir(&loaded.config.state_dir);
@@ -736,8 +741,8 @@ mod tests {
         let dir = _dgi_guard.path().to_path_buf();
         let state = crate::state::StateDir::new(&dir);
         let _ = state.ensure();
-        let loaded = crate::config::load_isolated_defaults()
-            .expect("builtin default config must load");
+        let loaded =
+            crate::config::load_isolated_defaults().expect("builtin default config must load");
         crate::config::remove_isolated_cfg_dir(&loaded.config.state_dir);
         let mut config = loaded.config;
         config.state_dir = dir.clone();
@@ -808,8 +813,8 @@ mod tests {
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        let loaded = crate::config::load_isolated_defaults()
-            .expect("builtin default config must load");
+        let loaded =
+            crate::config::load_isolated_defaults().expect("builtin default config must load");
         crate::config::remove_isolated_cfg_dir(&loaded.config.state_dir);
         let mut cfg = loaded.config;
         cfg.base_url = Some(format!("http://{addr}/v1"));
@@ -833,10 +838,9 @@ mod tests {
             }]
         }))
         .await;
-        let eval =
-            evaluate_configured_model_probe_with_metrics(&cfg, "mega task", &http)
-                .await
-                .unwrap();
+        let eval = evaluate_configured_model_probe_with_metrics(&cfg, "mega task", &http)
+            .await
+            .unwrap();
         assert!(eval.verdict.is_reject());
     }
 
@@ -857,10 +861,9 @@ mod tests {
             }]
         }))
         .await;
-        let eval =
-            evaluate_configured_model_probe_with_metrics(&cfg, "single slice", &http)
-                .await
-                .unwrap();
+        let eval = evaluate_configured_model_probe_with_metrics(&cfg, "single slice", &http)
+            .await
+            .unwrap();
         assert_eq!(eval.verdict, DgiVerdict::Admit);
         assert_eq!(eval.source, "probe");
     }
@@ -883,12 +886,14 @@ mod tests {
             }]
         }))
         .await;
-        let eval =
-            evaluate_configured_model_probe_with_metrics(&cfg, "task", &http)
-                .await
-                .unwrap();
+        let eval = evaluate_configured_model_probe_with_metrics(&cfg, "task", &http)
+            .await
+            .unwrap();
         assert_eq!(eval.verdict, DgiVerdict::Admit);
-        assert!(eval.margin.is_some(), "margin must be scored from token-0 logprobs");
+        assert!(
+            eval.margin.is_some(),
+            "margin must be scored from token-0 logprobs"
+        );
         assert!(eval.margin.unwrap() < 0.0);
     }
 
@@ -906,7 +911,10 @@ mod tests {
         assert_eq!(req["top_logprobs"], json!(20));
         // Default reasoning effort is "none" — zero-thinking classification.
         assert_eq!(req["reasoning_effort"], json!("none"));
-        assert_eq!(req["chat_template_kwargs"], json!({"enable_thinking": false}));
+        assert_eq!(
+            req["chat_template_kwargs"],
+            json!({"enable_thinking": false})
+        );
         // The user message carries the neutralizing <dispatch> envelope.
         let user_msg = &req["messages"][1];
         assert_eq!(user_msg["role"], json!("user"));
@@ -926,7 +934,10 @@ mod tests {
         let mut cfg = loaded.config;
         // A hostile extra_body that tries to override probe-critical keys.
         cfg.extra_body = Some(serde_json::Map::from_iter([
-            ("chat_template_kwargs".to_string(), json!({"thinking": true})),
+            (
+                "chat_template_kwargs".to_string(),
+                json!({"thinking": true}),
+            ),
             ("max_tokens".to_string(), json!(8)),
             ("temperature".to_string(), json!(0.9)),
             ("logprobs".to_string(), json!(false)),
@@ -942,7 +953,10 @@ mod tests {
         assert_eq!(req["temperature"], json!(0));
         assert_eq!(req["logprobs"], json!(true));
         assert_eq!(req["reasoning_effort"], json!("none"));
-        assert_eq!(req["chat_template_kwargs"], json!({"enable_thinking": false}));
+        assert_eq!(
+            req["chat_template_kwargs"],
+            json!({"enable_thinking": false})
+        );
         assert!(req["messages"].is_array());
         assert_eq!(req["top_logprobs"], json!(20));
         assert!(req.get("response_format").is_none());
@@ -1020,12 +1034,10 @@ mod tests {
                     w[i] = u32::from_be_bytes(word.try_into().unwrap());
                 }
                 for i in 16..64 {
-                    let s0 = w[i - 15].rotate_right(7)
-                        ^ w[i - 15].rotate_right(18)
-                        ^ (w[i - 15] >> 3);
-                    let s1 = w[i - 2].rotate_right(17)
-                        ^ w[i - 2].rotate_right(19)
-                        ^ (w[i - 2] >> 10);
+                    let s0 =
+                        w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+                    let s1 =
+                        w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
                     w[i] = w[i - 16]
                         .wrapping_add(s0)
                         .wrapping_add(w[i - 7])
@@ -1069,7 +1081,11 @@ mod tests {
 
         // The fixture promises exactly 24 anchors: 12 ADMIT + 12 OVERLOADED.
         let total = fixture.anchors.len();
-        let admit = fixture.anchors.values().filter(|a| a.label == "ADMIT").count();
+        let admit = fixture
+            .anchors
+            .values()
+            .filter(|a| a.label == "ADMIT")
+            .count();
         let overloaded = fixture
             .anchors
             .values()
@@ -1159,8 +1175,8 @@ mod tests {
         });
 
         // Hermetic defaults: never read the live user `config.json`.
-        let loaded = crate::config::load_isolated_defaults()
-            .expect("builtin default config must load");
+        let loaded =
+            crate::config::load_isolated_defaults().expect("builtin default config must load");
         crate::config::remove_isolated_cfg_dir(&loaded.config.state_dir);
         let mut cfg = loaded.config;
         cfg.base_url = Some(format!("http://{addr}/v1"));
@@ -1270,8 +1286,7 @@ mod tests {
             {"token": "AD", "logprob": -0.0075},
             {"token": "The", "logprob": -7.13}
         ]);
-        let (verdict, margin) =
-            verdict_and_margin_from_top_logprobs(&top, 0.75).unwrap();
+        let (verdict, margin) = verdict_and_margin_from_top_logprobs(&top, 0.75).unwrap();
         assert_eq!(verdict, DgiVerdict::Admit);
         assert!(margin < 0.0);
 
@@ -1350,7 +1365,10 @@ mod tests {
                 }]}
             }]
         });
-        assert_eq!(decode_probe_response(&chat, 1.2).unwrap(), DgiVerdict::Admit);
+        assert_eq!(
+            decode_probe_response(&chat, 1.2).unwrap(),
+            DgiVerdict::Admit
+        );
 
         // Strong OVERLOADED margin on token 0 (delta_z = -0.25 - (-1.583)
         // = 1.333 > 1.2) rejects even with ADMIT-ish content.
@@ -1367,6 +1385,10 @@ mod tests {
                 }]}
             }]
         });
-        assert!(decode_probe_response(&chat_reject, 1.2).unwrap().is_reject());
+        assert!(
+            decode_probe_response(&chat_reject, 1.2)
+                .unwrap()
+                .is_reject()
+        );
     }
 }

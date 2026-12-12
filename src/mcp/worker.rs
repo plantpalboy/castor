@@ -186,9 +186,13 @@ pub fn build_worker_system_prompt(
     skeleton: &str,
     skills_index: &str,
 ) -> String {
-    crate::contracts::local::build_system_prompt(workspace_root, skeleton_enabled, skeleton, skills_index)
+    crate::contracts::local::build_system_prompt(
+        workspace_root,
+        skeleton_enabled,
+        skeleton,
+        skills_index,
+    )
 }
-
 
 /// Build the **variable** Turn-1 augmentation block that is attached to the
 /// **user message** (never the system prompt), so the system prompt stays a
@@ -252,6 +256,37 @@ pub async fn build_user_turn_augmentation(
     aug
 }
 
+/// Cadence of the worker heartbeat refresh. The boot reaper reaps an
+/// `executing` task whose pid it cannot probe once the heartbeat is 60 s old,
+/// so a long turn (or a cross-OS reader that cannot probe the pid at all) must
+/// never see a gap anywhere near that.
+const HEARTBEAT_MS: u64 = 15_000;
+
+/// Refreshes the task heartbeat until the run ends; aborts on drop so a
+/// finished run never keeps writing to a terminal record.
+struct HeartbeatGuard(tokio::task::JoinHandle<()>);
+
+impl HeartbeatGuard {
+    fn spawn(registry: TaskRegistry, task_id: String) -> Self {
+        Self(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(HEARTBEAT_MS));
+            ticker.tick().await; // the immediate first tick is already stamped by the caller
+            loop {
+                ticker.tick().await;
+                let _ = registry
+                    .update(&task_id, |r| r.heartbeat = crate::platform::now_epoch_ms())
+                    .await;
+            }
+        }))
+    }
+}
+
+impl Drop for HeartbeatGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Execute a job specification against the real local engine.
 pub async fn run_job(spec: &JobSpec, state: &StateDir, config: &Config) -> Result<String, String> {
     let registry = TaskRegistry::new(state);
@@ -259,9 +294,11 @@ pub async fn run_job(spec: &JobSpec, state: &StateDir, config: &Config) -> Resul
     let _ = registry
         .update(&spec.task_id, |r| {
             r.pid = Some(std::process::id());
+            r.pid_scope = Some(crate::platform::host_scope().to_string());
             r.heartbeat = now;
         })
         .await;
+    let _heartbeat = HeartbeatGuard::spawn(registry.clone(), spec.task_id.clone());
 
     let lc = crate::engine::EngineLifecycle::new(config, state);
     if let Err(e) = lc.ensure_running().await {
@@ -273,7 +310,8 @@ pub async fn run_job(spec: &JobSpec, state: &StateDir, config: &Config) -> Resul
         let owned = state.root().join("engine.pid").exists();
         if owned {
             if let Err(heal_err) = lc.heal().await {
-                let err_msg = format!("Engine auto-boot failed: {e}; wedge heal failed: {heal_err}");
+                let err_msg =
+                    format!("Engine auto-boot failed: {e}; wedge heal failed: {heal_err}");
                 let _ = registry
                     .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
                     .await;
@@ -477,16 +515,37 @@ pub async fn run_job_with_engine(
     );
 
     // Build the variable Turn-1 augmentation (CPG/PPR retrieved-code context).
-    // It attaches to the user message — never the system prompt — so the prompt
+    // It attaches to the user message - never the system prompt - so the prompt
     // above stays a 100% deterministic warm KV prefix (byte-identical across
     // prompts and resumed sessions).
-    let user_aug = build_user_turn_augmentation(
-        &workspace_root,
-        config.workspace_skeleton_prefix,
-        &spec.prompt,
-        spec.test_command.as_deref(),
+    //
+    // Bounded: the CPG walk is CPU-bound and can crawl on a network or WSL-UNC
+    // workspace (9p over hvsocket). A slow filesystem must never wedge the
+    // dispatch before the worker even claims its slot, so a timeout drops the
+    // optional context block instead of hanging the task in `queued`.
+    let user_aug = match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        build_user_turn_augmentation(
+            &workspace_root,
+            // The CPG/PPR walk over a WSL UNC share (9p over hvsocket) is far
+            // slower than the dispatch itself; skip the optional block rather
+            // than spend the timeout budget on every dispatch.
+            config.workspace_skeleton_prefix && !crate::platform::is_wsl_unc(&workspace_root),
+            &spec.prompt,
+            spec.test_command.as_deref(),
+        ),
     )
-    .await;
+    .await
+    {
+        Ok(aug) => aug,
+        Err(_) => {
+            tracing::warn!(
+                session_id = %spec.session_id,
+                "[prompt] workspace context build exceeded 10s; dispatching without the retrieved-code block"
+            );
+            String::new()
+        }
+    };
     // The user message: the raw prompt when there is no augmentation (preserves
     // the fresh `[system, user]` byte shape for zero-invalidation retries), or
     // the raw prompt preceded by the variable context block (with exactly one
@@ -529,6 +588,7 @@ pub async fn run_job_with_engine(
                 if r.status != TaskStatus::Cancelled {
                     r.status = TaskStatus::Executing;
                     r.pid = Some(std::process::id());
+                    r.pid_scope = Some(crate::platform::host_scope().to_string());
                     r.started_at = Some(now);
                     r.heartbeat = now;
                 }
@@ -828,8 +888,8 @@ mod tests {
     /// never the live user config, so tests stay hermetic regardless of what
     /// `~/.castor/config.json` contains.
     fn default_test_config(dir: &std::path::Path) -> crate::config::Config {
-        let loaded = crate::config::load_isolated_defaults()
-            .expect("builtin default config must load");
+        let loaded =
+            crate::config::load_isolated_defaults().expect("builtin default config must load");
         // The isolated-config dir exists only to pin `CASTOR_STATE_DIR` during
         // the load; the config's state_dir is immediately overridden by the
         // test's own guard dir, so drop the isolated dir now instead of
@@ -1491,7 +1551,10 @@ mod tests {
         assert_eq!(rec.status, TaskStatus::RejectedDecomposition);
 
         // The ledger must carry the gate rejection event.
-        let ledger = state.sessions().join("sess_dgi_reject").join("events.jsonl");
+        let ledger = state
+            .sessions()
+            .join("sess_dgi_reject")
+            .join("events.jsonl");
         let raw = std::fs::read_to_string(&ledger).expect("ledger must exist");
         let dgi_events: Vec<&str> = raw
             .lines()
@@ -1661,8 +1724,7 @@ mod tests {
         // is strictly binary and injects none), the augmentation is empty, so
         // the caller uses the raw prompt (preserving the fresh `[system, user]`
         // byte shape).
-        let empty_aug =
-            build_user_turn_augmentation(&root, false, prompt_a, None).await;
+        let empty_aug = build_user_turn_augmentation(&root, false, prompt_a, None).await;
         assert!(
             empty_aug.is_empty(),
             "no CPG context and no DGI advisory -> empty augmentation"
@@ -1688,8 +1750,7 @@ mod tests {
         .unwrap();
 
         let prompt = "Need the calculate_sum implementation";
-        let aug =
-            build_user_turn_augmentation(tmp.path(), true, prompt, None).await;
+        let aug = build_user_turn_augmentation(tmp.path(), true, prompt, None).await;
 
         assert!(
             !aug.is_empty(),
@@ -1758,8 +1819,7 @@ mod tests {
         let skeleton = "[Workspace Skeleton]\n- src/\n";
         let sys = build_worker_system_prompt(&root, false, skeleton, "");
         let cmd = "cargo test --lib";
-        let aug =
-            build_user_turn_augmentation(&root, false, "fix the parser", Some(cmd)).await;
+        let aug = build_user_turn_augmentation(&root, false, "fix the parser", Some(cmd)).await;
 
         assert!(
             aug.contains("[Required Verification Command]"),
@@ -1777,9 +1837,11 @@ mod tests {
         );
 
         // Whitespace-only commands are ignored (no empty contract block).
-        let blank =
-            build_user_turn_augmentation(&root, false, "p", Some("   ")).await;
-        assert!(blank.is_empty(), "a blank test_command adds nothing: {blank}");
+        let blank = build_user_turn_augmentation(&root, false, "p", Some("   ")).await;
+        assert!(
+            blank.is_empty(),
+            "a blank test_command adds nothing: {blank}"
+        );
     }
 
     /// `resolve_deadline` maps a configured `timeout_ms` to a wall-clock
@@ -1868,9 +1930,9 @@ mod tests {
         let rec = registry.get(&task_id).await.unwrap();
         assert_eq!(rec.status, TaskStatus::Failed);
         assert!(
-            rec.reason
-                .as_deref()
-                .is_some_and(|r| r.contains("30000") || r.contains("30_000") || r.contains("timeout")),
+            rec.reason.as_deref().is_some_and(|r| r.contains("30000")
+                || r.contains("30_000")
+                || r.contains("timeout")),
             "the task record must carry a clear timeout reason: {:?}",
             rec.reason
         );
