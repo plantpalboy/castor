@@ -99,13 +99,21 @@ impl StateDir {
 }
 
 /// Metadata stored inside a lockfile.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockInfo {
     pub pid: u32,
     /// Unix epoch milliseconds at which the lock was (re)acquired.
     pub held_at: u64,
     /// TTL in milliseconds; a lock older than this is stale and reclaimable.
     pub ttl_ms: u64,
+    /// Pid-namespace scope the `pid` belongs to (`platform::host_scope`).
+    /// A state dir shared across the Windows/WSL boundary makes a recorded
+    /// pid meaningless on the other OS: a foreign-scope holder must never be
+    /// probed with `pid_alive` (a colliding local pid would falsely read as
+    /// a live holder and strand the lock forever, while a foreign pid with no
+    /// local counterpart would falsely read as dead and allow a double-holder
+    /// race). `None` on legacy lockfiles written before scopes were stamped.
+    pub scope: Option<String>,
 }
 
 /// Outcome of an [`Locks::acquire`] attempt.
@@ -213,9 +221,15 @@ impl Locks {
 
         // An in-TTL lock counts as held only while its recorded pid is
         // alive: a dead holder can never refresh or release its lock, so
-        // waiting out the TTL would only strand it.
+        // waiting out the TTL would only strand it. A pid from a FOREIGN
+        // OS/pid namespace (a shared Windows/WSL state dir) is never probed:
+        // probing it answers for an unrelated local process, so the lock is
+        // treated as reclaimable instead (the other OS's daemon runs in its
+        // own pid namespace and never contends with this one).
         let is_held = |info: &LockInfo| {
-            now.saturating_sub(info.held_at) < ttl_ms && crate::platform::pid_alive(info.pid)
+            now.saturating_sub(info.held_at) < ttl_ms
+                && crate::platform::pid_scope_is_local(info.scope.as_deref())
+                && crate::platform::pid_alive(info.pid)
         };
 
         // 2. Exists: reject if still active.
@@ -380,10 +394,15 @@ fn read_lock(path: &Path) -> io::Result<Option<LockInfo>> {
     let pid = v.get("pid").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
     let held_at = v.get("held_at").and_then(|x| x.as_u64()).unwrap_or(0);
     let ttl_ms = v.get("ttl").and_then(|x| x.as_u64()).unwrap_or(0);
+    let scope = v
+        .get("scope")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string());
     Ok(Some(LockInfo {
         pid,
         held_at,
         ttl_ms,
+        scope,
     }))
 }
 
@@ -403,7 +422,13 @@ fn read_lock_stable(path: &Path) -> Option<LockInfo> {
 
 /// Serialize a lock payload to an open file.
 fn write_lock(f: &mut File, pid: u32, held_at: u64, ttl_ms: u64) -> io::Result<()> {
-    let json = serde_json::json!({ "pid": pid, "held_at": held_at, "ttl": ttl_ms }).to_string();
+    let json = serde_json::json!({
+        "pid": pid,
+        "held_at": held_at,
+        "ttl": ttl_ms,
+        "scope": crate::platform::host_scope(),
+    })
+    .to_string();
     f.write_all(json.as_bytes())?;
     f.flush()
 }
@@ -580,7 +605,12 @@ mod tests {
         let res = locks.acquire("x", 60_000).unwrap();
         assert_eq!(res, AcquireResult::Acquired);
         let res2 = locks.acquire("x", 60_000).unwrap();
-        assert_eq!(res2, AcquireResult::HeldBy { pid: std::process::id() });
+        assert_eq!(
+            res2,
+            AcquireResult::HeldBy {
+                pid: std::process::id()
+            }
+        );
         // original lock untouched
         let info = read_lock(&locks.path("x")).unwrap().unwrap();
         assert_eq!(info.pid, std::process::id());
@@ -728,6 +758,47 @@ mod tests {
         fs::write(&t2, "stale").unwrap();
         let res2 = locks.acquire(name2, 60_000).unwrap();
         assert_eq!(res2, AcquireResult::Acquired);
+    }
+
+    #[test]
+    fn foreign_scope_lock_is_reclaimable_not_held() {
+        // A lockfile stamped with a foreign OS scope (shared Windows/WSL
+        // state dir): its pid names a process in another namespace, so it
+        // must NEVER be probed with pid_alive — a colliding local pid would
+        // falsely read as a live holder and strand the lock. The lock is
+        // reclaimable instead.
+        let (dir, _guard) = tmp_dir();
+        let locks = Locks::new(&dir);
+        let path = locks.path("status");
+        let now = now_millis();
+        // pid 1 with a foreign scope and a fresh held_at: a scope-blind build
+        // would see pid 1 as alive (in-TTL) and refuse the acquire.
+        let raw = serde_json::json!({
+            "pid": 1,
+            "held_at": now,
+            "ttl": 60_000,
+            "scope": "foreign-os-scope",
+        })
+        .to_string();
+        fs::write(&path, raw).unwrap();
+        let res = locks.acquire("status", 60_000).unwrap();
+        assert_eq!(res, AcquireResult::Acquired);
+        // The new lock carries this host's scope.
+        let info = read_lock(&path).unwrap().unwrap();
+        assert_eq!(info.scope.as_deref(), Some(crate::platform::host_scope()));
+    }
+
+    #[test]
+    fn local_scope_live_holder_still_blocks() {
+        // Sanity counterpart: a lock held by THIS host's live process (this
+        // test process) is still reported as HeldBy — the scope guard must
+        // not weaken same-host singletons.
+        let (dir, _guard) = tmp_dir();
+        let locks = Locks::new(&dir);
+        write_lock_file(&locks.path("status"), std::process::id(), now_millis(), 60_000)
+            .unwrap();
+        let res = locks.acquire("status", 60_000).unwrap();
+        assert_eq!(res, AcquireResult::HeldBy { pid: std::process::id() });
     }
 
     #[test]

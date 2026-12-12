@@ -59,6 +59,22 @@ pub struct Config {
     pub api_key: Option<String>,
     pub launch_command: Option<String>,
     pub stop_command: Option<String>,
+    /// Per-OS overrides for [`Self::launch_command`] / [`Self::stop_command`].
+    /// A shared state dir (e.g. a WSL distro's `~/.castor` symlinked to the
+    /// Windows master) makes one command string unable to serve both sides:
+    /// the override for the running OS wins. See [`Self::effective_launch_command`].
+    #[serde(default)]
+    pub launch_command_windows: Option<String>,
+    #[serde(default)]
+    pub launch_command_linux: Option<String>,
+    #[serde(default)]
+    pub launch_command_macos: Option<String>,
+    #[serde(default)]
+    pub stop_command_windows: Option<String>,
+    #[serde(default)]
+    pub stop_command_linux: Option<String>,
+    #[serde(default)]
+    pub stop_command_macos: Option<String>,
     pub max_context: Option<u32>,
     pub ports: Ports,
     pub max_concurrent_tasks: u32,
@@ -140,6 +156,49 @@ impl Config {
         self.state_dir = dir;
         self
     }
+
+    /// The launch command for THIS host: the per-OS override
+    /// (`launch_command_<os>`) when set, else the generic `launch_command`.
+    /// `launch_command` may itself come from `CASTOR_LAUNCH_COMMAND` (env
+    /// beats file at load time), so the env override keeps highest priority
+    /// by flowing through the generic field.
+    pub fn effective_launch_command(&self) -> Option<&str> {
+        Self::os_command(
+            self.launch_command_windows.as_deref(),
+            self.launch_command_linux.as_deref(),
+            self.launch_command_macos.as_deref(),
+            self.launch_command.as_deref(),
+        )
+    }
+
+    /// The stop command for THIS host: same precedence as
+    /// [`Self::effective_launch_command`].
+    pub fn effective_stop_command(&self) -> Option<&str> {
+        Self::os_command(
+            self.stop_command_windows.as_deref(),
+            self.stop_command_linux.as_deref(),
+            self.stop_command_macos.as_deref(),
+            self.stop_command.as_deref(),
+        )
+    }
+
+    fn os_command<'a>(
+        windows: Option<&'a str>,
+        linux: Option<&'a str>,
+        macos: Option<&'a str>,
+        generic: Option<&'a str>,
+    ) -> Option<&'a str> {
+        let per_os: Option<&'a str> = if cfg!(target_os = "windows") {
+            windows
+        } else if cfg!(target_os = "macos") {
+            macos
+        } else if cfg!(target_os = "linux") {
+            linux
+        } else {
+            None
+        };
+        per_os.or(generic)
+    }
 }
 
 /// Effective config plus per-field provenance.
@@ -213,6 +272,12 @@ struct FileConfig {
     api_key: Option<String>,
     launch_command: Option<String>,
     stop_command: Option<String>,
+    launch_command_windows: Option<String>,
+    launch_command_linux: Option<String>,
+    launch_command_macos: Option<String>,
+    stop_command_windows: Option<String>,
+    stop_command_linux: Option<String>,
+    stop_command_macos: Option<String>,
     max_context: Option<u32>,
     ports: Option<PartialPorts>,
     max_concurrent_tasks: Option<u32>,
@@ -398,6 +463,14 @@ pub fn load_with(get_env: impl Fn(&str) -> Option<String>) -> Result<LoadedConfi
         env_str("CASTOR_STOP_COMMAND"),
         file.and_then(|f| f.stop_command.clone()),
     );
+    // Per-OS overrides are file-only: the generic env vars keep highest
+    // priority via the generic fields (see `Config::effective_launch_command`).
+    let launch_command_windows = file.and_then(|f| f.launch_command_windows.clone());
+    let launch_command_linux = file.and_then(|f| f.launch_command_linux.clone());
+    let launch_command_macos = file.and_then(|f| f.launch_command_macos.clone());
+    let stop_command_windows = file.and_then(|f| f.stop_command_windows.clone());
+    let stop_command_linux = file.and_then(|f| f.stop_command_linux.clone());
+    let stop_command_macos = file.and_then(|f| f.stop_command_macos.clone());
     let (searxng_url, src_searxng_url) = pick_str(
         env_str("CASTOR_SEARXNG_URL"),
         file.and_then(|f| f.searxng_url.clone()),
@@ -494,6 +567,12 @@ pub fn load_with(get_env: impl Fn(&str) -> Option<String>) -> Result<LoadedConfi
             api_key,
             launch_command,
             stop_command,
+            launch_command_windows,
+            launch_command_linux,
+            launch_command_macos,
+            stop_command_windows,
+            stop_command_linux,
+            stop_command_macos,
             max_context,
             ports,
             max_concurrent_tasks,
@@ -578,6 +657,18 @@ pub fn format_loaded(loaded: &LoadedConfig) -> String {
         &mut out,
         "stop_command",
         &display(c.stop_command.as_deref()),
+        s.stop_command,
+    );
+    row(
+        &mut out,
+        "effective_launch_command",
+        &display(c.effective_launch_command()),
+        s.launch_command,
+    );
+    row(
+        &mut out,
+        "effective_stop_command",
+        &display(c.effective_stop_command()),
         s.stop_command,
     );
     row(
@@ -837,7 +928,9 @@ fn pick_bool3(env: Option<bool>, file: Option<bool>, default: bool) -> (bool, So
     }
 }
 
-fn default_state_dir() -> PathBuf {
+/// The effective state dir (`CASTOR_STATE_DIR` or `~/.castor`). Public so
+/// error paths that run *before* a config load can still name the file.
+pub fn default_state_dir() -> PathBuf {
     home_dir()
         .map(|h| h.join(".castor"))
         .unwrap_or_else(|| PathBuf::from(".castor"))
@@ -859,23 +952,19 @@ pub fn load_isolated_defaults() -> Result<LoadedConfig, ConfigError> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!(
-        "castor-isolated-cfg-{}-{}",
-        std::process::id(),
-        n
-    ));
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| ConfigError::Read { path: dir.clone(), source: e })?;
+    let dir =
+        std::env::temp_dir().join(format!("castor-isolated-cfg-{}-{}", std::process::id(), n));
+    std::fs::create_dir_all(&dir).map_err(|e| ConfigError::Read {
+        path: dir.clone(),
+        source: e,
+    })?;
     #[cfg(test)]
     {
         if let Ok(mut dirs) = ISOLATED_CFG_TMP_DIRS.lock() {
             dirs.push(dir.clone());
         }
     }
-    load_with(|key| {
-        (key == "CASTOR_STATE_DIR")
-            .then(|| dir.to_string_lossy().into_owned())
-    })
+    load_with(|key| (key == "CASTOR_STATE_DIR").then(|| dir.to_string_lossy().into_owned()))
 }
 
 /// Test-only: remove one `castor-isolated-cfg-*` temp dir recorded by
@@ -1067,7 +1156,10 @@ mod tests {
         assert_eq!(l.config.dgi_timeout_secs, 45);
         assert!(l.config.dgi_fail_open);
         assert_eq!(
-            l.config.extra_body.as_ref().and_then(|m| m.get("chat_template_kwargs")),
+            l.config
+                .extra_body
+                .as_ref()
+                .and_then(|m| m.get("chat_template_kwargs")),
             Some(&serde_json::json!({ "thinking": true }))
         );
         // every file-provided field is annotated as File
@@ -1498,19 +1590,28 @@ mod tests {
             Some(r#"{"dgi_reasoning_effort": "medium"}"#),
         );
         assert_eq!(
-            (l.config.dgi_reasoning_effort.as_str(), l.sources.dgi_reasoning_effort),
+            (
+                l.config.dgi_reasoning_effort.as_str(),
+                l.sources.dgi_reasoning_effort
+            ),
             ("high", Source::Env)
         );
         let l = load_case(&[], Some(r#"{"dgi_reasoning_effort": "medium"}"#));
         assert_eq!(
-            (l.config.dgi_reasoning_effort.as_str(), l.sources.dgi_reasoning_effort),
+            (
+                l.config.dgi_reasoning_effort.as_str(),
+                l.sources.dgi_reasoning_effort
+            ),
             ("medium", Source::File)
         );
         // Default is "none": the DGI probe is a single-forward-pass 1-token
         // logit classifier, so zero-thinking classification is calibrated.
         let l = load_case(&[], None);
         assert_eq!(
-            (l.config.dgi_reasoning_effort.as_str(), l.sources.dgi_reasoning_effort),
+            (
+                l.config.dgi_reasoning_effort.as_str(),
+                l.sources.dgi_reasoning_effort
+            ),
             ("none", Source::Default)
         );
     }
@@ -1571,7 +1672,10 @@ mod tests {
             "dgi_timeout_secs",
             "dgi_fail_open",
         ] {
-            assert!(out.contains(key), "format_loaded must render {key}, got:\n{out}");
+            assert!(
+                out.contains(key),
+                "format_loaded must render {key}, got:\n{out}"
+            );
         }
     }
 
@@ -1694,5 +1798,40 @@ mod tests {
             Some("http://127.0.0.1:19090/v1")
         );
         assert_eq!(l.sources.base_url, Source::Default);
+    }
+
+    #[test]
+    fn per_os_commands_load_from_file_and_resolve_by_platform() {
+        let l = load_case(
+            &[],
+            Some(r#"{
+                "launch_command": "generic",
+                "stop_command": "generic-stop",
+                "launch_command_windows": "cmd /c win.bat",
+                "launch_command_linux": "bash start.sh",
+                "stop_command_linux": "bash stop.sh"
+            }"#),
+        );
+        assert_eq!(l.config.launch_command.as_deref(), Some("generic"));
+        assert_eq!(l.config.launch_command_linux.as_deref(), Some("bash start.sh"));
+        assert_eq!(l.config.stop_command_linux.as_deref(), Some("bash stop.sh"));
+        #[cfg(target_os = "linux")]
+        assert_eq!(l.config.effective_launch_command(), Some("bash start.sh"));
+        #[cfg(target_os = "linux")]
+        // No linux stop override in this file? there is one: stop.sh.
+        assert_eq!(l.config.effective_stop_command(), Some("bash stop.sh"));
+        #[cfg(target_os = "windows")]
+        assert_eq!(l.config.effective_launch_command(), Some("cmd /c win.bat"));
+        #[cfg(target_os = "windows")]
+        assert_eq!(l.config.effective_stop_command(), Some("generic-stop"));
+    }
+
+    #[test]
+    fn per_os_commands_absent_fall_back_to_generic() {
+        let l = load_case(&[], None);
+        assert_eq!(l.config.effective_launch_command(), None);
+        assert_eq!(l.config.effective_stop_command(), None);
+        let l = load_case(&[("CASTOR_LAUNCH_COMMAND", "env-cmd")], None);
+        assert_eq!(l.config.effective_launch_command(), Some("env-cmd"));
     }
 }

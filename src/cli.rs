@@ -10,11 +10,7 @@ use crate::task;
 use crate::telemetry;
 
 #[derive(Parser)]
-#[command(
-    name = "castor",
-    version,
-    about = "Castor: Rust MCP toolchain"
-)]
+#[command(name = "castor", version, about = "Castor: Rust MCP toolchain")]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,
@@ -184,7 +180,28 @@ pub async fn run_server(
                     None => "healthy (model endpoint unavailable)".to_string(),
                 }
             } else {
-                "unhealthy: canary failed (engine not healthy)".to_string()
+                // Surface the readiness evidence instead of a bare
+                // "engine not healthy": which endpoint was probed and what
+                // it answered (or why it refused the connection), plus a
+                // foreign-platform hint when the configured launch command
+                // plainly belongs to the other side of a shared Windows/WSL
+                // state dir.
+                let mut detail = match lc.readiness().await {
+                    Ok(()) => "canary inconsistent with readiness probe".to_string(),
+                    Err(e) => e.to_string(),
+                };
+                // A Windows-authored command is only "foreign" when this
+                // host cannot execute it: WSL with cmd.exe interop runs it
+                // through `shell_command`, so no hint there.
+                if let Some(cmd) = config.effective_launch_command()
+                    && crate::platform::wsl_cmd_exe().is_none()
+                    && let Some(hint) = engine::foreign_command_hint(cmd)
+                {
+                    detail.push_str(&format!(
+                        "; the configured launch command looks foreign to this host ({hint}) —                          set a per-OS launch_command_<os> or CASTOR_LAUNCH_COMMAND"
+                    ));
+                }
+                format!("unhealthy: {detail}")
             };
             Ok((line, healthy))
         }
@@ -247,6 +264,22 @@ fn default_config_path(client: &str) -> std::path::PathBuf {
     }
 }
 
+/// True when `command` looks like a Windows-side executable path (drive-
+/// qualified `C:\...` or an `.exe`), i.e. it cannot run on a POSIX host.
+fn looks_like_windows_command(command: &str) -> bool {
+    let bytes = command.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        return true;
+    }
+    command.to_ascii_lowercase().ends_with(".exe")
+}
+
+/// True when `command` looks like a POSIX-side executable path (absolute
+/// `/...`), i.e. it cannot run on a Windows host.
+fn looks_like_posix_command(command: &str) -> bool {
+    command.starts_with('/')
+}
+
 /// The `castor mcp` server spec merged into the client's config JSON.
 ///
 /// The command points to the current binary executable,
@@ -294,6 +327,28 @@ fn merge_into_config(path: &std::path::Path) -> Result<String, String> {
         *servers = serde_json::Value::Object(serde_json::Map::new());
     }
     let servers = servers.as_object_mut().unwrap();
+    // Cross-OS registration warning: client configs (notably
+    // `~/.gemini/config/mcp_config.json`) are frequently shared between the
+    // Windows host and WSL via symlinks, so an install from one OS silently
+    // replaces a binary path the other OS cannot execute. Surface it instead
+    // of clobbering quietly.
+    if let Some(existing) = servers
+        .get("castor")
+        .and_then(|v| v.get("command"))
+        .and_then(|v| v.as_str())
+    {
+        let cross_os = if cfg!(windows) {
+            looks_like_posix_command(existing)
+        } else {
+            looks_like_windows_command(existing)
+        };
+        if cross_os {
+            eprintln!(
+                "install: WARNING: replacing a cross-OS registration in {}:                  the existing castor command '{existing}' belongs to the other                  side of a shared Windows/WSL home and cannot run on this host;                  re-running install from the other OS will replace it back",
+                path.display()
+            );
+        }
+    }
     servers.insert("castor".to_string(), spec);
     let names: Vec<String> = servers.keys().cloned().collect();
 
@@ -419,7 +474,8 @@ fn run_contracts(
         return Err(msg);
     }
 
-    let entries = crate::contracts::render::filter(&crate::contracts::all_contracts(), Some(audience));
+    let entries =
+        crate::contracts::render::filter(&crate::contracts::all_contracts(), Some(audience));
     let rendered = match format {
         "summary" => crate::contracts::render::render_summary(&entries),
         "full" | "markdown" => crate::contracts::render::render_markdown(&entries),
@@ -435,7 +491,10 @@ fn run_contracts(
         Some(path) => {
             std::fs::write(path, rendered)
                 .map_err(|e| format!("contracts: cannot write {path}: {e}"))?;
-            Ok(format!("contracts: wrote {} contract(s) to {path}", entries.len()))
+            Ok(format!(
+                "contracts: wrote {} contract(s) to {path}",
+                entries.len()
+            ))
         }
         None => Ok(rendered),
     }
@@ -509,6 +568,7 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
             let res = server.clone().serve(port).await;
             let _ = std::fs::remove_file(state.ports().join("status.port"));
+            let _ = std::fs::remove_file(task::wait::status_port_file(&state));
             server.release_lock();
             res?;
         }
@@ -561,15 +621,13 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(1);
             }
         }
-        Command::Install { client, rules } => {
-            match run_install_with_rules(&client, None, rules) {
-                Ok(text) => print!("{text}"),
-                Err(msg) => {
-                    eprintln!("castor: {msg}");
-                    std::process::exit(1);
-                }
+        Command::Install { client, rules } => match run_install_with_rules(&client, None, rules) {
+            Ok(text) => print!("{text}"),
+            Err(msg) => {
+                eprintln!("castor: {msg}");
+                std::process::exit(1);
             }
-        }
+        },
         Command::Contracts {
             audience,
             format,
@@ -803,6 +861,12 @@ mod tests {
             api_key: None,
             launch_command: None,
             stop_command: None,
+            launch_command_windows: None,
+                        launch_command_linux: None,
+                        launch_command_macos: None,
+                        stop_command_windows: None,
+                        stop_command_linux: None,
+                        stop_command_macos: None,
             max_context: None,
             ports: config::Ports {
                 engine: port,
@@ -846,7 +910,7 @@ mod tests {
         // Unhealthy: nothing listens on the engine port (offline, ephemeral).
         let cfg2 = server_test_config(&state, 1);
         let (line2, ok2) = run_server("status", &cfg2, &state, false).await.unwrap();
-        assert_eq!(line2, "unhealthy: canary failed (engine not healthy)");
+        assert!(line2.starts_with("unhealthy: "), "{line2}");
         assert!(!ok2, "unhealthy status must exit 1");
 
         // Unknown action is a typed error.
@@ -968,14 +1032,18 @@ mod tests {
         // the engine's single served model; the status reports that id.
         let mut cfg_auto = server_test_config(&state, port);
         cfg_auto.model = None;
-        let (line_auto, ok_auto) = run_server("status", &cfg_auto, &state, false).await.unwrap();
+        let (line_auto, ok_auto) = run_server("status", &cfg_auto, &state, false)
+            .await
+            .unwrap();
         assert_eq!(line_auto, "healthy: model auto-bound-model listed");
         assert!(ok_auto, "auto-bound healthy status must exit 0");
 
         // Adaptive model: `model = "auto"` behaves identically.
         let mut cfg_auto_kw = server_test_config(&state, port);
         cfg_auto_kw.model = Some("auto".into());
-        let (line_kw, ok_kw) = run_server("status", &cfg_auto_kw, &state, false).await.unwrap();
+        let (line_kw, ok_kw) = run_server("status", &cfg_auto_kw, &state, false)
+            .await
+            .unwrap();
         assert_eq!(line_kw, "healthy: model auto-bound-model listed");
         assert!(ok_kw, "auto-keyword healthy status must exit 0");
 
@@ -985,7 +1053,7 @@ mod tests {
         let mut cfg_off = server_test_config(&state, 1);
         cfg_off.model = None;
         let (line_off, ok_off) = run_server("status", &cfg_off, &state, false).await.unwrap();
-        assert_eq!(line_off, "unhealthy: canary failed (engine not healthy)");
+        assert!(line_off.starts_with("unhealthy: "), "{line_off}");
         assert!(!ok_off, "offline status must exit 1");
 
         let _ = std::fs::remove_dir_all(state.root());
@@ -1098,6 +1166,44 @@ mod tests {
     }
 
     #[test]
+    fn cross_os_command_detection() {
+        // Windows-shaped commands.
+        assert!(looks_like_windows_command(r"C:\LLM\castor.exe"));
+        assert!(looks_like_windows_command("d:/tools/castor.exe"));
+        assert!(looks_like_windows_command("castor.exe"));
+        assert!(!looks_like_windows_command("/usr/local/bin/castor"));
+        assert!(!looks_like_windows_command("castor"));
+        // POSIX-shaped commands.
+        assert!(looks_like_posix_command("/home/x/.castor/bin/castor"));
+        assert!(looks_like_posix_command("/mnt/d/usecastor/castor/target/release/castor"));
+        assert!(!looks_like_posix_command(r"C:\castor.exe"));
+        assert!(!looks_like_posix_command("castor"));
+    }
+
+    #[test]
+    fn install_replaces_cross_os_registration_and_still_merges() {
+        // A registration written by the *other* OS (a shared home): the
+        // merge must still succeed and replace it — the warning path is
+        // stderr-only and must never fail the install.
+        let (dir, _guard) = install_tmp_dir();
+        let cfg = dir.join("mcp_config.json");
+        let foreign = if cfg!(windows) {
+            r#"{"mcpServers":{"castor":{"command":"/home/apath/castor/target/release/castor","args":["mcp"]}}}"#
+        } else {
+            r#"{"mcpServers":{"castor":{"command":"C:\usecastor\castor\target\release\castor.exe","args":["mcp"]}}}"#
+        };
+        std::fs::write(&cfg, foreign).unwrap();
+        run_install("antigravity", Some(&cfg)).unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        let spec = &parsed["mcpServers"]["castor"];
+        assert_eq!(spec["args"], serde_json::json!(["mcp"]));
+        let cmd = spec["command"].as_str().unwrap();
+        assert!(!cmd.contains("apath"), "foreign command must be replaced: {cmd}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn install_rejects_invalid_client() {
         let (dir, _guard) = install_tmp_dir();
         let cfg = dir.join("mcp_config.json");
@@ -1163,7 +1269,13 @@ mod tests {
         assert!(summary.contains("local.tool.bash"));
         let json = run_contracts("cloud", "json", None, false).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert!(parsed.as_array().unwrap().iter().all(|e| e["audience"] == "cloud"));
+        assert!(
+            parsed
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|e| e["audience"] == "cloud")
+        );
         let html = run_contracts("all", "html", None, false).unwrap();
         assert!(html.starts_with("<!doctype html>"));
         assert!(html.contains("cloud.server-instructions"));
@@ -1173,13 +1285,8 @@ mod tests {
     fn contracts_out_writes_file() {
         let (dir, _guard) = install_tmp_dir();
         let out_path = dir.join("contracts.html");
-        let summary = run_contracts(
-            "local",
-            "html",
-            Some(out_path.to_str().unwrap()),
-            false,
-        )
-        .unwrap();
+        let summary =
+            run_contracts("local", "html", Some(out_path.to_str().unwrap()), false).unwrap();
         assert!(summary.contains("wrote"), "{summary}");
         let html = std::fs::read_to_string(&out_path).unwrap();
         assert!(html.starts_with("<!doctype html>"));
