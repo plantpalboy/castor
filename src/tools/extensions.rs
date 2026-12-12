@@ -984,4 +984,174 @@ for line in sys.stdin:
         bridge.shutdown_all().await;
         // work_dir (and frame_dir inside it) is removed by the guard on drop.
     }
+    #[test]
+    fn tokenize_splits_on_whitespace_runs() {
+        assert_eq!(tokenize("  npx   -y   pkg  "), vec!["npx", "-y", "pkg"]);
+        assert!(tokenize("   ").is_empty());
+        assert!(tokenize("").is_empty());
+    }
+
+    #[test]
+    fn derive_server_name_picks_last_non_flag_token() {
+        // The package / entrypoint token wins over flags and command.
+        assert_eq!(
+            derive_server_name("npx", &["-y".to_string(), "pkg".to_string()]),
+            "pkg"
+        );
+        // A scoped npm package reduces to its last path segment with the
+        // `@` separators dropped and the rest sanitized.
+        assert_eq!(
+            derive_server_name("npx", &["@scope/pkg@1.0.0".to_string()]),
+            "pkg1_0_0"
+        );
+        // A path entrypoint keeps only its basename (the extension is
+        // sanitized into the safe charset as well).
+        assert_eq!(
+            derive_server_name("python3", &["/opt/servers/my_server.py".to_string()]),
+            "my_server_py"
+        );
+        // With no non-flag args, the command itself is the source.
+        assert_eq!(derive_server_name("server", &["--verbose".to_string()]), "server");
+    }
+
+    #[test]
+    fn sanitize_name_collapses_to_the_safe_charset() {
+        assert_eq!(sanitize_name("Hello-World!"), "hello_world");
+        // Leading/trailing separators are trimmed.
+        assert_eq!(sanitize_name("--x--"), "x");
+        // A name with no safe characters falls back to `ext`.
+        assert_eq!(sanitize_name("---"), "ext");
+        assert_eq!(sanitize_name(""), "ext");
+        // Consecutive separators collapse to a single underscore.
+        assert_eq!(sanitize_name("a__b"), "a_b");
+    }
+
+    #[test]
+    fn cap_result_leaves_short_text_untouched() {
+        let text = "short result";
+        assert_eq!(cap_result(text), text);
+    }
+
+    #[test]
+    fn cap_result_truncates_on_a_utf8_boundary() {
+        // A multi-byte char straddling the cap must be backed off to the
+        // boundary so the output is valid UTF-8 ending in the marker.
+        let mut text = String::new();
+        // Fill up to the cap with a 3-byte CJK char, then overshoot slightly.
+        for _ in 0..(RESULT_CAP_BYTES / 3 + 1) {
+            text.push('\u{4e2d}');
+        }
+        text.push_str("tail");
+        let capped = cap_result(&text);
+        assert!(capped.ends_with(TRUNCATION_MARKER));
+        assert!(capped.len() <= RESULT_CAP_BYTES + TRUNCATION_MARKER.len());
+        assert!(capped.is_char_boundary(capped.len()));
+    }
+
+    #[test]
+    fn kill_group_with_no_pid_is_a_noop() {
+        // `kill_group(None)` returns without touching any process.
+        kill_group(None);
+    }
+
+    #[tokio::test]
+    async fn empty_command_list_yields_an_empty_bridge() {
+        // No commands requested: no error, and the bridge exposes nothing.
+        let bridge = ExtensionBridge::spawn(&[]).await.unwrap();
+        assert!(bridge.tool_schemas().is_empty());
+        assert!(bridge.pids().is_empty());
+    }
+
+    #[tokio::test]
+    async fn whitespace_only_command_is_skipped_without_spawn() {
+        // An empty tokenization is reported as a failure and skipped.
+        let res = ExtensionBridge::spawn(&["   ".to_string()]).await;
+        let err = res.err().expect("whitespace-only command must fail");
+        assert!(
+            matches!(err, ExtError::HandshakeFailed(_)),
+            "expected HandshakeFailed, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn call_with_malformed_json_args_is_typed_call_failed() {
+        // An unparseable `args_json` yields CallFailed before any dispatch.
+        let _guard = SUBPROCESS_TEST_LOCK.lock().await;
+        let bridge = ExtensionBridge::spawn(&[mock_command()]).await.unwrap();
+        let full = bridge
+            .tool_schemas()
+            .iter()
+            .find(|s| s.name.ends_with("__echo"))
+            .unwrap()
+            .name
+            .clone();
+        let err = bridge.call(&full, "{not json").await.unwrap_err();
+        assert!(matches!(err, ExtError::CallFailed(_)), "got {err:?}");
+        // A JSON value that is not an object is also CallFailed.
+        let err = bridge.call(&full, "[1,2,3]").await.unwrap_err();
+        assert!(matches!(err, ExtError::CallFailed(_)), "got {err:?}");
+        bridge.shutdown_all().await;
+        cleanup_mock_dirs();
+    }
+
+    #[tokio::test]
+    async fn call_with_empty_args_sends_an_empty_object() {
+        // Empty/whitespace `args_json` becomes `{}` rather than a parse error.
+        let _guard = SUBPROCESS_TEST_LOCK.lock().await;
+        let bridge = ExtensionBridge::spawn(&[mock_command()]).await.unwrap();
+        let full = bridge
+            .tool_schemas()
+            .iter()
+            .find(|s| s.name.ends_with("__echo"))
+            .unwrap()
+            .name
+            .clone();
+        let out = bridge.call(&full, "").await.unwrap();
+        assert_eq!(out, "echo:");
+        let out = bridge.call(&full, "   ").await.unwrap();
+        assert_eq!(out, "echo:");
+        bridge.shutdown_all().await;
+        cleanup_mock_dirs();
+    }
+
+    #[tokio::test]
+    async fn shutdown_async_on_an_empty_bridge_is_a_noop() {
+        // `shutdown_async` with no servers returns without building a runtime.
+        let mut bridge = ExtensionBridge { servers: Vec::new() };
+        bridge.shutdown_async();
+    }
+
+    #[test]
+    fn shutdown_async_outside_a_runtime_with_no_children_is_safe() {
+        // No Tokio runtime is active on this thread; an empty bridge still
+        // short-circuits before any runtime construction.
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let mut bridge = ExtensionBridge { servers: Vec::new() };
+        bridge.shutdown_async();
+    }
+
+    #[test]
+    fn ext_error_variants_render_their_detail() {
+        assert_eq!(
+            ExtError::SpawnFailed("boom".into()).to_string(),
+            "spawn failed: boom"
+        );
+        assert_eq!(
+            ExtError::HandshakeFailed("timeout".into()).to_string(),
+            "handshake failed: timeout"
+        );
+        assert_eq!(
+            ExtError::UnknownTool("x__y".into()).to_string(),
+            "unknown tool: x__y"
+        );
+        assert_eq!(
+            ExtError::CallFailed("nope".into()).to_string(),
+            "call failed: nope"
+        );
+        assert_eq!(
+            ExtError::ResultTooLarge(100, 50).to_string(),
+            "result too large: 100 bytes (cap 50)"
+        );
+    }
 }
+

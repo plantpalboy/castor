@@ -968,3 +968,210 @@ fn policy_windows_foreign_absolute_paths_rejected() {
         );
     }
 }
+
+// ========================================================================
+// Unit coverage for the path helpers in `super::path`.
+// ========================================================================
+
+#[test]
+fn workspace_root_pointing_at_a_file_is_rejected() {
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_root_is_file");
+    let file = _guard.path().join("not_a_dir.txt");
+    fs::write(&file, "x").unwrap();
+    let err = resolve_workspace_root(&file).unwrap_err();
+    assert!(
+        matches!(err, SandboxError::WorkspaceRoot(_)),
+        "expected WorkspaceRoot, got {err:?}"
+    );
+}
+
+#[test]
+fn is_within_prefix_and_boundary_semantics() {
+    let root = Path::new("/ws");
+    // Exact prefix matches and deeper descendants are within.
+    assert!(is_within(Path::new("/ws"), root));
+    assert!(is_within(Path::new("/ws/src/main.rs"), root));
+    // A sibling that only shares a text prefix is not within: the child
+    // component must start at a `/` boundary.
+    assert!(!is_within(Path::new("/wsother/file.rs"), root));
+    assert!(!is_within(Path::new("/other/file.rs"), root));
+}
+
+#[test]
+fn membership_hot_path_matches_is_within_semantics() {
+    let canonical = Path::new("/ws");
+    // Byte-wise prefix path (the hot-path primary check).
+    assert!(membership(Path::new("/ws/src/main.rs"), canonical, false));
+    // With the CI verdict false, no case-insensitive fallback applies.
+    assert!(!membership(Path::new("/WS/src/main.rs"), canonical, false));
+    // With the CI verdict true, a differently-cased spelling matches.
+    assert!(membership(Path::new("/WS/src/main.rs"), canonical, true));
+    // A sibling sharing only a text prefix never matches, even with CI on.
+    assert!(!membership(Path::new("/wsother/file.rs"), canonical, true));
+}
+
+#[test]
+fn normalize_lexical_collapses_dot_components() {
+    assert_eq!(normalize_lexical(Path::new("/a/./b/../c")), PathBuf::from("/a/c"));
+    assert_eq!(normalize_lexical(Path::new("a//b")), PathBuf::from("a/b"));
+}
+
+#[test]
+fn reserved_device_classification() {
+    // Exact reserved stems, regardless of case or extension.
+    assert!(is_reserved_device("CON"));
+    assert!(is_reserved_device("con.txt"));
+    assert!(is_reserved_device("PRN"));
+    assert!(is_reserved_device("AUX.log"));
+    assert!(is_reserved_device("NUL"));
+    // COM/LPT ports with a single trailing digit.
+    assert!(is_reserved_device("COM1"));
+    assert!(is_reserved_device("com9.txt"));
+    assert!(is_reserved_device("LPT1"));
+    // Non-devices: multi-digit or letter-suffixed stems, near-miss names.
+    assert!(!is_reserved_device("COM10"));
+    assert!(!is_reserved_device("COMX"));
+    assert!(!is_reserved_device("COMMODORE"));
+    assert!(!is_reserved_device("LPT"));
+    assert!(!is_reserved_device("regular.txt"));
+}
+
+#[test]
+fn drive_letter_absolute_paths_are_refused_out_of_tree() {
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_drive_abs");
+    let root = _guard.path().to_path_buf();
+    // "D:/..." is detected as a drive-anchored absolute path and refused,
+    // even where `Path::is_absolute` would not classify it as such.
+    let err = normalize_traversal(&root, "D:/somewhere/file.txt").unwrap_err();
+    assert!(matches!(err, SandboxError::PathEscape(_)), "{err:?}");
+    // A drive *prefix* that is not a drive letter stays a relative path.
+    let ok = normalize_traversal(&root, "1:/not-a-drive").unwrap();
+    assert!(ok.starts_with(&root));
+}
+
+#[test]
+fn normalize_traversal_trims_and_accepts_empty_input() {
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_empty_input");
+    let root = _guard.path().to_path_buf();
+    // Whitespace-only and empty inputs resolve to the root itself.
+    assert_eq!(normalize_traversal(&root, "").unwrap(), root);
+    assert_eq!(normalize_traversal(&root, "   ").unwrap(), root);
+    // Surrounding whitespace is trimmed before classification.
+    let padded = normalize_traversal(&root, "  src/main.rs  ").unwrap();
+    assert_eq!(padded, root.join("src").join("main.rs"));
+}
+
+#[test]
+fn backslash_separators_are_normalized_before_containment() {
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_backslash");
+    let root = _guard.path().to_path_buf();
+    // Windows-style separators inside an otherwise relative path are
+    // rewritten to `/` and resolved under the root.
+    let p = normalize_traversal(&root, "src\\nested\\main.rs").unwrap();
+    assert_eq!(p, root.join("src").join("nested").join("main.rs"));
+    // A traversal expressed with backslashes still cannot escape.
+    let err = normalize_traversal(&root, "src\\..\\..\\outside").unwrap_err();
+    assert!(matches!(err, SandboxError::PathEscape(_)));
+}
+
+#[test]
+fn canonical_or_self_falls_back_to_the_input_for_missing_paths() {
+    let missing = std::env::temp_dir().join("castor_sandbox_missing_never_canonical");
+    assert_eq!(canonical_or_self(&missing), missing);
+}
+
+#[test]
+fn canonical_resolve_walks_to_the_nearest_existing_ancestor() {
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_canonical_resolve");
+    let root = canonical_or_self(_guard.path());
+    // The existing root canonicalizes to itself.
+    assert_eq!(canonical_resolve(&root), root);
+    // A missing tail under an existing ancestor is re-appended verbatim so a
+    // not-yet-created file still compares against its canonical location.
+    let nested = root.join("a").join("b").join("c.txt");
+    assert_eq!(canonical_resolve(&nested), root.join("a").join("b").join("c.txt"));
+}
+
+#[test]
+fn dedupe_preserves_first_occurrence_order() {
+    let v = vec![
+        PathBuf::from("/b"),
+        PathBuf::from("/a"),
+        PathBuf::from("/b"),
+        PathBuf::from("/a"),
+        PathBuf::from("/c"),
+    ];
+    assert_eq!(
+        dedupe(v),
+        vec![PathBuf::from("/b"), PathBuf::from("/a"), PathBuf::from("/c")]
+    );
+}
+
+#[test]
+fn tilde_expansion_forms() {
+    let home = home_dir().expect("test host has a home directory");
+    let home_s = home.to_string_lossy().into_owned();
+    // A bare `~` collapses to the home directory.
+    assert_eq!(expand_tilde_prefix("~"), home_s);
+    // `~/sub` and `~\sub` both preserve the sub-path.
+    assert_eq!(expand_tilde_prefix("~/src"), home.join("src").to_string_lossy());
+    assert_eq!(expand_tilde_prefix(r"~\src"), home.join("src").to_string_lossy());
+    // `~user` and `~user/sub` collapse to home (plus any sub-path), per the
+    // conservative mapping to the current user's home.
+    assert_eq!(expand_tilde_prefix("~someone"), home_s);
+    assert_eq!(
+        expand_tilde_prefix("~someone/src"),
+        home.join("src").to_string_lossy()
+    );
+    // Paths without a leading `~` pass through unchanged.
+    assert_eq!(expand_tilde_prefix("src/main.rs"), "src/main.rs");
+    assert_eq!(expand_tilde_prefix("/abs/path"), "/abs/path");
+}
+
+#[test]
+fn case_insensitive_form_normalizes_separators_and_case() {
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            super::path::case_insensitive_form(Path::new("C:\\Ws\\SRC")),
+            "c:/ws/src"
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        assert_eq!(
+            super::path::case_insensitive_form(Path::new("/Ws/SRC")),
+            "/ws/src"
+        );
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn volume_probe_returns_false_for_components_without_ascii_letters() {
+    // A final component with no ASCII letters has no re-cased spelling, so
+    // the probe conservatively reports false without touching the filesystem.
+    // On Windows the probe short-circuits to true (NTFS is case-insensitive
+    // by default), so the letterless-component assertion only applies where
+    // the probe actually consults the store.
+    #[cfg(not(windows))]
+    {
+        assert!(!volume_is_case_insensitive_pub(Path::new("/tmp/123_456")));
+        assert!(!volume_is_case_insensitive_pub(Path::new("/")));
+    }
+    #[cfg(windows)]
+    {
+        assert!(volume_is_case_insensitive_pub(Path::new(r"C:\\anything")));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn volume_probe_on_a_real_case_sensitive_store_reports_false() {
+    // The Linux probe only returns true when a re-cased spelling of the root
+    // canonicalizes to the same location; on the bare case-sensitive stores
+    // this suite runs against, it reports false.
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_probe_cs");
+    let root = _guard.path().to_path_buf();
+    assert!(!volume_is_case_insensitive_pub(&root));
+}

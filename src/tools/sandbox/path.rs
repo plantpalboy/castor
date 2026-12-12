@@ -118,7 +118,7 @@ pub(crate) fn volume_is_case_insensitive_pub(root: &Path) -> bool {
 /// Forward-slash, lowercased form of a path (Windows separators normalized to
 /// `/` first).
 #[cfg(any(windows, target_os = "linux"))]
-fn case_insensitive_form(p: &Path) -> String {
+pub(crate) fn case_insensitive_form(p: &Path) -> String {
     let s = p.to_string_lossy();
     #[cfg(windows)]
     {
