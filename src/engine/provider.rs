@@ -125,9 +125,34 @@ pub struct ToolCall {
     pub arguments: String,
 }
 
+///// Base URLs whose engine answered 404/405/501 to the Anthropic-style
+/// `POST /messages/count_tokens` probe. Engines without the endpoint are
+/// memoized here (same pattern as `SEPPIA_UNSUPPORTED_BASE_URLS`) so each
+/// `base_url` pays exactly one wasted 404 round-trip per process, then
+/// straight to `/tokenize`.
+static STRATA_UNSUPPORTED_BASE_URLS: LazyLock<std::sync::Mutex<BTreeSet<String>>> =
+    LazyLock::new(|| std::sync::Mutex::new(BTreeSet::new()));
+
+fn strata_base_key(base_url: &str) -> String {
+    base_url.trim_end_matches('/').to_string()
+}
+
+fn strata_unsupported(base_url: &str) -> bool {
+    STRATA_UNSUPPORTED_BASE_URLS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(&strata_base_key(base_url))
+}
+
+fn mark_strata_unsupported(base_url: &str) {
+    STRATA_UNSUPPORTED_BASE_URLS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(strata_base_key(base_url));
+}
+
 /// Outcome of the Strata `/messages/count_tokens` probe.
-enum StrataCount {
-    /// Exact engine token count from `{"input_tokens": N}`.
+enum StrataCount {   /// Exact engine token count from `{"input_tokens": N}`.
     Exact(usize),
     /// Endpoint answered 404/405 — the engine has no Strata tokenizer.
     Unsupported,
@@ -430,34 +455,54 @@ pub struct EngineClient {
     api_key: Option<String>,
     max_turn_reasoning_tokens: u32,
     extra_body: Option<serde_json::Map<String, serde_json::Value>>,
-    /// Connect-phase timeout applied to every request. Tests point the client
-    /// at dead loopback ports, where the connect must fail fast; production
-    /// uses the generous default so a slow-but-alive engine still connects.
-    connect_timeout: std::time::Duration,
+    /// Connect-phase timeout applied to every request. Loopback engines
+    /// (`127.0.0.1`/`localhost`/`::1`) get a short timeout so a dead port
+    /// fails fast instead of stalling on Windows TCP SYN retries; remote
+    /// engines get a generous one so a slow-but-alive engine still connects.
+    connect_timeout: Duration,
+}
+
+/// Whether `base_url` points at a loopback host (`127.0.0.1`, `localhost`,
+/// or `::1`). Anything unparseable counts as non-loopback (generous timeout).
+fn is_loopback_base_url(base_url: &str) -> bool {
+    let Some(host) = reqwest::Url::parse(base_url).ok().and_then(|u| {
+        // `host_str()` keeps IPv6 brackets (`[::1]`); strip them for parsing.
+        u.host_str().map(|h| h.trim_start_matches('[').trim_end_matches(']').to_owned())
+    }) else {
+        return false;
+    };
+    match host.as_str() {
+        "127.0.0.1" | "localhost" | "::1" => true,
+        _ => host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()),
+    }
 }
 
 impl EngineClient {
     pub fn from_config(cfg: &Config) -> Result<Self, EngineError> {
-        Self::from_config_with_connect_timeout(cfg, Self::default_connect_timeout())
-    }
-
-    /// Generous production connect timeout: a real engine may be busy
-    /// accepting connections for a while.
-    fn default_connect_timeout() -> std::time::Duration {
-        std::time::Duration::from_secs(10)
-    }
-
-    /// Build a client with an explicit connect-phase timeout. Tests inject a
-    /// short one so dead-port error paths resolve in milliseconds; the
-    /// production path uses the generous default.
-    fn from_config_with_connect_timeout(
-        cfg: &Config,
-        connect_timeout: std::time::Duration,
-    ) -> Result<Self, EngineError> {
         let base_url = cfg
             .base_url
-            .clone()
-            .ok_or(EngineError::MissingConfig { field: "base_url" })?;
+            .as_deref()
+            .ok_or_else(|| EngineError::MissingConfig { field: "base_url" })?;
+        Self::from_config_inner(cfg, base_url, Self::default_connect_timeout(base_url))
+    }
+
+    /// Connect-phase timeout for `base_url`: loopback targets get a short
+    /// timeout (a dead local port must fail in milliseconds, not after
+    /// Windows' ~2 s SYN-retry stall); everything else gets a generous
+    /// default so a slow-but-alive remote engine still connects.
+    fn default_connect_timeout(base_url: &str) -> Duration {
+        if is_loopback_base_url(base_url) {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_secs(5)
+        }
+    }
+
+    fn from_config_inner(
+        cfg: &Config,
+        base_url: &str,
+        connect_timeout: Duration,
+    ) -> Result<Self, EngineError> {
         let model = cfg
             .model
             .clone()
@@ -467,13 +512,12 @@ impl EngineClient {
             .connect_timeout(connect_timeout)
             .build()
             .map_err(|e| EngineError::Connect {
-                url: base_url.clone(),
+                url: base_url.to_string(),
                 source: e,
             })?;
         Ok(Self {
             http,
-            base_url,
-            model,
+            base_url: base_url.to_string(),   model,
             api_key: cfg.api_key.clone(),
             max_turn_reasoning_tokens: cfg.max_turn_reasoning_tokens,
             extra_body: cfg.extra_body.clone(),
@@ -607,7 +651,12 @@ impl EngineClient {
     }
 
     /// Anthropic-style exact count via `{base_url}/messages/count_tokens`.
+    /// A 404/405/501 answer is memoized per `base_url` so later turns skip
+    /// the probe entirely and go straight to `/tokenize`.
     async fn count_tokens_strata(&self, messages: &[Message], tools: &[ToolSchema]) -> StrataCount {
+        if strata_unsupported(&self.base_url) {
+            return StrataCount::Unsupported;
+        }
         let url = format!(
             "{}/messages/count_tokens",
             self.base_url.trim_end_matches('/')
@@ -621,11 +670,11 @@ impl EngineClient {
             Ok(r) => r,
             Err(e) => return StrataCount::Failed(EngineError::Connect { url, source: e }),
         };
-        if matches!(resp.status().as_u16(), 404 | 405) {
+        if matches!(resp.status().as_u16(), 404 | 405 | 501) {
+            mark_strata_unsupported(&self.base_url);
             return StrataCount::Unsupported;
         }
-        if !resp.status().is_success() {
-            let status = resp.status().as_u16();
+        if !resp.status().is_success() { let status = resp.status().as_u16();
             let body = resp.text().await.unwrap_or_default();
             return StrataCount::Failed(EngineError::Http { status, body });
         }
@@ -1753,10 +1802,20 @@ mod tests {
 
     /// A stream that never emits a newline: the incomplete-line buffer must
     /// fail with the SSE cap error instead of growing without bound.
+    /// Flush the send stream after the body so axum sees EOF and the mock
+    /// engine actually delivers the (oversized) response chunk. Without
+    /// this, reqwest holds the request stream open and hyper cancels the
+    /// server's in-flight response with a truncated-body error.
     async fn endless_line_handler() -> axum::response::Response {
         let payload = "x".repeat(MAX_SSE_LINE_BYTES + 1024);
         let chunk = axum::body::Bytes::from(payload);
-        Body::from_stream(stream::iter(vec![Ok::<_, std::io::Error>(chunk)])).into_response()
+        Body::from_stream(
+            stream::iter(vec![Ok::<_, std::io::Error>(chunk)])
+                .chain(stream::iter(vec![Err::<_, std::io::Error>(
+                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "client done"),
+                )])),
+        )
+        .into_response()
     }
 
     async fn metrics_handler() -> axum::response::Response {
@@ -2139,18 +2198,31 @@ mod tests {
         assert_eq!(out.finish_reason.as_deref(), Some("stop"));
     }
 
+    #[test]
+    fn loopback_base_urls_get_a_short_connect_timeout() {
+        assert!(is_loopback_base_url("http://127.0.0.1:8080/v1"));
+        assert!(is_loopback_base_url("http://localhost:8080/v1"));
+        assert!(is_loopback_base_url("http://[::1]:8080/v1"));
+        assert!(!is_loopback_base_url("http://10.0.0.5:8080/v1"));
+        assert!(!is_loopback_base_url("not a url"));
+        assert_eq!(
+            EngineClient::default_connect_timeout("http://127.0.0.1:1"),
+            std::time::Duration::from_millis(500)
+        );
+        assert_eq!(
+            EngineClient::default_connect_timeout("http://10.0.0.5:1"),
+            std::time::Duration::from_secs(5)
+        );
+    }
+
     #[tokio::test]
     async fn connection_refused_is_clean_err() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         drop(listener);
-        // A short connect timeout keeps the dead-port probe in milliseconds;
-        // the error path under test is identical to the production default.
-        let client = EngineClient::from_config_with_connect_timeout(
-            &test_config(&format!("http://{addr}")),
-            std::time::Duration::from_millis(150),
-        )
-        .unwrap();
+        // The loopback default connect timeout keeps the dead-port probe in
+        // milliseconds; the error path under test is identical to any other.
+        let client = EngineClient::from_config(&test_config(&format!("http://{addr}"))).unwrap();
         let err = client.chat(&[msg()], &[], true, None).await.unwrap_err();
         assert!(matches!(err, EngineError::Connect { .. }), "{err:?}");
     }
@@ -2715,6 +2787,87 @@ I will list the directory:
             parameters: json!({"type": "object"}),
         }];
         assert_eq!(client.count_tokens(&msgs, &tools).await, Some(777));
+    }
+
+    /// A 404 from `/messages/count_tokens` is memoized per `base_url`: the
+    /// wasted probe runs at most once per process, later turns go straight to
+    /// `/tokenize` (mirrors the Seppia stats memoization).
+    #[tokio::test]
+    async fn count_tokens_strata_404_is_memoized_per_base_url() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        // Every path answers 404; the counter only increments for the Strata
+        // endpoint, proving how many times that probe actually ran.
+        let app = Router::new().fallback(move |req: axum::extract::Request| {
+            let counter = counter.clone();
+            let path = req.uri().path().to_string();
+            async move {
+                if path.ends_with("/messages/count_tokens") {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+                axum::response::IntoResponse::into_response(axum::http::StatusCode::NOT_FOUND)
+            }
+        });
+        let base = start(app).await;
+        let cfg = Config {
+            model: Some("m1".into()),
+            base_url: Some(base.clone()),
+            api_key: None,
+            launch_command: None,
+            stop_command: None,
+            launch_command_windows: None,
+            launch_command_linux: None,
+            launch_command_macos: None,
+            stop_command_windows: None,
+            stop_command_linux: None,
+            stop_command_macos: None,
+            max_context: None,
+            ports: crate::config::Ports::default(),
+            max_concurrent_tasks: 1,
+            tool_prefix: "castor".into(),
+            searxng_url: None,
+            brave_api_key: None,
+            boot_timeout_secs: 10,
+            dgi_enabled: true,
+            dgi_reject_margin: 1.5,
+            dgi_bypass_warm_session: true,
+            dgi_reasoning_effort: "low".to_string(),
+            dgi_timeout_secs: 30,
+            dgi_fail_open: false,
+            reasoning_open_tag: concat!("<th", "ink>").into(),
+            reasoning_close_tag: concat!("</th", "ink>").into(),
+            turn_timeout_secs: 0,
+            max_turn_reasoning_tokens: 0,
+            tool_spill_bytes: 16384,
+            workspace_skeleton_prefix: true,
+            extra_body: None,
+            state_dir: std::env::temp_dir(),
+        };
+        let client = EngineClient::from_config(&cfg).unwrap();
+        let msgs = vec![Message {
+            role: "user".into(),
+            content: "hello".into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }];
+        // First call pays the 404 probe; the rest are memoized away.
+        assert_eq!(client.count_tokens(&msgs, &[]).await, None);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(client.count_tokens(&msgs, &[]).await, None);
+        assert_eq!(client.count_tokens(&msgs, &[]).await, None);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "the 404 must be memoized: exactly one /messages/count_tokens probe per base_url"
+        );
+        // The memo is process-wide and keyed by base_url, so a second client
+        // against the same URL also skips the probe.
+        let client2 = EngineClient::from_config(&cfg).unwrap();
+        assert_eq!(client2.count_tokens(&msgs, &[]).await, None);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
     /// The Anthropic payload maps system hoisting, assistant `tool_use` blocks,

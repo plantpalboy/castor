@@ -723,19 +723,31 @@ pub struct SyntaxErrorDetail {
     pub line: usize,
     pub col: usize,
     pub snippet: String,
+    /// Tree-sitter node kind (`ERROR`, `UNDEFINED`, `MISSING`, …).
+    pub kind: String,
+    /// Byte range `[start, end)` of the error node in the source.
+    pub byte_range: (usize, usize),
 }
 
 /// Convert a byte offset in `source` to a 1-indexed (line, column) tuple.
-/// Safely handles UTF-8 multi-byte boundaries.
+/// The column is 1-indexed in UTF-8 bytes from the line start. Safely handles
+/// UTF-8 multi-byte boundaries; an offset at or past the end clamps to the
+/// final byte.
 pub fn byte_to_line_col(source: &str, mut byte_offset: usize) -> (usize, usize) {
-    byte_offset = byte_offset.min(source.len());
+    // Clamp to the last byte index so an end-of-source offset reports the
+    // final byte's column, not a phantom column past it.
+    byte_offset = byte_offset.min(source.len().saturating_sub(1));
     while byte_offset > 0 && !source.is_char_boundary(byte_offset) {
         byte_offset -= 1;
     }
     let prefix = &source[..byte_offset];
     let line = prefix.matches('\n').count() + 1;
+    // Column = 1-indexed byte offset from the line start. The line's final
+    // `\n` sits at the `rfind` index, so the first byte after it is column 1:
+    // offset `idx + 1` → column 1, i.e. `byte_offset - idx`.
     let col = match prefix.rfind('\n') {
         Some(idx) => byte_offset - idx,
+        // No preceding newline: column is the 1-indexed offset itself.
         None => byte_offset + 1,
     };
     (line, col)
@@ -776,7 +788,13 @@ fn collect_syntax_errors<'a>(
             } else {
                 raw_snippet.to_string()
             };
-            errors.push(SyntaxErrorDetail { line, col, snippet });
+            errors.push(SyntaxErrorDetail {
+                line,
+                col,
+                snippet,
+                kind: current.kind().to_string(),
+                byte_range: (range.start, range.end),
+            });
             if errors.len() >= limit {
                 break;
             }
@@ -857,8 +875,8 @@ pub fn validate_file_syntax(path: &Path, content: &str) -> Result<(), AstError> 
     );
     for err in &errors {
         msg.push_str(&format!(
-            "\n  - line {}, col {}: syntax error near `{}`",
-            err.line, err.col, err.snippet
+            "\n  - line {}, col {} ({} node, bytes {}..{}): syntax error near `{}`",
+            err.line, err.col, err.kind, err.byte_range.0, err.byte_range.1, err.snippet
         ));
     }
     msg.push_str("\nPlease verify syntax, matching delimiters, and brackets before saving.");
@@ -1405,6 +1423,27 @@ mod tests {
     }
 
     #[test]
+    fn byte_to_line_col_reports_one_indexed_line_and_column() {
+        // Line 1, column 1: the very first byte.
+        assert_eq!(byte_to_line_col("abc", 0), (1, 1));
+        // Line 1, column 3.
+        assert_eq!(byte_to_line_col("abc", 2), (1, 3));
+        // Line 2, column 1: the byte right after the first newline.
+        assert_eq!(byte_to_line_col("ab\ncd", 3), (2, 1));
+        // Line 2, column 2 (offset 4 = final byte 'd'; offset 5 clamps here).
+        assert_eq!(byte_to_line_col("ab\ncd", 4), (2, 2));
+        assert_eq!(byte_to_line_col("ab\ncd", 5), (2, 2));
+        // Multi-byte UTF-8: the column counts bytes; an offset past the end
+        // clamps to the final byte, and a mid-character offset snaps back to
+        // the char boundary.
+        assert_eq!(byte_to_line_col("héllo", 3), (1, 4)); // past 'é' (bytes 1..3)
+        assert_eq!(byte_to_line_col("héllo", 99), (1, 6));
+        assert_eq!(byte_to_line_col("héllo", 2), (1, 2)); // snapped to 'é' start
+        // Line 3 after CRLF-adjacent content.
+        assert_eq!(byte_to_line_col("a\nb\nc", 4), (3, 1));
+    }
+
+    #[test]
     fn validate_file_syntax_rejects_invalid_rust() {
         // `let x = ;;;` is malformed Rust: the missing initializer produces an
         // ERROR node, so the gate must report a syntax failure.
@@ -1418,6 +1457,13 @@ mod tests {
         assert!(
             err.to_string().contains("SyntaxValidationError"),
             "error message must be labelled SyntaxValidationError, got: {err}"
+        );
+        // Rejection diagnostics carry the tree-sitter node kind and byte
+        // range so a future syntax rejection is immediately diagnosable.
+        let msg = err.to_string();
+        assert!(
+            msg.contains("node, bytes "),
+            "diagnostics must include node kind + byte range, got: {msg}"
         );
     }
 

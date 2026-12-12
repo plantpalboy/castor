@@ -975,7 +975,7 @@ pub async fn run_wait_cli(
         // A candidate that is not listening must fail in milliseconds: the
         // sequential candidate walk would otherwise pay the full connect
         // timeout (and Windows' ~2 s dead-loopback SYN retry) per candidate.
-        .connect_timeout(Duration::from_millis(150))
+        .connect_timeout(Duration::from_millis(300))
         .build()
         .map_err(|e| e.to_string())?;
 

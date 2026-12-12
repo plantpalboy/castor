@@ -505,12 +505,12 @@ impl CastorMcpServer {
                         .await;
                 }
 
-                // Zero-Turn Execution Contract: sync window for fast tasks (<15s).
-                // Configurable via CASTOR_SYNC_TIMEOUT_SECS (default 15, 0 = immediately background).
+                // Zero-Turn Execution Contract: sync window for fast tasks.
+                // Configurable via CASTOR_SYNC_TIMEOUT_SECS (default 3, 0 = immediately background).
                 let sync_timeout_secs = std::env::var("CASTOR_SYNC_TIMEOUT_SECS")
                     .ok()
                     .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(15);
+                    .unwrap_or(3);
 
                 if sync_timeout_secs > 0 {
                     let sync_dur = std::time::Duration::from_secs(sync_timeout_secs);
