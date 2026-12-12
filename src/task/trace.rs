@@ -900,10 +900,6 @@ mod tests {
             TRACE_HTML.contains("Pure decode"),
             "turn strip must label the per-turn pure decode rate"
         );
-        assert!(
-            TRACE_HTML.contains("Turn effective"),
-            "raw log / telemetry must label the engine-reported effective rate"
-        );
         // High-density visualizations: context gauge, token waterfall, sparklines.
         assert!(
             TRACE_HTML.contains("ctxGauge"),
@@ -989,34 +985,40 @@ mod tests {
         );
     }
 
-    /// The header Prefill cell must never strand at `-- tok/s` when the
-    /// engine published no prefill timing: the aggregate falls back to
-    /// effective ingestion (all prompt tokens over client TTFT) so a real
-    /// rate still renders.
+    /// Every displayed rate is strictly engine-measured: the header Prefill
+    /// and Agg decode cells, and the per-turn decode rate, divide engine
+    /// timing sums only. No client-TTFT ingestion fallback and no
+    /// `total_ms - ttft_ms` client decode window may exist anywhere in the
+    /// frontend.
     #[test]
-    fn test_prefill_header_falls_back_to_effective_ingestion() {
+    fn test_rates_are_engine_measured_with_no_client_fallback() {
         let idx = TRACE_HTML
             .find("function computeDispatchAggregates")
             .expect("computeDispatchAggregates missing");
         let window = &TRACE_HTML[idx..idx + 2400];
         assert!(
-            window.contains("sumPromptTokensForIngest"),
-            "aggregate must accumulate prompt tokens for the ingestion fallback"
+            window.contains("sumPrefillTokens / (sumPrefillMs / 1000.0)"),
+            "prefill must divide engine prefill token sums by engine prefill ms"
         );
         assert!(
-            window.contains("sumTtftMs"),
-            "aggregate must accumulate client TTFT for the ingestion fallback"
+            window.contains("sumEngineDecodeTokens / (sumEngineDecodeMs / 1000.0)"),
+            "agg decode must divide engine decode token sums by engine decode ms"
         );
-        // The fallback chain: engine prefill timing first, ingestion second.
-        let fallback = window
-            .find("sumPromptTokensForIngest / (sumTtftMs / 1000.0)")
-            .expect("ingestion fallback expression missing");
-        let engine = window
-            .find("sumPrefillTokens / (sumPrefillMs / 1000.0)")
-            .expect("engine prefill expression missing");
         assert!(
-            engine < fallback,
-            "engine-measured prefill must take precedence over the ingestion fallback"
+            !TRACE_HTML.contains("sumPromptTokensForIngest"),
+            "client-TTFT ingestion fallback must not exist"
+        );
+        assert!(
+            !TRACE_HTML.contains("sumTtftMs"),
+            "client TTFT must never accumulate into a displayed rate"
+        );
+        assert!(
+            !TRACE_HTML.contains("totalMs - ttftMs"),
+            "client decode window (total - ttft) must never feed a rate"
+        );
+        assert!(
+            !TRACE_HTML.contains("metrics.tokens_per_sec"),
+            "the client-side tokens_per_sec metric must not feed a displayed rate"
         );
     }
 

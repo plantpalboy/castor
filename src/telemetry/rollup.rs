@@ -2337,7 +2337,7 @@ mod tests {
         let (state, _guard) = tmp_state();
         write(
             &state.join("sessions/s1/events.jsonl"),
-            "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-12-06T10:00:00.000Z\",\"metrics\":{\"prompt_tokens\":1000,\"completion_tokens\":100,\"engine_prompt_tokens\":250,\"engine_prompt_ms\":500.0,\"engine_decode_tokens\":100,\"engine_decode_ms\":1000.0}}\n",
+            "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-12-11T10:00:00.000Z\",\"metrics\":{\"prompt_tokens\":1000,\"completion_tokens\":100,\"engine_prompt_tokens\":250,\"engine_prompt_ms\":500.0,\"engine_decode_tokens\":100,\"engine_decode_ms\":1000.0}}\n",
         );
         write(
             &state.join("telemetry/archive/archived_baseline.json"),
@@ -2747,7 +2747,7 @@ mod tests {
         // 2600 fresh tokens / 2 s = 1300 t/s prefill.
         write(
             &state.join("sessions/current/events.jsonl"),
-            "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-12-06T00:00:00.000Z\",\"metrics\":{\"prompt_tokens\":3000,\"cached_tokens\":400,\"completion_tokens\":5200,\"engine_prompt_tokens\":2600,\"engine_prompt_ms\":2000.0,\"engine_decode_tokens\":5200,\"engine_decode_ms\":20000.0}}\n",
+            "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-12-11T05:00:00.000Z\",\"metrics\":{\"prompt_tokens\":3000,\"cached_tokens\":400,\"completion_tokens\":5200,\"engine_prompt_tokens\":2600,\"engine_prompt_ms\":2000.0,\"engine_decode_tokens\":5200,\"engine_decode_ms\":20000.0}}\n",
         );
 
         let stats = derive_stats(&state, &Default::default());
@@ -2902,12 +2902,43 @@ mod tests {
         let (state, _guard) = tmp_state();
         write(
             &state.join("sessions/old/events.jsonl"),
-            "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-12-04T23:59:59.000Z\",\"metrics\":{\"prompt_tokens\":1000,\"cached_tokens\":500,\"completion_tokens\":100,\"engine_prompt_tokens\":500,\"engine_prompt_ms\":100.0,\"engine_decode_tokens\":400,\"engine_decode_ms\":2000.0}}\n",
+            "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-12-11T04:28:34.999Z\",\"metrics\":{\"prompt_tokens\":1000,\"cached_tokens\":500,\"completion_tokens\":100,\"engine_prompt_tokens\":500,\"engine_prompt_ms\":100.0,\"engine_decode_tokens\":400,\"engine_decode_ms\":2000.0}}\n",
         );
         let stats = derive_stats(&state, &Default::default());
         assert!(stats.v2_cohort.is_none(), "pre-cutoff must yield no cohort");
         assert_eq!(stats.total_turns, 1);
         assert_eq!(stats.total_prompt_tokens, 1000);
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    /// The velocity cutoff constant is the finalized current-config instant
+    /// (`2026-12-11T04:28:35Z`): turns stamped before it never enter the
+    /// cohort, so earlier (slower) engines can never dilute the headline
+    /// Decode Speed / Prefill Speed aggregates.
+    #[test]
+    fn v2_cutoff_ms_excludes_pre_finalization_turns() {
+        assert_eq!(
+            V2_ENGINE_CUTOFF, "2026-12-11T04:28:35.000Z",
+            "the cutoff anchors the finalized current-config instant"
+        );
+        assert_eq!(V2_CUTOFF_MS, 1_796_963_315_050);
+        let (state, _guard) = tmp_state();
+        // One turn 1 ms before the cutoff and one exactly at it.
+        write(
+            &state.join("sessions/boundary/events.jsonl"),
+            concat!(
+                "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-12-11T04:28:34.999Z\",\"metrics\":{\"prompt_tokens\":100,\"completion_tokens\":50,\"engine_prompt_tokens\":100,\"engine_prompt_ms\":10.0,\"engine_decode_tokens\":50,\"engine_decode_ms\":1000.0}}\n",
+                "{\"type\":\"dispatch\",\"turn\":2,\"timestamp\":\"2026-12-11T04:28:35.000Z\",\"metrics\":{\"prompt_tokens\":200,\"completion_tokens\":100,\"engine_prompt_tokens\":200,\"engine_prompt_ms\":20.0,\"engine_decode_tokens\":100,\"engine_decode_ms\":1000.0}}\n",
+            ),
+        );
+        let stats = derive_stats(&state, &Default::default());
+        let cohort = stats.v2_cohort.as_ref().expect("boundary turn forms a cohort");
+        assert_eq!(cohort.turns, 1, "only the at-cutoff turn is certified");
+        assert_eq!(cohort.prompt_tokens, 200);
+        assert_eq!(cohort.decode_tps, Some(100.0));
+        assert_eq!(cohort.prefill_tps, Some(10_000.0));
+        // The lifetime ledger still counts both turns.
+        assert_eq!(stats.total_turns, 2);
         let _ = fs::remove_dir_all(&state);
     }
 
@@ -2934,12 +2965,12 @@ mod tests {
         write(
             &state.join("sessions/v2a/events.jsonl"),
             concat!(
-                "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-12-05T01:00:00.000Z\",\"metrics\":{\"prompt_tokens\":2000,\"cached_tokens\":1900,\"completion_tokens\":250,\"engine_prompt_tokens\":100,\"engine_prompt_ms\":1000.0,\"engine_decode_tokens\":500,\"engine_decode_ms\":20000.0,\"ttft_ms\":100.0}}\n",
-                "{\"type\":\"dispatch\",\"turn\":2,\"timestamp\":\"2026-12-05T02:00:00.000Z\",\"metrics\":{\"prompt_tokens\":2050,\"cached_tokens\":1850,\"completion_tokens\":500,\"engine_prompt_tokens\":200,\"engine_prompt_ms\":2000.0,\"engine_decode_tokens\":1000,\"engine_decode_ms\":5000.0,\"ttft_ms\":300.0}}\n",
-                "{\"type\":\"dispatch\",\"turn\":3,\"timestamp\":\"2026-12-06T03:00:00.000Z\",\"metrics\":{\"prompt_tokens\":1000,\"cached_tokens\":1000,\"completion_tokens\":800,\"engine_prompt_tokens\":2000,\"engine_prompt_ms\":20000.0,\"engine_decode_tokens\":2700,\"engine_decode_ms\":6000.0,\"ttft_ms\":900.0}}\n",
+                "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-12-11T05:00:00.000Z\",\"metrics\":{\"prompt_tokens\":2000,\"cached_tokens\":1900,\"completion_tokens\":250,\"engine_prompt_tokens\":100,\"engine_prompt_ms\":1000.0,\"engine_decode_tokens\":500,\"engine_decode_ms\":20000.0,\"ttft_ms\":100.0}}\n",
+                "{\"type\":\"dispatch\",\"turn\":2,\"timestamp\":\"2026-12-11T05:30:00.000Z\",\"metrics\":{\"prompt_tokens\":2050,\"cached_tokens\":1850,\"completion_tokens\":500,\"engine_prompt_tokens\":200,\"engine_prompt_ms\":2000.0,\"engine_decode_tokens\":1000,\"engine_decode_ms\":5000.0,\"ttft_ms\":300.0}}\n",
+                "{\"type\":\"dispatch\",\"turn\":3,\"timestamp\":\"2026-12-11T06:00:00.000Z\",\"metrics\":{\"prompt_tokens\":1000,\"cached_tokens\":1000,\"completion_tokens\":800,\"engine_prompt_tokens\":2000,\"engine_prompt_ms\":20000.0,\"engine_decode_tokens\":2700,\"engine_decode_ms\":6000.0,\"ttft_ms\":900.0}}\n",
                 // A tiny decode request: counted in the cohort, excluded from
                 // the per-request rate samples (< 64 decode tokens).
-                "{\"type\":\"dispatch\",\"turn\":4,\"timestamp\":\"2026-12-06T04:00:00.000Z\",\"metrics\":{\"prompt_tokens\":0,\"cached_tokens\":0,\"completion_tokens\":30,\"engine_prompt_tokens\":0,\"engine_prompt_ms\":0.0,\"engine_decode_tokens\":30,\"engine_decode_ms\":1000.0}}\n",
+                "{\"type\":\"dispatch\",\"turn\":4,\"timestamp\":\"2026-12-11T06:30:00.000Z\",\"metrics\":{\"prompt_tokens\":0,\"cached_tokens\":0,\"completion_tokens\":30,\"engine_prompt_tokens\":0,\"engine_prompt_ms\":0.0,\"engine_decode_tokens\":30,\"engine_decode_ms\":1000.0}}\n",
             ),
         );
         let stats = derive_stats(&state, &Default::default());
@@ -2978,7 +3009,7 @@ mod tests {
 
         write(
             &state.join("sessions/v2/events.jsonl"),
-            "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-12-05T05:00:00.000Z\",\"metrics\":{\"prompt_tokens\":100,\"cached_tokens\":50,\"completion_tokens\":64,\"engine_prompt_tokens\":50,\"engine_prompt_ms\":500.0,\"engine_decode_tokens\":64,\"engine_decode_ms\":320.0,\"ttft_ms\":500.0}}\n",
+            "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-12-11T07:00:00.000Z\",\"metrics\":{\"prompt_tokens\":100,\"cached_tokens\":50,\"completion_tokens\":64,\"engine_prompt_tokens\":50,\"engine_prompt_ms\":500.0,\"engine_decode_tokens\":64,\"engine_decode_ms\":320.0,\"ttft_ms\":500.0}}\n",
         );
         let stats = derive_stats(&state, &Default::default());
         let path = write_stats_json(&state, &stats).unwrap();

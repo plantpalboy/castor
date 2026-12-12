@@ -607,18 +607,19 @@ mod tests {
     }
 
     /// Certified v2 cohort capture: only dispatch turns stamped at or after
-    /// `V2_ENGINE_CUTOFF` (2026-12-05T00:00:00Z) contribute to the `v2_*`
-    /// accumulators. An untimestamped dispatch can never enter the cohort.
+    /// `V2_ENGINE_CUTOFF` (2026-12-11T04:28:35Z, the finalized current-config
+    /// timestamp) contribute to the `v2_*` accumulators. An untimestamped
+    /// dispatch can never enter the cohort.
     #[test]
     fn v2_cohort_captures_only_post_cutoff_dispatches() {
         let ledger = concat!(
             // Pre-cutoff: excluded from the cohort (but still lifetime).
-            "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-12-04T23:59:59.000Z\",\"metrics\":{\"prompt_tokens\":1000,\"cached_tokens\":900,\"completion_tokens\":100,\"engine_prompt_tokens\":100,\"engine_prompt_ms\":10.0,\"engine_decode_tokens\":500,\"engine_decode_ms\":1000.0}}\n",
+            "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-12-11T04:28:34.999Z\",\"metrics\":{\"prompt_tokens\":1000,\"cached_tokens\":900,\"completion_tokens\":100,\"engine_prompt_tokens\":100,\"engine_prompt_ms\":10.0,\"engine_decode_tokens\":500,\"engine_decode_ms\":1000.0}}\n",
             // Post-cutoff, with engine timings and TTFT.
-            "{\"type\":\"dispatch\",\"turn\":2,\"timestamp\":\"2026-12-05T00:00:00.000Z\",\"metrics\":{\"prompt_tokens\":2000,\"cached_tokens\":1800,\"completion_tokens\":200,\"engine_prompt_tokens\":200,\"engine_prompt_ms\":100.0,\"engine_decode_tokens\":1000,\"engine_decode_ms\":5000.0,\"ttft_ms\":100.0}}\n",
+            "{\"type\":\"dispatch\",\"turn\":2,\"timestamp\":\"2026-12-11T04:28:35.000Z\",\"metrics\":{\"prompt_tokens\":2000,\"cached_tokens\":1800,\"completion_tokens\":200,\"engine_prompt_tokens\":200,\"engine_prompt_ms\":100.0,\"engine_decode_tokens\":1000,\"engine_decode_ms\":5000.0,\"ttft_ms\":100.0}}\n",
             // Post-cutoff but a tiny decode request: counted, yet excluded
             // from the per-request decode-rate samples (< 64 tokens).
-            "{\"type\":\"dispatch\",\"turn\":3,\"timestamp\":\"2026-12-06T12:00:00.000Z\",\"metrics\":{\"prompt_tokens\":100,\"cached_tokens\":0,\"completion_tokens\":30,\"engine_prompt_tokens\":100,\"engine_prompt_ms\":10.0,\"engine_decode_tokens\":30,\"engine_decode_ms\":300.0,\"ttft_ms\":300.0}}\n",
+            "{\"type\":\"dispatch\",\"turn\":3,\"timestamp\":\"2026-12-11T06:00:00.000Z\",\"metrics\":{\"prompt_tokens\":100,\"cached_tokens\":0,\"completion_tokens\":30,\"engine_prompt_tokens\":100,\"engine_prompt_ms\":10.0,\"engine_decode_tokens\":30,\"engine_decode_ms\":300.0,\"ttft_ms\":300.0}}\n",
             // Post-cutoff but untimestamped engine block on an untimestamped
             // turn: cannot enter the cohort window.
             "{\"type\":\"dispatch\",\"turn\":4,\"metrics\":{\"prompt_tokens\":777,\"engine_decode_tokens\":999,\"engine_decode_ms\":100.0}}\n",

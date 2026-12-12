@@ -1939,11 +1939,11 @@
                 <span class="agg-label">Tokens</span>
                 <span class="agg-value" id="headerTokens">0</span>
               </div>
-              <div class="agg-cell" title="Aggregate decode throughput: sum completion tokens / sum decode time">
+              <div class="agg-cell" title="Aggregate decode throughput: sum engine decode tokens / sum engine decode time">
                 <span class="agg-label">Agg decode</span>
                 <span class="agg-value emerald" id="headerDecodeSpeed">-- tok/s</span>
               </div>
-              <div class="agg-cell" title="Prefill throughput: uncached engine prompt tokens over engine prefill time; falls back to effective ingestion (all prompt tokens over client TTFT) when the engine reports no prefill timing">
+              <div class="agg-cell" title="Prefill throughput: uncached engine prompt tokens over engine prefill time">
                 <span class="agg-label">Prefill</span>
                 <span class="agg-value cyan" id="headerPrefillSpeed">-- tok/s</span>
               </div>
@@ -1996,7 +1996,7 @@
                 <span class="turn-strip-k">TTFT</span>
                 <span class="turn-strip-v cyan" id="stripTtft">--</span>
               </div>
-              <div class="turn-strip-cell" title="Pure decode rate: completion tokens / (total - TTFT)">
+              <div class="turn-strip-cell" title="Pure decode rate: engine decode tokens / engine decode time">
                 <span class="turn-strip-k">Pure decode</span>
                 <span class="turn-strip-v emerald" id="stripDecode">--</span>
               </div>
@@ -2076,15 +2076,11 @@
           <!-- TAB 3: TELEMETRY -->
           <div id="panel-telemetry" class="tab-panel hidden">
             <div class="tel-kpi-grid">
-              <div class="tel-kpi" title="Pure decode throughput: completion tokens / (total - TTFT)">
+              <div class="tel-kpi" title="Pure decode throughput: engine decode tokens / engine decode time">
                 <span class="tel-kpi-k">Pure decode</span>
                 <span class="tel-kpi-v emerald" id="telDecodeSpeed">-- tok/s</span>
               </div>
-              <div class="tel-kpi" title="Raw engine-reported turn effective TPS">
-                <span class="tel-kpi-k">Turn effective</span>
-                <span class="tel-kpi-v" id="telEffectiveTps">-- tok/s</span>
-              </div>
-              <div class="tel-kpi" title="Prompt prefill rate: prompt tokens / TTFT">
+              <div class="tel-kpi" title="Prompt prefill rate: engine prompt tokens / engine prompt time">
                 <span class="tel-kpi-k">Prefill Rate</span>
                 <span class="tel-kpi-v cyan" id="telPrefillSpeed">-- tok/s</span>
               </div>
@@ -2541,45 +2537,42 @@
       } catch {}
     }
 
-    // Telemetry math matching src/telemetry/derive.rs
+    // Telemetry math matching src/telemetry/derive.rs: every rate is computed
+    // strictly from engine-reported timings. Client wall clock (total_ms,
+    // ttft_ms) is never divided by tokens.
     function computeRustTps(metrics) {
       if (!metrics) return { decodeTps: '--', prefillTps: '--', decodeMs: 0, decodeTpsNum: null, prefillTpsNum: null };
-      const totalMs = metrics.total_ms || 0;
-      const ttftMs = metrics.ttft_ms || 0;
-      const compTokens = metrics.completion_tokens || 0;
-      const decodeMs = Math.max(0, totalMs - ttftMs);
 
+      const decodeTpsNum = engineDecodeTps(metrics);
       let decodeTps = '--';
-      let decodeTpsNum = null;
-      if (decodeMs >= 50 && compTokens > 0) {
-        decodeTpsNum = compTokens / (decodeMs / 1000.0);
-        decodeTps = `${fmtTokens(decodeTpsNum)} tok/s`;
-      } else if (metrics.tokens_per_sec) {
-        decodeTpsNum = metrics.tokens_per_sec;
+      if (decodeTpsNum != null) {
         decodeTps = `${fmtTokens(decodeTpsNum)} tok/s`;
       }
 
       const prefill = computePrefillTps(metrics);
+      const decodeMs = Number(metrics.engine_decode_ms || 0);
       return { decodeTps, prefillTps: prefill.text, decodeMs, decodeTpsNum, prefillTpsNum: prefill.tps };
+    }
+
+    // Decode throughput, strictly engine-measured: engine_decode_tokens /
+    // engine_decode_ms. Without an engine decode window the rate is `--`.
+    function engineDecodeTps(metrics) {
+      const tokens = Number(metrics.engine_decode_tokens || 0);
+      const ms = Number(metrics.engine_decode_ms || 0);
+      if (tokens > 0 && ms > 0) return tokens / (ms / 1000.0);
+      return null;
     }
 
     // Prefill throughput, strictly from uncached engine prompt tokens:
     // engine_prompt_tokens / engine_prompt_ms. Client-side prompt_tokens
-    // include KV-cache hits and TTFT includes engine queueing, so using them
-    // inflates the prefill rate; the raw prompt value is a last-resort
-    // fallback only when the engine reported no prefill timing.
+    // include KV-cache hits and TTFT includes engine queueing, so neither is
+    // ever divided into a rate; without engine prefill timing the rate is `--`.
     function computePrefillTps(metrics) {
       if (!metrics) return { tps: null, text: '--' };
       const engineTokens = Number(metrics.engine_prompt_tokens || 0);
       const engineMs = Number(metrics.engine_prompt_ms || 0);
       if (engineTokens > 0 && engineMs > 0) {
         const tps = engineTokens / (engineMs / 1000.0);
-        return { tps, text: `${fmtTokens(tps)} tok/s` };
-      }
-      const fallbackTokens = Number(metrics.prompt_tokens || 0);
-      const fallbackMs = Number(metrics.ttft_ms || 0);
-      if (fallbackTokens > 0 && fallbackMs > 0) {
-        const tps = fallbackTokens / (fallbackMs / 1000.0);
         return { tps, text: `${fmtTokens(tps)} tok/s` };
       }
       return { tps: null, text: '--' };
@@ -2647,19 +2640,17 @@
 
     // Aggregates (reads both camelCase and snake_case task timestamps cleanly)
     function computeDispatchAggregates(turns) {
-      let sumTotalMs = 0, sumDecodeMs = 0, sumComp = 0;
-      let sumPrompt = 0, sumReason = 0, sumPrefillMs = 0, sumPrefillTokens = 0;
+      let sumTotalMs = 0;
+      let sumPrefillMs = 0, sumPrefillTokens = 0;
+      let sumEngineDecodeMs = 0, sumEngineDecodeTokens = 0;
+      let sumPrompt = 0, sumComp = 0, sumReason = 0;
       let sumCached = 0;
-      let sumPromptTokensForIngest = 0, sumTtftMs = 0;
       for (const t of turns) {
         const m = t.dispatch?.metrics;
         if (!m) continue;
-        const totalMs = m.total_ms || 0;
-        const ttftMs = m.ttft_ms || 0;
-        sumTotalMs += totalMs;
-        sumDecodeMs += Math.max(0, totalMs - ttftMs);
-        sumComp += m.completion_tokens || 0;
+        sumTotalMs += m.total_ms || 0;
         sumPrompt += m.prompt_tokens || 0;
+        sumComp += m.completion_tokens || 0;
         sumReason += m.reasoning_tokens || 0;
         sumCached += m.cached_tokens || 0;
         // Prefill accounts only for uncached engine prompt work; cached KV
@@ -2670,24 +2661,24 @@
           sumPrefillMs += engineMs;
           sumPrefillTokens += engineTokens;
         }
-        // Effective ingestion fallback: all prompt tokens over client TTFT
-        // when the engine published no prefill timing.
-        if (ttftMs > 0) {
-          sumPromptTokensForIngest += m.prompt_tokens || 0;
-          sumTtftMs += ttftMs;
+        // Aggregate decode is engine-measured only: tokens and window come
+        // from the engine's own decode timing, never from client wall clock.
+        const decodeTokens = Number(m.engine_decode_tokens || 0);
+        const decodeMs = Number(m.engine_decode_ms || 0);
+        if (decodeTokens > 0 && decodeMs > 0) {
+          sumEngineDecodeTokens += decodeTokens;
+          sumEngineDecodeMs += decodeMs;
         }
       }
 
-      const aggDecode = (sumDecodeMs >= 50 && sumComp > 0) ? sumComp / (sumDecodeMs / 1000.0) : null;
-      // Engine-measured fresh-prefill rate; without engine prompt timing,
-      // fall back to effective ingestion (all prompt tokens over client
-      // TTFT) so the header reports a real rate instead of `-- tok/s`.
+      const aggDecode = (sumEngineDecodeMs > 0 && sumEngineDecodeTokens > 0)
+        ? sumEngineDecodeTokens / (sumEngineDecodeMs / 1000.0)
+        : null;
       const aggPrefill = (sumPrefillMs > 0 && sumPrefillTokens > 0)
         ? sumPrefillTokens / (sumPrefillMs / 1000.0)
-        : ((sumPromptTokensForIngest > 0 && sumTtftMs > 0)
-          ? sumPromptTokensForIngest / (sumTtftMs / 1000.0)
-          : null);
-      const cacheHitPct = sumPrompt > 0 ? (sumCached / sumPrompt) * 100 : null;= state.activeTaskData?.task;
+        : null;
+      const cacheHitPct = sumPrompt > 0 ? (sumCached / sumPrompt) * 100 : null;
+      const task = state.activeTaskData?.task;
       const started = getTaskField(task, 'startedAt', 'started_at') || getTaskField(task, 'createdAt', 'created_at');
       const ended = getTaskField(task, 'endedAt', 'ended_at');
       let aggMs = sumTotalMs;
@@ -2928,15 +2919,19 @@
 
         const totalMs = metrics.total_ms || 0;
         const ttftMs = metrics.ttft_ms || 0;
-        const decodeMs = Math.max(0, totalMs - ttftMs);
+        // Waterfall segments come from engine-reported windows only: the
+        // engine prefill window, the engine decode window, and tool time.
+        // Client wall clock never splits a turn into rate-bearing segments.
+        const prefillWinMs = Number(metrics.engine_prompt_ms || 0);
+        const decodeWinMs = Number(metrics.engine_decode_ms || 0);
         let toolMs = 0;
         for (const r of results) {
           if (typeof r.elapsed_ms === 'number') toolMs += r.elapsed_ms;
           else if (typeof r.duration_ms === 'number') toolMs += r.duration_ms;
         }
-        const sumMs = (ttftMs + decodeMs + toolMs) || 1;
-        const wPref = (ttftMs / sumMs * 100).toFixed(1);
-        const wDec = (decodeMs / sumMs * 100).toFixed(1);
+        const sumMs = (prefillWinMs + decodeWinMs + toolMs) || 1;
+        const wPref = (prefillWinMs / sumMs * 100).toFixed(1);
+        const wDec = (decodeWinMs / sumMs * 100).toFixed(1);
         const wTool = (toolMs / sumMs * 100).toFixed(1);
         const durLabel = totalMs ? fmtDuration(totalMs) : '--';
         const excerpt = (dispatch?.content || '').trim().replace(/\s+/g, ' ').slice(0, 72);
@@ -2950,9 +2945,9 @@
             <span class="turn-dur">${durLabel}</span>
           </div>
           <div class="turn-waterfall-row">
-            <div class="turn-bar-track" title="Prefill ${(ttftMs/1000).toFixed(2)}s · Decode ${(decodeMs/1000).toFixed(2)}s · Tool ${(toolMs/1000).toFixed(2)}s">
-              ${ttftMs > 0 ? `<div style="width:${wPref}%;background:#0891b2;"></div>` : ''}
-              ${decodeMs > 0 ? `<div style="width:${wDec}%;background:#0f52ee;"></div>` : ''}
+            <div class="turn-bar-track" title="Prefill ${(prefillWinMs/1000).toFixed(2)}s · Decode ${(decodeWinMs/1000).toFixed(2)}s · Tool ${(toolMs/1000).toFixed(2)}s">
+              ${prefillWinMs > 0 ? `<div style="width:${wPref}%;background:#0891b2;"></div>` : ''}
+              ${decodeWinMs > 0 ? `<div style="width:${wDec}%;background:#0f52ee;"></div>` : ''}
               ${toolMs > 0 ? `<div style="width:${wTool}%;background:#059669;"></div>` : ''}
             </div>
           </div>
@@ -3439,7 +3434,6 @@
       // Telemetry Tab
       const tps = computeRustTps(metrics);
       el('telDecodeSpeed').textContent = tps.decodeTps;
-      el('telEffectiveTps').textContent = fmtSpeed(metrics.tokens_per_sec);
       el('telPrefillSpeed').textContent = tps.prefillTps;
       el('telTtft').textContent = metrics.ttft_ms ? `${(metrics.ttft_ms / 1000).toFixed(2)}s` : '--';
       el('telDecodeTime').textContent = `${(tps.decodeMs / 1000).toFixed(2)}s`;
@@ -3860,7 +3854,7 @@
         copyText = el('diffCodeBlock').dataset.rawText || el('diffCodeBlock').textContent;
       } else if (state.activeTab === 'telemetry') {
         const tps = computeRustTps(metrics);
-        copyText = `Turn #${turn?.turn || 0} Telemetry:\n- Pure decode: ${tps.decodeTps}\n- Turn effective: ${fmtSpeed(metrics.tokens_per_sec)}\n- Prefill Rate: ${tps.prefillTps}\n- TTFT: ${metrics.ttft_ms || 0} ms\n- Prompt: ${metrics.prompt_tokens || 0} (Cached: ${metrics.cached_tokens || 0})\n- Completion: ${metrics.completion_tokens || 0}`;
+        copyText = `Turn #${turn?.turn || 0} Telemetry:\n- Pure decode: ${tps.decodeTps}\n- Prefill Rate: ${tps.prefillTps}\n- TTFT: ${metrics.ttft_ms || 0} ms\n- Prompt: ${metrics.prompt_tokens || 0} (Cached: ${metrics.cached_tokens || 0})\n- Completion: ${metrics.completion_tokens || 0}`;
       } else {
         copyText = el('rawEventJson').dataset.rawText || el('rawEventJson').textContent;
       }

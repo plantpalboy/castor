@@ -1,8 +1,8 @@
 //! OpenAI-compatible chat client: streaming SSE and non-streaming.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -338,6 +338,8 @@ pub enum TimingSource {
     Sglang,
     /// vLLM per-request `metrics{}` block (`--enable-per-request-metrics`).
     Vllm,
+    /// Seppia `GET /v1/stats` / `GET /v1/logs` exact per-request timing.
+    Seppia,
 }
 
 impl TimingSource {
@@ -348,6 +350,7 @@ impl TimingSource {
             Self::LlamaCpp => "llama.cpp",
             Self::Sglang => "sglang",
             Self::Vllm => "vllm",
+            Self::Seppia => "seppia",
         }
     }
 }
@@ -668,6 +671,9 @@ impl EngineClient {
         // subsequent deltas continue the previous slot.
         let mut last_tool_call_index: Option<usize> = None;
         let mut engine_timing = EngineTiming::default();
+        // The completion's SSE `id` (`chatcmpl-...`): the key Seppia's
+        // `GET /v1/logs` uses to attribute an exact timing record.
+        let mut response_id: Option<String> = None;
         let mut detector = crate::engine::sanitize::RepetitionDetector::new();
 
         while let Some(chunk) = stream.next().await {
@@ -685,6 +691,14 @@ impl EngineClient {
                         } else {
                             Some(reasoning_content)
                         };
+                        enrich_engine_timing_seppia(
+                            self,
+                            &mut engine_timing,
+                            response_id.as_deref(),
+                            prompt_tokens,
+                            completion_tokens,
+                        )
+                        .await;
                         return Ok(assemble(
                             &content,
                             rc,
@@ -707,6 +721,11 @@ impl EngineClient {
                 if let Some(error) = frame.get("error") {
                     return Err(EngineError::Sse(format!("upstream error: {error}")));
                 }
+                if response_id.is_none()
+                    && let Some(id) = frame.get("id").and_then(Value::as_str)
+                {
+                    response_id = Some(id.to_string());
+                }
                 if let Some(timing) = extract_engine_timing(&frame) {
                     engine_timing = timing;
                 }
@@ -724,11 +743,7 @@ impl EngineClient {
                     if let Some(k) = parsed.cached_tokens {
                         cached_tokens = Some(k);
                     }
-                    check_reasoning_budget(
-                        reasoning_tokens,
-                        &reasoning_content,
-                        max_turn_reasoning_tokens,
-                    )?;
+                    check_reasoning_budget(reasoning_tokens, max_turn_reasoning_tokens)?;
                 }
                 for choice in frame
                     .get("choices")
@@ -760,11 +775,7 @@ impl EngineClient {
                             return Err(repetition_loop_err(rep));
                         }
                         reasoning_content.push_str(r);
-                        check_reasoning_budget(
-                            reasoning_tokens,
-                            &reasoning_content,
-                            max_turn_reasoning_tokens,
-                        )?;
+                        check_reasoning_budget(reasoning_tokens, max_turn_reasoning_tokens)?;
                     }
                     if let Some(c) = delta
                         .get("content")
@@ -850,6 +861,14 @@ impl EngineClient {
         } else {
             Some(reasoning_content)
         };
+        enrich_engine_timing_seppia(
+            self,
+            &mut engine_timing,
+            response_id.as_deref(),
+            prompt_tokens,
+            completion_tokens,
+        )
+        .await;
         Ok(assemble(
             &content,
             rc,
@@ -932,7 +951,16 @@ impl EngineClient {
                     .filter(|s| !s.trim().is_empty())
             })
             .map(String::from);
-        let engine_timing = extract_engine_timing(&body).unwrap_or_default();
+        let mut engine_timing = extract_engine_timing(&body).unwrap_or_default();
+        let response_id = body.get("id").and_then(Value::as_str);
+        enrich_engine_timing_seppia(
+            self,
+            &mut engine_timing,
+            response_id,
+            prompt_tokens,
+            completion_tokens,
+        )
+        .await;
         Ok(assemble(
             &content,
             reasoning_content,
@@ -1131,6 +1159,206 @@ pub fn parse_usage_tokens(usage: &Value) -> ParsedUsageTokens {
     }
 }
 
+/// Base URLs whose engine has answered 404/405/501 to the Seppia
+/// `GET /v1/stats` probe. Engines without the endpoint are memoized here so
+/// the probe runs at most once per process per `base_url`; every other
+/// engine keeps paying one probe per completion whose inline timing block is
+/// absent.
+static SEPPIA_UNSUPPORTED_BASE_URLS: LazyLock<std::sync::Mutex<BTreeSet<String>>> =
+    LazyLock::new(|| std::sync::Mutex::new(BTreeSet::new()));
+
+/// Timeout for the Seppia `/v1/stats` and `/v1/logs` enrichment probes.
+const SEPPIA_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Outcome of the Seppia timing-enrichment probe.
+enum SeppiaEnrich {
+    /// `GET /v1/stats` answered with a `last_request` block that exactly
+    /// attributes this completion's prompt and generated token counts.
+    Stats(Value),
+    /// `last_request` does not attribute this completion (a concurrent
+    /// request overwrote it); the caller may fall back to `GET /v1/logs`.
+    StatsMismatch,
+    /// The engine answered 404/405/501: no Seppia timing surface.
+    Unsupported,
+    /// Any other probe failure (timeout, connection error, bad JSON). The
+    /// completion proceeds without engine timing enrichment.
+    Failed,
+}
+
+/// One exact per-request timing record parsed from a Seppia surface.
+struct SeppiaTiming {
+    prompt_tokens: u64,
+    reused_tokens: u64,
+    generated_tokens: u64,
+    prefill_s: f64,
+    decode_s: f64,
+}
+
+fn seppia_timing_from_value(v: &Value) -> Option<SeppiaTiming> {
+    let uint = |k: &str| v.get(k).and_then(Value::as_u64);
+    let float = |k: &str| v.get(k).and_then(Value::as_f64).filter(|x| x.is_finite());
+    Some(SeppiaTiming {
+        prompt_tokens: uint("prompt_tokens")?,
+        reused_tokens: uint("reused_tokens").unwrap_or(0),
+        generated_tokens: uint("generated_tokens")?,
+        prefill_s: float("prefill_s")?,
+        decode_s: float("decode_s")?,
+    })
+}
+
+/// Probe `GET {base_url}/stats` for this completion's exact engine timing.
+async fn seppia_probe_stats(client: &EngineClient, response_id: Option<&str>) -> SeppiaEnrich {
+    let url = format!(
+        "{}/stats",
+        client.base_url.trim_end_matches('/')
+    );
+    let mut req = client
+        .http
+        .get(&url)
+        .timeout(SEPPIA_PROBE_TIMEOUT);
+    if let Some(key) = &client.api_key {
+        req = req.bearer_auth(key);
+    }
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(_) => return SeppiaEnrich::Failed,
+    };
+    match resp.status().as_u16() {
+        404 | 405 | 501 => return SeppiaEnrich::Unsupported,
+        200..=299 => {}
+        _ => return SeppiaEnrich::Failed,
+    }
+    let body: Value = match resp.json().await {
+        Ok(v) => v,
+        Err(_) => return SeppiaEnrich::Failed,
+    };
+    let Some(last) = body.get("last_request") else {
+        return SeppiaEnrich::Failed;
+    };
+    // A `response_id` echo lets a concurrent request that overwrote
+    // `last_request` be detected before its numbers are trusted.
+    if let (Some(want), Some(got)) = (response_id, last.get("response_id").and_then(Value::as_str))
+        && want != got
+    {
+        return SeppiaEnrich::StatsMismatch;
+    }
+    SeppiaEnrich::Stats(last.clone())
+}
+
+/// Probe `GET {base_url}/logs`, scanning lines in reverse for the one
+/// carrying this completion's `response_id`, and parse its exact
+/// `prefilled=` / `generated=` / `prefill_s=` / `decode_s=` fields.
+async fn seppia_probe_logs(client: &EngineClient, response_id: &str) -> Option<SeppiaTiming> {
+    let url = format!(
+        "{}/logs",
+        client.base_url.trim_end_matches('/')
+    );
+    let mut req = client
+        .http
+        .get(&url)
+        .timeout(SEPPIA_PROBE_TIMEOUT);
+    if let Some(key) = &client.api_key {
+        req = req.bearer_auth(key);
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let text = resp.text().await.ok()?;
+    // Newest line first: the matching request is the most recent one.
+    for line in text.lines().rev() {
+        if !line.contains(response_id) {
+            continue;
+        }
+        let field = |key: &str| -> Option<f64> {
+            let start = line.find(&format!("{key}="))? + key.len() + 1;
+            let rest = &line[start..];
+            let end = rest
+                .find([' ', ',', '\n', '\r'])
+                .unwrap_or(rest.len());
+            rest[..end].trim().parse::<f64>().ok()
+        };
+        let uint_field = |key: &str| -> Option<u64> { field(key).map(|v| v.max(0.0) as u64) };
+        return Some(SeppiaTiming {
+            prompt_tokens: uint_field("prefilled")?,
+            reused_tokens: uint_field("reused").unwrap_or(0),
+            generated_tokens: uint_field("generated")?,
+            prefill_s: field("prefill_s")?,
+            decode_s: field("decode_s")?,
+        });
+    }
+    None
+}
+
+/// Merge an exact Seppia timing record into the engine timing block, gated
+/// on exact attribution against the usage counts this completion reported.
+fn apply_seppia_timing(
+    timing: &mut EngineTiming,
+    t: &SeppiaTiming,
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+) {
+    if let Some(p) = prompt_tokens
+        && t.prompt_tokens != p
+    {
+        return;
+    }
+    if let Some(c) = completion_tokens
+        && t.generated_tokens != c
+    {
+        return;
+    }
+    let fresh = t.prompt_tokens.saturating_sub(t.reused_tokens);
+    if fresh > 0 && t.prefill_s > 0.0 {
+        timing.prompt_tokens = Some(fresh);
+        timing.prompt_ms = Some(t.prefill_s * 1000.0);
+    }
+    if t.generated_tokens > 0 && t.decode_s > 0.0 {
+        timing.decode_tokens = Some(t.generated_tokens);
+        timing.decode_ms = Some(t.decode_s * 1000.0);
+    }
+    timing.source = TimingSource::Seppia;
+}
+
+/// Enrich a completion's engine timing from Seppia's exact per-request
+/// telemetry when the inline `timings` block is absent: `GET /v1/stats`
+/// first, falling back to `GET /v1/logs` keyed on the completion's SSE
+/// `id` when `last_request` no longer attributes this completion. Engines
+/// answering 404/405/501 are memoized so the probe never repeats for them.
+async fn enrich_engine_timing_seppia(
+    client: &EngineClient,
+    timing: &mut EngineTiming,
+    response_id: Option<&str>,
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+) {
+    if timing.prompt_ms.is_some() || timing.decode_ms.is_some() {
+        return;
+    }
+    let base = client.base_url.trim_end_matches('/').to_string();
+    if SEPPIA_UNSUPPORTED_BASE_URLS.lock().unwrap().contains(&base) {
+        return;
+    }
+    match seppia_probe_stats(client, response_id).await {
+        SeppiaEnrich::Stats(last) => {
+            if let Some(t) = seppia_timing_from_value(&last) {
+                apply_seppia_timing(timing, &t, prompt_tokens, completion_tokens);
+            }
+        }
+        SeppiaEnrich::StatsMismatch => {
+            if let Some(id) = response_id
+                && let Some(t) = seppia_probe_logs(client, id).await
+            {
+                apply_seppia_timing(timing, &t, prompt_tokens, completion_tokens);
+            }
+        }
+        SeppiaEnrich::Unsupported => {
+            SEPPIA_UNSUPPORTED_BASE_URLS.lock().unwrap().insert(base);
+        }
+        SeppiaEnrich::Failed => {}
+    }
+}
+
 fn repetition_loop_err(rep: crate::engine::sanitize::Repetition) -> EngineError {
     let preview: String = rep.pattern.chars().take(120).collect();
     EngineError::RepetitionLoop {
@@ -1142,17 +1370,16 @@ fn repetition_loop_err(rep: crate::engine::sanitize::Repetition) -> EngineError 
 
 fn check_reasoning_budget(
     reasoning_tokens: Option<u64>,
-    reasoning_content: &str,
     limit: u32,
 ) -> Result<(), EngineError> {
     if limit == 0 {
         return Ok(());
     }
-    let est_tokens = (reasoning_content.len() / 3) as u64;
-    let observed = reasoning_tokens.unwrap_or(0).max(est_tokens);
-    if observed > u64::from(limit) {
+    // The budget gate reads only the engine-reported reasoning-token count;
+    // streamed text length is never converted into a token estimate.
+    if reasoning_tokens.unwrap_or(0) > u64::from(limit) {
         return Err(EngineError::ReasoningBudgetExceeded {
-            tokens: observed,
+            tokens: reasoning_tokens.unwrap_or(0),
             limit,
         });
     }
@@ -1358,63 +1585,21 @@ fn assemble(
     }
 
     let total = t0.elapsed();
-    let tokens = completion_tokens.or_else(|| {
-        if final_content.is_empty() {
-            None
-        } else {
-            Some((final_content.len() / 4).max(1) as u64)
-        }
-    });
-    let reasoning_tokens = match reasoning_tokens {
-        Some(parsed) => {
-            if let Some(rc) = reasoning_content
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-            {
-                // Engines like Strata stream real `reasoning_content`
-                // deltas yet report a placeholder `reasoning_tokens: 1` in usage.
-                // Never let a parsed value below the streamed char estimate win:
-                // take the max of both (the /3 divisor matches
-                // `check_reasoning_budget` so accounting and budget agree).
-                let est = (rc.len() / 3).max(1) as u64;
-                let capped = completion_tokens
-                    .filter(|&c| c > 0)
-                    .map_or(est, |c| est.min(c));
-                Some(parsed.max(capped))
-            } else {
-                Some(parsed)
-            }
-        }
-        None => {
-            if let Some(rc) = reasoning_content
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-            {
-                let est = (rc.len() / 3).max(1) as u64;
-                let capped = completion_tokens
-                    .filter(|&c| c > 0)
-                    .map_or(est, |c| est.min(c));
-                Some(capped)
-            } else {
-                None
-            }
-        }
-    };
-    // Report true decode velocity, not the TTFT-diluted
-    // whole-request rate. Prefer engine-measured decode timing when present;
-    // otherwise fall back to client-side (total - ttft), floored at 1 ms.
-    let decode_window_ms = match (engine_timing.decode_tokens, engine_timing.decode_ms) {
-        (Some(_), Some(ms)) if ms > 0.0 => Some(ms),
-        _ => match (total.as_secs_f64() * 1000.0, ttft) {
-            (total_ms, Some(t)) => Some((total_ms - t.as_secs_f64() * 1000.0).max(1.0)),
-            _ => None,
-        },
-    };
-    let tokens_per_sec = match (tokens, decode_window_ms) {
-        (Some(t), Some(ms)) if ms > 0.0 => Some(t as f64 / (ms / 1000.0)),
-        (Some(t), _) => Some(t as f64 / total.as_secs_f64().max(f64::EPSILON)),
-        (None, _) => None,
-    };
+    // Reasoning tokens are recorded exactly as the engine reported them in
+    // `completion_tokens_details.reasoning_tokens`; a turn whose engine
+    // published no count records zero. Streamed text length is never
+    // converted into a token estimate.
+    let reasoning_tokens = Some(reasoning_tokens.unwrap_or(0));
+    // Effective throughput is engine-measured only: the engine's decoded
+    // token count over the engine's decode window. Client wall clock never
+    // becomes a rate figure; without engine decode timing the rate stays
+    // unavailable rather than being approximated.
+    let tokens_per_sec = engine_timing
+        .decode_tokens
+        .or(completion_tokens)
+        .zip(engine_timing.decode_ms)
+        .filter(|(_, ms)| *ms > 0.0)
+        .map(|(n, ms)| n as f64 / (ms / 1000.0));
     Completion {
         content: final_content,
         reasoning_content,
@@ -1442,7 +1627,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
-    use axum::routing::post;
+    use axum::routing::{get, post};
     use futures_util::stream;
     use std::path::PathBuf;
 
@@ -1656,23 +1841,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ttft_and_velocity_present() {
+    async fn ttft_present_and_no_client_side_velocity_fabrication() {
         let app = Router::new().route("/chat/completions", post(metrics_handler));
         let base = start(app).await;
         let client = EngineClient::from_config(&test_config(&base)).unwrap();
         let out = client.chat(&[msg()], &[], true, None).await.unwrap();
         assert!(out.metrics.ttft_ms.is_some());
-        assert!(out.metrics.tokens_per_sec.is_some());
+        // The engine published no decode timing, so no rate is fabricated:
+        // client wall clock never becomes a throughput figure.
+        assert!(out.metrics.tokens_per_sec.is_none());
         assert!(out.metrics.total_ms > 0.0);
         assert_eq!(out.metrics.completion_tokens, Some(5));
     }
 
-    /// Strata streams real `reasoning_content` deltas but
-    /// reports a placeholder `completion_tokens_details.reasoning_tokens: 1`.
-    /// 600 streamed reasoning chars at the budget-consistent /3 divisor must
-    /// dominate the bogus parsed value: `reasoning_tokens >= 180`, never `1`.
+    /// Reasoning tokens are recorded exactly as the engine reported them:
+    /// 600 streamed reasoning chars with a reported
+    /// `completion_tokens_details.reasoning_tokens: 1` must yield exactly 1,
+    /// never a char-divided estimate.
     #[tokio::test]
-    async fn bogus_parsed_reasoning_tokens_never_overwrite_streamed_estimate() {
+    async fn reasoning_tokens_record_only_the_engine_reported_count() {
         async fn bogus_usage_handler() -> axum::response::Response {
             // 600 varied reasoning chars (avoids the repetition detector):
             // chunks of 120 chars each so no single delta trips char-repeat.
@@ -1706,13 +1893,9 @@ mod tests {
             .metrics
             .reasoning_tokens
             .expect("reasoning_tokens must be populated");
-        assert!(
-            rt >= 180,
-            "streamed 600-char reasoning must yield >= 180 tokens (600/3), got {rt}"
-        );
-        assert!(
-            rt < 220,
-            "must not exceed the reported completion total: {rt}"
+        assert_eq!(
+            rt, 1,
+            "the engine-reported count is recorded verbatim, never estimated from text length: {rt}"
         );
     }
 
@@ -2706,8 +2889,10 @@ I will list the directory:
         );
     }
 
+    /// Usage without `completion_tokens_details` reports no reasoning count:
+    /// the turn records zero, never a char-divided estimate.
     #[tokio::test]
-    async fn stream_estimates_reasoning_tokens_when_usage_omits_details() {
+    async fn stream_records_zero_reasoning_tokens_when_usage_omits_details() {
         async fn reasoning_stream_handler() -> axum::response::Response {
             let reasoning =
                 "Step 1: inspect the telemetry rollup and provider usage parser carefully.";
@@ -2737,8 +2922,8 @@ I will list the directory:
         let rt = comp
             .metrics
             .reasoning_tokens
-            .expect("reasoning_tokens must be populated when reasoning_content streamed");
-        assert!(rt > 0 && rt <= 20, "unexpected reasoning_tokens: {rt}");
+            .expect("reasoning_tokens must be populated");
+        assert_eq!(rt, 0, "no engine-reported count means zero, never an estimate: {rt}");
     }
 
     #[test]
@@ -2921,5 +3106,207 @@ I will list the directory:
                 );
             }
         }
+    }
+
+    /// Build an SSE stream whose frames carry a `chatcmpl-*` id, a usage
+    /// block, and NO inline timings block, so the Seppia enrichment path is
+    /// the only source of engine timing.
+    fn seppia_stream_frames(response_id: &str) -> Vec<String> {
+        vec![
+            json!({"id": response_id, "choices": [{"delta": {"content": "hello"}}]}).to_string(),
+            json!({
+                "id": response_id,
+                "choices": [{"delta": {}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1200, "completion_tokens": 100}
+            })
+            .to_string(),
+            "[DONE]".to_string(),
+        ]
+    }
+
+    /// SSE response built from owned, pre-serialized frames.
+    fn sse_response_frames(frames: &[String]) -> axum::response::Response {
+        let borrowed: Vec<&str> = frames.iter().map(String::as_str).collect();
+        sse_response(&borrowed)
+    }
+
+    /// `/v1/stats` exact attribution populates the exact engine timing
+    /// fields: fresh prompt tokens and prefill seconds become the prefill
+    /// pair, generated tokens and decode seconds become the decode pair.
+    #[tokio::test]
+    async fn seppia_stats_exact_match_populates_engine_timings() {
+        let stats_hit = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let logs_hit = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stats = stats_hit.clone();
+        let logs = logs_hit.clone();
+        let app = Router::new()
+            .route(
+                "/chat/completions",
+                post(|| async move {
+                    sse_response_frames(&seppia_stream_frames("chatcmpl-exact"))
+                }),
+            )
+            .route(
+                "/stats",
+                get(move || {
+                    let stats = stats.clone();
+                    async move {
+                        stats.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        axum::Json(json!({
+                            "last_request": {
+                                "response_id": "chatcmpl-exact",
+                                "prompt_tokens": 1200,
+                                "reused_tokens": 1000,
+                                "generated_tokens": 100,
+                                "prefill_s": 0.5,
+                                "decode_s": 2.0
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/logs",
+                get(move || {
+                    let logs = logs.clone();
+                    async move {
+                        logs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        axum::response::IntoResponse::into_response(
+                            axum::http::StatusCode::NOT_IMPLEMENTED,
+                        )
+                    }
+                }),
+            );
+        let base = start(app).await;
+        let client = EngineClient::from_config(&test_config(&base)).unwrap();
+        let out = client.chat(&[msg()], &[], true, None).await.unwrap();
+        let eng = &out.metrics.engine;
+        assert_eq!(eng.source, TimingSource::Seppia);
+        assert_eq!(eng.prompt_tokens, Some(200), "1200 - 1000 fresh tokens");
+        assert_eq!(eng.prompt_ms, Some(500.0));
+        assert_eq!(eng.decode_tokens, Some(100));
+        assert_eq!(eng.decode_ms, Some(2000.0));
+        assert_eq!(stats_hit.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(logs_hit.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A `last_request` whose `response_id` does not attribute to this
+    /// completion falls back to `/v1/logs`, keyed on the streamed
+    /// `chatcmpl-*` id, and parses the exact key=value fields.
+    #[tokio::test]
+    async fn seppia_stats_mismatch_falls_back_to_logs_by_response_id() {
+        let app = Router::new()
+            .route(
+                "/chat/completions",
+                post(|| async move {
+                    sse_response_frames(&seppia_stream_frames("chatcmpl-fallback"))
+                }),
+            )
+            .route(
+                "/stats",
+                get(|| async move {
+                    axum::Json(json!({
+                        "last_request": {
+                            "response_id": "chatcmpl-someone-else",
+                            "prompt_tokens": 9999,
+                            "reused_tokens": 0,
+                            "generated_tokens": 9999,
+                            "prefill_s": 9.0,
+                            "decode_s": 9.0
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/logs",
+                get(|| async move {
+                    let body = concat!(
+                        "2026-12-11T04:00:00Z INFO request done response_id=chatcmpl-old prefilled=10 generated=10 prefill_s=0.1 decode_s=0.1\n",
+                        "2026-12-11T04:28:00Z INFO request done response_id=chatcmpl-fallback prefilled=1200 reused=1000 generated=100 prefill_s=0.25 decode_s=1.5\n",
+                        "2026-12-11T04:29:00Z INFO unrelated line\n",
+                    );
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/plain")],
+                        body,
+                    )
+                }),
+            );
+        let base = start(app).await;
+        let client = EngineClient::from_config(&test_config(&base)).unwrap();
+        let out = client.chat(&[msg()], &[], true, None).await.unwrap();
+        let eng = &out.metrics.engine;
+        assert_eq!(eng.source, TimingSource::Seppia);
+        assert_eq!(eng.prompt_tokens, Some(200));
+        assert_eq!(eng.prompt_ms, Some(250.0));
+        assert_eq!(eng.decode_tokens, Some(100));
+        assert_eq!(eng.decode_ms, Some(1500.0));
+    }
+
+    /// A 404 from `/stats` is memoized per `base_url`: the probe runs once
+    /// and every later completion from the same engine skips it entirely.
+    #[tokio::test]
+    async fn seppia_stats_404_is_memoized_per_base_url() {
+        let stats_hit = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = stats_hit.clone();
+        let base = {
+            let app = Router::new()
+                .route(
+                    "/chat/completions",
+                    post(|| async move {
+                        sse_response_frames(&seppia_stream_frames("chatcmpl-404"))
+                    }),
+                )
+                .route(
+                    "/stats",
+                    get(move || {
+                        let counter = counter.clone();
+                        async move {
+                            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            axum::response::IntoResponse::into_response(
+                                axum::http::StatusCode::NOT_FOUND,
+                            )
+                        }
+                    }),
+                );
+            start(app).await
+        };
+        let client = EngineClient::from_config(&test_config(&base)).unwrap();
+        for _ in 0..3 {
+            let out = client.chat(&[msg()], &[], true, None).await.unwrap();
+            assert!(out.metrics.engine.prompt_ms.is_none());
+        }
+        assert_eq!(
+            stats_hit.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the 404 must be memoized: exactly one /stats probe for three completions"
+        );
+    }
+
+    /// A completion whose inline `timings` block is complete never pays for
+    /// a Seppia probe.
+    #[tokio::test]
+    async fn inline_timings_skip_the_seppia_probe() {
+        let app = Router::new()
+            .route(
+                "/chat/completions",
+                post(|| async {
+                    sse_response(&[
+                            r#"{"id":"chatcmpl-inline","choices":[{"delta":{"content":"hi"}}]}"#,
+                            r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5},"timings":{"prompt_n":10,"prompt_ms":50.0,"predicted_n":5,"predicted_ms":100.0}}"#,
+                            "[DONE]",
+                    ])
+                }),
+            )
+            .route(
+                "/stats",
+                get(|| async move {
+                    axum::response::IntoResponse::into_response(axum::http::StatusCode::NOT_FOUND)
+                }),
+            );
+        let base = start(app).await;
+        let client = EngineClient::from_config(&test_config(&base)).unwrap();
+        let out = client.chat(&[msg()], &[], true, None).await.unwrap();
+        assert_eq!(out.metrics.engine.prompt_ms, Some(50.0));
+        assert_eq!(out.metrics.engine.prompt_tokens, Some(10));
     }
 }

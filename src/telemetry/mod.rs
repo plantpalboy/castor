@@ -148,9 +148,17 @@ pub struct V2CohortStats {
     pub median_ttft_ms: Option<f64>,
 }
 
-/// Start of the certified v2 serving-engine cohort (Qwen4-Strata): dispatch
-/// turns stamped at or after this instant contribute to [`V2CohortStats`].
-pub const V2_ENGINE_CUTOFF: &str = "2026-12-05T00:00:00.000Z";
+/// Start of the certified v2 serving-engine cohort: dispatch turns stamped
+/// at or after this instant contribute to [`V2CohortStats`]. The instant is
+/// the finalization timestamp of the current serving-engine config, so
+/// headline velocity aggregates only turns the finalized config produced —
+/// earlier engines never blend in.
+pub const V2_ENGINE_CUTOFF: &str = "2026-12-11T04:28:35.000Z";
+
+/// The v2 cohort cutoff as raw epoch milliseconds: the finalized current
+/// config's timestamp (`2026-12-11T04:28:35Z`), the single integer form of
+/// [`V2_ENGINE_CUTOFF`] used wherever the cutoff is compared numerically.
+pub const V2_CUTOFF_MS: u64 = 1_796_963_315_050;
 
 /// Minimum decode-token count for a per-request decode sample to count toward
 /// the cohort p95/peak rates (a tiny request cannot measure a steady rate).
