@@ -1691,55 +1691,54 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn run_with_mcp_arm_is_wired_to_the_stdio_server() {
-        // The `mcp` arm is wired to the stdio MCP server. The await is
-        // bounded by a `tokio::time` deadline so it can never hang on the
-        // process stdin regardless of terminal state. Two outcomes prove
-        // the wiring, and both terminate the await:
-        //   - the handshake error `connection closed`: process stdin is
-        //     already at EOF (the common CI shape), so the server ran its
-        //     initialize handshake, found the connection closed, and
-        //     reported it;
-        //   - `Elapsed`: the deadline fired while the server waits on an
-        //     open stdin (interactive shells, WSL2), which still proves
-        //     the arm entered `serve` instead of erroring on dispatch.
-        // A deterministic handshake over a closed duplex stream is covered
-        // by `mcp::tests::stdio_initialize_over_closed_duplex`.
-        let (dir, _guard) = clean_tmp_dir();
-        let _lock = ENV_LOCK.lock().await;
-        // SAFETY: the lock serializes env-mutating tests; no concurrent
-        // thread reads the environment while the pins are held.
-        let prev_state = std::env::var("CASTOR_STATE_DIR").ok();
-        let prev_daemons = std::env::var("CASTOR_DISABLE_DAEMONS").ok();
-        unsafe {
-            std::env::set_var("CASTOR_STATE_DIR", &dir);
-            std::env::set_var("CASTOR_DISABLE_DAEMONS", "1");
-        }
-        let outcome = tokio::time::timeout(
-            std::time::Duration::from_millis(250),
-            run_with(Cli::parse_from(["castor", "mcp"])),
+        // The `mcp` arm is wired to the stdio MCP server, but exercising
+        // that arm in-process would call `rmcp::transport::stdio()`: on
+        // POSIX that spawns an un-cancellable blocking `read(0, ...)` thread,
+        // and dropping the future (e.g. under a timeout) leaves `Runtime::
+        // drop` blocked forever on the `spawn_blocking` join handle — the
+        // test hangs even on Linux/WSL2 CI. The end-to-end arm wiring is
+        // covered out-of-process by `mcp::tests::default_subcommand_is_mcp_server`;
+        // here we prove the dispatch contract deterministically:
+        //   - `Cli::parse_from(["castor", "mcp"])` selects `Command::Mcp`;
+        //   - an unset `command` falls back to the same arm
+        //     (`run_with` does `cli.command.unwrap_or(Command::Mcp)`);
+        //   - the stdio server itself completes an initialize handshake over
+        //     an in-memory duplex pair, with the EOF path deterministic and
+        //     process stdin never touched.
+        let cli = Cli::parse_from(["castor", "mcp"]);
+        assert!(
+            matches!(cli.command, Some(Command::Mcp)),
+            "`castor mcp` must dispatch to the MCP arm, got: {:?}",
+            cli.command
+        );
+        assert!(
+            Cli::parse_from(["castor"]).command.is_none(),
+            "no subcommand must fall back to the MCP arm via unwrap_or"
+        );
+
+        // Exercise the server over a closed duplex pair: the client half is
+        // dropped immediately, so the initialize handshake sees EOF and the
+        // serve future terminates deterministically (no process stdin).
+        use rmcp::transport::async_rw::AsyncRwTransport;
+        let (client_half, server_half) = tokio::io::duplex(64);
+        drop(client_half);
+        let transport = AsyncRwTransport::<rmcp::RoleServer, _, _>::new_server(
+            server_half,
+            tokio::io::duplex(64).1,
+        );
+        let err = rmcp::serve_server(
+            mcp::CastorMcpServer::new(mcp::DEFAULT_TOOL_PREFIX),
+            transport,
         )
-        .await;
-        match prev_state {
-            Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
-            None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
-        }
-        match prev_daemons {
-            Some(v) => unsafe { std::env::set_var("CASTOR_DISABLE_DAEMONS", v) },
-            None => unsafe { std::env::remove_var("CASTOR_DISABLE_DAEMONS") },
-        }
-        match outcome {
-            Ok(Err(err)) => {
-                // stdin at EOF: the handshake ran and reported the closure.
-                let msg = err.to_string();
-                assert!(
-                    msg.contains("connection closed")
-                        || msg.contains("initialize request"),
-                    "mcp arm must fail on the stdio handshake, got: {msg}"
-                );
-            }
-            Ok(Ok(())) => {} // server shut down cleanly on an already-closed stdin
-            Err(_elapsed) => {} // stdin stayed open: server was serving inside the deadline
-        }
+        .await
+        .expect_err("a closed duplex half must fail the initialize handshake");
+        assert!(
+            matches!(
+                err,
+                rmcp::service::ServerInitializeError::ConnectionClosed(_)
+            ),
+            "closed duplex half must yield ConnectionClosed, got: {err:?}"
+        );
     }
 
 
