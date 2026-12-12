@@ -523,27 +523,6 @@ pub(crate) fn in_flight_context_tokens(
     }
 }
 
-pub fn resumed_history_tokens(state: &StateDir, session_id: &str, max_context: Option<u32>) -> u32 {
-    let Some(mc) = max_context else {
-        return 0;
-    };
-    if mc == 0 {
-        return 0;
-    }
-    let Some(history) = load_messages(state, session_id) else {
-        return 0;
-    };
-    if history.is_empty() {
-        return 0;
-    }
-    let wm = in_flight_ceiling_tokens(mc as usize);
-    if history_tokens(&history) <= wm {
-        history_tokens(&history) as u32
-    } else {
-        0
-    }
-}
-
 /// Resume decision for a persisted history: the approximate token cost of
 /// `history` plus the new user prompt must stay within `watermark_tokens`
 /// (90% of `max_context`, aligned with the in-flight ceiling). `0`

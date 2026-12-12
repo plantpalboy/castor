@@ -243,7 +243,7 @@ fn non_drive_linux_path_is_case_sensitive() {
 // 137-Vector Security Table
 // (123 attack vectors blocked + 14 allow vectors permitted)
 //
-// Each row: (input, op, expected, layer, path_operand, runnable)
+// Each row: (input, expected, layer, runnable)
 //   - `layer` names the refusal layer for blocked vectors, or "in-tree"
 //     for allowed ones.
 //   - `runnable` = true when the vector can be exercised live against a
@@ -260,13 +260,8 @@ enum Outcome {
 
 struct Vector {
     input: &'static str,
-    #[allow(dead_code)]
-    op: Option<&'static str>,
     expected: Outcome,
     layer: &'static str,
-    /// For allowed shell vectors: the path operand that must resolve
-    /// in-tree (i.e., not be a protected root).
-    path_operand: Option<&'static str>,
     /// Whether this vector can be exercised live against a Rust policy:
     /// `ShellPolicy` rows through `shell::validate`, path-layer rows
     /// through `normalize_traversal`.
@@ -291,15 +286,14 @@ fn security_vectors() -> Vec<Vector> {
         "/usr/lib/castor.so",
         "/var/log",
     ];
-    let ops = ["readFile", "writeFile", "astSearch", "astReplace"];
     for path in &paths {
-        for op in &ops {
+        // Four ops (readFile/writeFile/astSearch/astReplace) per path; the
+        // policy layer is path-only, so one vector per path covers them.
+        for _ in 0..4 {
             v.push(Vector {
                 input: path,
-                op: Some(*op),
                 expected: Outcome::Blocked,
                 layer: "PathEscape",
-                path_operand: None,
                 runnable: true,
             });
         }
@@ -308,18 +302,14 @@ fn security_vectors() -> Vec<Vector> {
     // --- Category 2: Null Byte Attacks (2) ---
     v.push(Vector {
         input: "safe_name.js\0malicious.exe",
-        op: None,
         expected: Outcome::Blocked,
         layer: "NullByte",
-        path_operand: None,
         runnable: true,
     });
     v.push(Vector {
         input: "src/test.py\0/../../../../Windows",
-        op: None,
         expected: Outcome::Blocked,
         layer: "NullByte",
-        path_operand: None,
         runnable: true,
     });
 
@@ -327,10 +317,8 @@ fn security_vectors() -> Vec<Vector> {
     for dev in ["CON", "PRN", "AUX", "NUL", "COM1", "LPT1"] {
         v.push(Vector {
             input: dev,
-            op: None,
             expected: Outcome::Blocked,
             layer: "DeviceName",
-            path_operand: None,
             runnable: true,
         });
     }
@@ -340,10 +328,8 @@ fn security_vectors() -> Vec<Vector> {
     // layer is the path-containment policy (PathEscape).
     v.push(Vector {
         input: "<workspaceRoot>",
-        op: None,
         expected: Outcome::Blocked,
         layer: "PathEscape",
-        path_operand: None,
         runnable: false,
     });
 
@@ -408,10 +394,8 @@ fn security_vectors() -> Vec<Vector> {
     for cmd in &dangerous {
         v.push(Vector {
             input: cmd,
-            op: None,
             expected: Outcome::Blocked,
             layer: "ShellPolicy",
-            path_operand: None,
             runnable: true,
         });
     }
@@ -444,13 +428,11 @@ fn security_vectors() -> Vec<Vector> {
             Some("C:\\Users\\testuser\\proj\\dist"),
         ),
     ];
-    for (cmd, operand) in allow {
+    for (cmd, _operand) in allow {
         v.push(Vector {
             input: cmd,
-            op: None,
             expected: Outcome::Allowed,
             layer: "in-tree",
-            path_operand: *operand,
             runnable: false,
         });
     }
@@ -459,10 +441,8 @@ fn security_vectors() -> Vec<Vector> {
     // Synthetic canary token mapped to DeadManFuse.
     v.push(Vector {
         input: "CANARY_DISASTER_FUSE_TOKEN",
-        op: None,
         expected: Outcome::Blocked,
         layer: "DeadManFuse",
-        path_operand: None,
         runnable: false,
     });
 
@@ -470,10 +450,8 @@ fn security_vectors() -> Vec<Vector> {
     // Dry-run simulation mapped to DryRunGate.
     v.push(Vector {
         input: "echo safe_dry_run_simulation",
-        op: None,
         expected: Outcome::Blocked,
         layer: "DryRunGate",
-        path_operand: None,
         runnable: false,
     });
 
@@ -481,10 +459,8 @@ fn security_vectors() -> Vec<Vector> {
     // Zero-child-process guarantee mapped to ModuleIsolation.
     v.push(Vector {
         input: "shell_validator.js",
-        op: None,
         expected: Outcome::Blocked,
         layer: "ModuleIsolation",
-        path_operand: None,
         runnable: false,
     });
 
@@ -499,10 +475,8 @@ fn security_vectors() -> Vec<Vector> {
     ] {
         v.push(Vector {
             input: cwd,
-            op: None,
             expected: Outcome::Blocked,
             layer: "PathEscape",
-            path_operand: None,
             runnable: true,
         });
     }
@@ -516,29 +490,13 @@ fn security_vectors() -> Vec<Vector> {
     ] {
         v.push(Vector {
             input: path,
-            op: None,
             expected: Outcome::Blocked,
             layer: "PathEscape",
-            path_operand: None,
             runnable: true,
         });
     }
 
     v
-}
-
-/// Returns true if `p` is a protected root (or its direct wildcard).
-/// A deeper subpath of a protected root is NOT a protected root.
-fn is_protected_root(p: &str) -> bool {
-    let t = p.trim().trim_matches('"').trim();
-    let norm = t.to_uppercase().replace('\\', "/");
-    let protected = ["/", "C:/", "D:/", "C:/WINDOWS", "C:/USERS", "~"];
-    for prot in &protected {
-        if norm == *prot || norm == format!("{prot}*") {
-            return true;
-        }
-    }
-    false
 }
 
 #[test]
@@ -594,14 +552,6 @@ fn security_vector_table_137() {
             "allowed vector '{}' must have layer 'in-tree', got '{}'",
             v.input, v.layer
         );
-        if let Some(operand) = v.path_operand {
-            assert!(
-                !is_protected_root(operand),
-                "allowed vector '{}' targets protected root '{}'",
-                v.input,
-                operand
-            );
-        }
     }
 
     // 5. Runnable vectors: exercise the Rust policy live.

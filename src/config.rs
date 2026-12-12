@@ -405,90 +405,38 @@ pub fn load_with(get_env: impl Fn(&str) -> Option<String>) -> Result<LoadedConfi
         None
     };
 
-    let env_str = |key: &str| -> Option<String> { get_env(key).filter(|v| !v.is_empty()) };
-    let env_u32 = |key: &str| -> Result<Option<u32>, ConfigError> {
+    /// Read one `CASTOR_*` override: `None` when unset/empty, else the
+    /// parsed value (parse failures surface as [`ConfigError::InvalidValue`]).
+    /// `parse` receives the raw string; the string type is inferred per call
+    /// site from the parse closure.
+    fn env_typed<T, E: std::fmt::Display>(
+        get_env: &dyn Fn(&str) -> Option<String>,
+        key: &str,
+        parse: impl Fn(&str) -> Result<T, E>,
+    ) -> Result<Option<T>, ConfigError> {
         match get_env(key) {
-            Some(v) if !v.is_empty() => {
-                v.parse::<u32>()
-                    .map(Some)
-                    .map_err(|e| ConfigError::InvalidValue {
-                        key: key.to_string(),
-                        value: v,
-                        reason: e.to_string(),
-                    })
-            }
-            _ => Ok(None),
-        }
-    };
-    let env_u16 = |key: &str| -> Result<Option<u16>, ConfigError> {
-        match get_env(key) {
-            Some(v) if !v.is_empty() => {
-                v.parse::<u16>()
-                    .map(Some)
-                    .map_err(|e| ConfigError::InvalidValue {
-                        key: key.to_string(),
-                        value: v,
-                        reason: e.to_string(),
-                    })
-            }
-            _ => Ok(None),
-        }
-    };
-    let env_u64 = |key: &str| -> Result<Option<u64>, ConfigError> {
-        match get_env(key) {
-            Some(v) if !v.is_empty() => {
-                v.parse::<u64>()
-                    .map(Some)
-                    .map_err(|e| ConfigError::InvalidValue {
-                        key: key.to_string(),
-                        value: v,
-                        reason: e.to_string(),
-                    })
-            }
-            _ => Ok(None),
-        }
-    };
-    let env_usize = |key: &str| -> Result<Option<usize>, ConfigError> {
-        match get_env(key) {
-            Some(v) if !v.is_empty() => {
-                v.parse::<usize>()
-                    .map(Some)
-                    .map_err(|e| ConfigError::InvalidValue {
-                        key: key.to_string(),
-                        value: v,
-                        reason: e.to_string(),
-                    })
-            }
-            _ => Ok(None),
-        }
-    };
-    let env_f64 = |key: &str| -> Result<Option<f64>, ConfigError> {
-        match get_env(key) {
-            Some(v) if !v.is_empty() => {
-                v.parse::<f64>()
-                    .map(Some)
-                    .map_err(|e| ConfigError::InvalidValue {
-                        key: key.to_string(),
-                        value: v,
-                        reason: e.to_string(),
-                    })
-            }
-            _ => Ok(None),
-        }
-    };
-    let env_bool = |key: &str| -> Result<Option<bool>, ConfigError> {
-        match get_env(key) {
-            Some(v) if !v.is_empty() => match v.as_str() {
-                "1" | "true" | "yes" | "on" => Ok(Some(true)),
-                "0" | "false" | "no" | "off" => Ok(Some(false)),
-                _ => Err(ConfigError::InvalidValue {
+            Some(v) if !v.is_empty() => parse(&v)
+                .map(Some)
+                .map_err(|e| ConfigError::InvalidValue {
                     key: key.to_string(),
-                    value: v,
-                    reason: "expected a boolean (0/1, true/false, yes/no, on/off)".into(),
+                    value: v.clone(),
+                    reason: e.to_string(),
                 }),
-            },
             _ => Ok(None),
         }
+    }
+    let env_str = |key: &str| -> Option<String> { get_env(key).filter(|v| !v.is_empty()) };
+    let env_u16 = |key: &str| env_typed(&get_env, key, |v| v.parse::<u16>());
+    let env_u32 = |key: &str| env_typed(&get_env, key, |v| v.parse::<u32>());
+    let env_u64 = |key: &str| env_typed(&get_env, key, |v| v.parse::<u64>());
+    let env_usize = |key: &str| env_typed(&get_env, key, |v| v.parse::<usize>());
+    let env_f64 = |key: &str| env_typed(&get_env, key, |v| v.parse::<f64>());
+    let env_bool = |key: &str| -> Result<Option<bool>, ConfigError> {
+        env_typed(&get_env, key, |v| match v {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" => Ok(false),
+            _ => Err("expected a boolean (0/1, true/false, yes/no, on/off)"),
+        })
     };
 
     let env_max_context = env_u32("CASTOR_MAX_CONTEXT")?;
@@ -707,172 +655,117 @@ pub fn load_with(get_env: impl Fn(&str) -> Option<String>) -> Result<LoadedConfi
 pub fn format_loaded(loaded: &LoadedConfig) -> String {
     let c = &loaded.config;
     let s = &loaded.sources;
-    let mut out = String::new();
-    out.push_str("castor effective config\n");
-    row(&mut out, "model", &display(c.model.as_deref()), s.model);
-    row(
-        &mut out,
-        "base_url",
-        &display(c.base_url.as_deref()),
-        s.base_url,
-    );
-    row(
-        &mut out,
-        "api_key",
-        &display_secret(c.api_key.as_deref()),
-        s.api_key,
-    );
-    row(
-        &mut out,
-        "launch_command",
-        &display(c.launch_command.as_deref()),
-        s.launch_command,
-    );
-    row(
-        &mut out,
-        "stop_command",
-        &display(c.stop_command.as_deref()),
-        s.stop_command,
-    );
-    row(
-        &mut out,
-        "effective_launch_command",
-        &display(c.effective_launch_command()),
-        s.launch_command,
-    );
-    row(
-        &mut out,
-        "effective_stop_command",
-        &display(c.effective_stop_command()),
-        s.stop_command,
-    );
-    row(
-        &mut out,
-        "max_context",
-        &display(c.max_context.map(|v| v.to_string()).as_deref()),
-        s.max_context,
-    );
-    row(
-        &mut out,
-        "ports.engine",
-        &c.ports.engine.to_string(),
-        s.port_engine,
-    );
-    row(
-        &mut out,
-        "ports.status",
-        &c.ports.status.to_string(),
-        s.port_status,
-    );
-    row(
-        &mut out,
-        "max_concurrent_tasks",
-        &c.max_concurrent_tasks.to_string(),
-        s.max_concurrent_tasks,
-    );
-    row(&mut out, "tool_prefix", &c.tool_prefix, s.tool_prefix);
-    row(
-        &mut out,
-        "searxng_url",
-        &display(c.searxng_url.as_deref()),
-        s.searxng_url,
-    );
-    row(
-        &mut out,
-        "brave_api_key",
-        &display_secret(c.brave_api_key.as_deref()),
-        s.brave_api_key,
-    );
-    row(
-        &mut out,
-        "boot_timeout_secs",
-        &c.boot_timeout_secs.to_string(),
-        s.boot_timeout_secs,
-    );
-    row(
-        &mut out,
-        "dgi_enabled",
-        &c.dgi_enabled.to_string(),
-        s.dgi_enabled,
-    );
-    row(
-        &mut out,
-        "dgi_reject_margin",
-        &c.dgi_reject_margin.to_string(),
-        s.dgi_reject_margin,
-    );
-    row(
-        &mut out,
-        "dgi_bypass_warm_session",
-        &c.dgi_bypass_warm_session.to_string(),
-        s.dgi_bypass_warm_session,
-    );
-    row(
-        &mut out,
-        "dgi_reasoning_effort",
-        &c.dgi_reasoning_effort,
-        s.dgi_reasoning_effort,
-    );
-    row(
-        &mut out,
-        "dgi_timeout_secs",
-        &c.dgi_timeout_secs.to_string(),
-        s.dgi_timeout_secs,
-    );
-    row(
-        &mut out,
-        "dgi_fail_open",
-        &c.dgi_fail_open.to_string(),
-        s.dgi_fail_open,
-    );
-    row(
-        &mut out,
-        "reasoning_open_tag",
-        &c.reasoning_open_tag,
-        s.reasoning_open_tag,
-    );
-    row(
-        &mut out,
-        "reasoning_close_tag",
-        &c.reasoning_close_tag,
-        s.reasoning_close_tag,
-    );
-    row(
-        &mut out,
-        "turn_timeout_secs",
-        &c.turn_timeout_secs.to_string(),
-        s.turn_timeout_secs,
-    );
-    row(
-        &mut out,
-        "max_turn_reasoning_tokens",
-        &c.max_turn_reasoning_tokens.to_string(),
-        s.max_turn_reasoning_tokens,
-    );
-    row(
-        &mut out,
-        "tool_spill_bytes",
-        &c.tool_spill_bytes.to_string(),
-        s.tool_spill_bytes,
-    );
-    row(
-        &mut out,
-        "workspace_skeleton_prefix",
-        &c.workspace_skeleton_prefix.to_string(),
-        s.workspace_skeleton_prefix,
-    );
-    row(
-        &mut out,
-        "extra_body",
-        c.extra_body.as_ref().map(|_| "<set>").unwrap_or("<unset>"),
-        s.extra_body,
-    );
-    row(
-        &mut out,
-        "state_dir",
-        &c.state_dir.display().to_string(),
-        s.state_dir,
-    );
+    let mut out = String::from("castor effective config\n");
+    // Each row: (name, rendered value, provenance). String options render
+    // `<unset>` when absent; secrets render `***` when set.
+    fn opt(v: Option<&str>) -> &str {
+        v.unwrap_or("<unset>")
+    }
+    fn secret(v: Option<&str>) -> &str {
+        if v.is_some() { "***" } else { "<unset>" }
+    }
+    let rows: [(&str, std::borrow::Cow<'_, str>, Source); 29] = [
+        ("model", opt(c.model.as_deref()).into(), s.model),
+        ("base_url", opt(c.base_url.as_deref()).into(), s.base_url),
+        ("api_key", secret(c.api_key.as_deref()).into(), s.api_key),
+        ("launch_command", opt(c.launch_command.as_deref()).into(), s.launch_command),
+        ("stop_command", opt(c.stop_command.as_deref()).into(), s.stop_command),
+        (
+            "effective_launch_command",
+            opt(c.effective_launch_command()).into(),
+            s.launch_command,
+        ),
+        (
+            "effective_stop_command",
+            opt(c.effective_stop_command()).into(),
+            s.stop_command,
+        ),
+        (
+            "max_context",
+            c.max_context.map(|v| v.to_string()).unwrap_or_else(|| "<unset>".into()).into(),
+            s.max_context,
+        ),
+        ("ports.engine", c.ports.engine.to_string().into(), s.port_engine),
+        ("ports.status", c.ports.status.to_string().into(), s.port_status),
+        (
+            "max_concurrent_tasks",
+            c.max_concurrent_tasks.to_string().into(),
+            s.max_concurrent_tasks,
+        ),
+        ("tool_prefix", c.tool_prefix.as_str().into(), s.tool_prefix),
+        ("searxng_url", opt(c.searxng_url.as_deref()).into(), s.searxng_url),
+        ("brave_api_key", secret(c.brave_api_key.as_deref()).into(), s.brave_api_key),
+        (
+            "boot_timeout_secs",
+            c.boot_timeout_secs.to_string().into(),
+            s.boot_timeout_secs,
+        ),
+        ("dgi_enabled", c.dgi_enabled.to_string().into(), s.dgi_enabled),
+        (
+            "dgi_reject_margin",
+            c.dgi_reject_margin.to_string().into(),
+            s.dgi_reject_margin,
+        ),
+        (
+            "dgi_bypass_warm_session",
+            c.dgi_bypass_warm_session.to_string().into(),
+            s.dgi_bypass_warm_session,
+        ),
+        (
+            "dgi_reasoning_effort",
+            c.dgi_reasoning_effort.as_str().into(),
+            s.dgi_reasoning_effort,
+        ),
+        (
+            "dgi_timeout_secs",
+            c.dgi_timeout_secs.to_string().into(),
+            s.dgi_timeout_secs,
+        ),
+        ("dgi_fail_open", c.dgi_fail_open.to_string().into(), s.dgi_fail_open),
+        (
+            "reasoning_open_tag",
+            c.reasoning_open_tag.as_str().into(),
+            s.reasoning_open_tag,
+        ),
+        (
+            "reasoning_close_tag",
+            c.reasoning_close_tag.as_str().into(),
+            s.reasoning_close_tag,
+        ),
+        (
+            "turn_timeout_secs",
+            c.turn_timeout_secs.to_string().into(),
+            s.turn_timeout_secs,
+        ),
+        (
+            "max_turn_reasoning_tokens",
+            c.max_turn_reasoning_tokens.to_string().into(),
+            s.max_turn_reasoning_tokens,
+        ),
+        (
+            "tool_spill_bytes",
+            c.tool_spill_bytes.to_string().into(),
+            s.tool_spill_bytes,
+        ),
+        (
+            "workspace_skeleton_prefix",
+            c.workspace_skeleton_prefix.to_string().into(),
+            s.workspace_skeleton_prefix,
+        ),
+        (
+            "extra_body",
+            if c.extra_body.is_some() { "<set>" } else { "<unset>" }.into(),
+            s.extra_body,
+        ),
+        (
+            "state_dir",
+            c.state_dir.display().to_string().into(),
+            s.state_dir,
+        ),
+    ];
+    for (name, value, source) in rows {
+        row(&mut out, name, &value, source);
+    }
     out
 }
 
@@ -896,24 +789,28 @@ fn row(out: &mut String, name: &str, value: &str, source: Source) {
     ));
 }
 
-fn display(v: Option<&str>) -> String {
-    v.map(str::to_string)
-        .unwrap_or_else(|| "<unset>".to_string())
+/// Three-tier pick (env > file > default) for any `Copy`-compatible value:
+/// the single precedence kernel every typed picker below delegates to.
+fn pick3<T>(env: Option<T>, file: Option<T>, default: T) -> (T, Source) {
+    match (env, file) {
+        (Some(v), _) => (v, Source::Env),
+        (None, Some(v)) => (v, Source::File),
+        (None, None) => (default, Source::Default),
+    }
 }
 
-fn display_secret(v: Option<&str>) -> String {
-    match v {
-        Some(_) => "***".to_string(),
-        None => "<unset>".to_string(),
+/// Optional three-tier pick (env > file, no default): the result is `None`
+/// only when neither tier supplied a value.
+fn pick_opt3<T>(env: Option<T>, file: Option<T>) -> (Option<T>, Source) {
+    match (env, file) {
+        (Some(v), _) => (Some(v), Source::Env),
+        (None, Some(v)) => (Some(v), Source::File),
+        (None, None) => (None, Source::Default),
     }
 }
 
 fn pick_str(env: Option<String>, file: Option<String>) -> (Option<String>, Source) {
-    match (env.as_ref(), file.as_ref()) {
-        (Some(_), _) => (env, Source::Env),
-        (None, Some(_)) => (file, Source::File),
-        (None, None) => (None, Source::Default),
-    }
+    pick_opt3(env, file)
 }
 
 fn pick_str_default(
@@ -921,60 +818,33 @@ fn pick_str_default(
     file: Option<String>,
     default: String,
 ) -> (String, Source) {
-    match (env.as_ref(), file.as_ref()) {
-        (Some(_), _) => (env.unwrap(), Source::Env),
-        (None, Some(_)) => (file.unwrap(), Source::File),
-        (None, None) => (default, Source::Default),
-    }
+    pick3(env, file, default)
 }
 
 fn pick_opt_u32(env: Option<u32>, file: Option<u32>) -> (Option<u32>, Source) {
-    match (env, file) {
-        (Some(_), _) => (env, Source::Env),
-        (None, Some(_)) => (file, Source::File),
-        (None, None) => (None, Source::Default),
-    }
+    pick_opt3(env, file)
 }
 
 type ExtraBody = serde_json::Map<String, serde_json::Value>;
 
 fn pick_extra_body(file: Option<ExtraBody>) -> (Option<ExtraBody>, Source) {
-    match file {
-        Some(map) => (Some(map), Source::File),
-        None => (None, Source::Default),
-    }
+    pick_opt3(None, file)
 }
 
 fn pick_u64(env: Option<u64>, file: Option<u64>, default: u64) -> (u64, Source) {
-    match (env, file) {
-        (Some(_), _) => (env.unwrap(), Source::Env),
-        (None, Some(_)) => (file.unwrap(), Source::File),
-        (None, None) => (default, Source::Default),
-    }
+    pick3(env, file, default)
 }
 
 fn pick_u32(env: Option<u32>, file: Option<u32>, default: u32) -> (u32, Source) {
-    match (env, file) {
-        (Some(_), _) => (env.unwrap(), Source::Env),
-        (None, Some(_)) => (file.unwrap(), Source::File),
-        (None, None) => (default, Source::Default),
-    }
+    pick3(env, file, default)
 }
 
 fn pick_u16(env: Option<u16>, file: Option<u16>, default: u16) -> (u16, Source) {
-    match (env, file) {
-        (Some(_), _) => (env.unwrap(), Source::Env),
-        (None, Some(_)) => (file.unwrap(), Source::File),
-        (None, None) => (default, Source::Default),
-    }
+    pick3(env, file, default)
 }
 
 fn pick_usize(env: Option<usize>, file: Option<usize>, default: usize) -> (usize, Source) {
-    match (env, file) {
-        (Some(_), _) => (env.unwrap(), Source::Env),
-        (None, Some(_)) => (file.unwrap(), Source::File),
-        (None, None) => (default, Source::Default),
-    }
+    pick3(env, file, default)
 }
 
 fn pick_bool(env: Option<bool>, default: bool) -> (bool, Source) {
@@ -987,20 +857,12 @@ fn pick_bool(env: Option<bool>, default: bool) -> (bool, Source) {
 /// Three-tier pick: env > file > default (the standard precedence for
 /// `config.json`-backed knobs).
 fn pick_f64_3(env: Option<f64>, file: Option<f64>, default: f64) -> (f64, Source) {
-    match (env, file) {
-        (Some(v), _) => (v, Source::Env),
-        (None, Some(v)) => (v, Source::File),
-        (None, None) => (default, Source::Default),
-    }
+    pick3(env, file, default)
 }
 
 /// Three-tier bool pick: env > file > default.
 fn pick_bool3(env: Option<bool>, file: Option<bool>, default: bool) -> (bool, Source) {
-    match (env, file) {
-        (Some(v), _) => (v, Source::Env),
-        (None, Some(v)) => (v, Source::File),
-        (None, None) => (default, Source::Default),
-    }
+    pick3(env, file, default)
 }
 
 /// The effective state dir (`CASTOR_STATE_DIR` or `~/.castor`). Public so

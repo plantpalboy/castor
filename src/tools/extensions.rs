@@ -836,6 +836,10 @@ for line in sys.stdin:
     ///      magic bytes on disk).
     ///   2. `score_frames` is run on those rendered frames and must report a
     ///      healthy fitness score.
+    /// Requires a live Python interpreter and the `scripts/motion` MCP
+    /// server plus a real render/score round-trip; run explicitly with
+    /// `cargo test -- --ignored`.
+    #[ignore = "live Python MCP server + render/score round-trip"]
     #[tokio::test]
     async fn motion_mcp_server_tools_discovered_and_scored() {
         let _guard = SUBPROCESS_TEST_LOCK.lock().await;

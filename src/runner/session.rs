@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 use crate::engine::{ChatOptions, Message, ToolCall, ToolSchema};
-use crate::runner::budget::{LOOP_THRESHOLD, LOOP_WINDOW};
+use crate::runner::loop_detector::{LOOP_THRESHOLD, LOOP_WINDOW};
 use crate::runner::context::{
     CONTEXT_CEILING_DIRECTIVE, IN_FLIGHT_COMPACTION_PROMPT, MAX_IN_FLIGHT_COMPACTIONS,
     apply_in_flight_compaction, compaction_watermark_tokens, compute_turn_max_tokens,

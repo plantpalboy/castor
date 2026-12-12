@@ -7,12 +7,10 @@
 //! - [`context`] — token budgeting, in-flight ceilings, and session history persistence.
 //! - [`salvage`] — reasoning budget ceiling detection and markdown salvage reporting.
 //! - [`watchdog`] — wall-clock timeout watchdog and token monitoring.
-//! - [`budget`] — loop-detector window and threshold constants.
 //! - [`skeleton`] — tool output spilling and deterministic workspace skeleton generation.
 //! - [`loop_detector`] — action-hash sliding window loop breaker.
 //! - [`events`] — session JSONL event logging.
 
-pub mod budget;
 pub mod context;
 pub mod events;
 pub mod loop_detector;
@@ -221,22 +219,6 @@ impl SessionOptions {
         Self {
             state: Some(state),
             workspace: None,
-            reasoning_effort: None,
-            max_context: 0,
-            reasoning_open_tag: None,
-            reasoning_close_tag: None,
-            turn_timeout_secs: None,
-            max_turn_reasoning_tokens: None,
-            tool_spill_bytes: None,
-            test_command: None,
-        }
-    }
-
-    /// Build options from just a workspace path (e.g. an offline replay).
-    pub fn with_workspace(workspace: PathBuf) -> Self {
-        Self {
-            state: None,
-            workspace: Some(workspace),
             reasoning_effort: None,
             max_context: 0,
             reasoning_open_tag: None,

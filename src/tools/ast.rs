@@ -23,26 +23,8 @@ use ast_grep_core::{Language, Node};
 use ast_grep_language::SupportLang;
 use thiserror::Error;
 
+use super::fs::IGNORED_DIRS;
 use super::sandbox::{self, SandboxError};
-
-/// Directories skipped during recursive walks.
-const IGNORED_DIRS: &[&str] = &[
-    ".venv",
-    "venv",
-    "node_modules",
-    ".git",
-    "__pycache__",
-    "target",
-    "target-staged",
-    "dist",
-    "build",
-    "vendor",
-    ".idea",
-    ".vscode",
-    ".scratch",
-    ".evo",
-    ".claude",
-];
 
 /// Files larger than this are skipped (implausible for AST).
 const MAX_FILE_BYTES: u64 = 1_000_000;
@@ -632,6 +614,16 @@ fn is_leaf_declaration(kind: &str) -> bool {
 /// such as Markdown, JSON, YAML, TOML, HTML, CSS) return `None`.
 ///
 /// The tree is parsed with `lang.ast_grep(content)` and walked DFS up to
+/// Whether a tree-sitter node is an error-recovery artifact: the
+/// `is_error`/`is_missing` flags or the conventional ERROR/UNDEFINED/MISSING
+/// kinds. Tree-sitter yields these around syntactically broken regions;
+/// every walker skips them.
+fn is_error_node(node: &Node<ast_grep_core::tree_sitter::StrDoc<SupportLang>>) -> bool {
+    node.is_error()
+        || node.is_missing()
+        || { matches!(node.kind().as_ref(), "ERROR" | "UNDEFINED" | "MISSING") }
+}
+
 /// [`MAX_OUTLINE_DEPTH`]. Nodes that are `is_error()`/`is_missing()` or of
 /// kind `ERROR`/`UNDEFINED`/`MISSING` are skipped entirely (tree-sitter error
 /// recovery still yields the real declarations around a broken region, so
@@ -677,12 +669,7 @@ pub fn outline_after_line(path: &Path, content: &str, after_line_1based: usize) 
         items: &mut Vec<String>,
         total: &mut usize,
     ) {
-        if node.is_error()
-            || node.is_missing()
-            || node.kind() == "ERROR"
-            || node.kind() == "UNDEFINED"
-            || node.kind() == "MISSING"
-        {
+        if is_error_node(node) {
             return;
         }
         let kind = node.kind();
@@ -770,13 +757,7 @@ fn collect_syntax_errors<'a>(
         if errors.len() >= limit {
             break;
         }
-        let kind = current.kind();
-        if current.is_error()
-            || current.is_missing()
-            || kind == "ERROR"
-            || kind == "UNDEFINED"
-            || kind == "MISSING"
-        {
+        if is_error_node(&current) {
             let range = current.range();
             let (line, col) = byte_to_line_col(source, range.start);
             let line_content = source.lines().nth(line.saturating_sub(1)).unwrap_or("");
@@ -917,13 +898,7 @@ fn walk_for_errors<'a>(
     }
     let mut stack = vec![node.clone()];
     while let Some(current) = stack.pop() {
-        let kind = current.kind();
-        if current.is_error()
-            || current.is_missing()
-            || kind == "ERROR"
-            || kind == "UNDEFINED"
-            || kind == "MISSING"
-        {
+        if is_error_node(&current) {
             *out = true;
             return;
         }

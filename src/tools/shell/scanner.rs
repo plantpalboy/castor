@@ -204,41 +204,11 @@ fn flush_seg(segments: &mut Vec<String>, cur: &mut String) {
     cur.clear();
 }
 
-/// Characters that delimit words in a group-delimiter scan: whitespace, the
-/// always-special metacharacters, and the word-start-sensitive delimiters
-/// themselves.
-fn is_delimiter_boundary(ch: char) -> bool {
-    matches!(
-        ch,
-        ' ' | '\t' | ';' | '&' | '|' | '(' | ')' | '{' | '}' | '<' | '>' | '\n' | '\r'
-    )
-}
-
-/// A brace-group `{` (opener) and `}` (closer) must be a word of their own:
-/// `x{` and `b}` are literal characters, `{ a; }` is a brace group.
-fn is_standalone_brace(chars: &[char], i: usize) -> bool {
-    let word_start = i == 0 || is_delimiter_boundary(chars[i - 1]);
-    let word_end = i + 1 >= chars.len() || is_delimiter_boundary(chars[i + 1]);
-    word_start && word_end
-}
-
-/// A `(` is a structural opener (subshell / `$(...)` substitution) when it
-/// starts a word or follows `$` (`a$(x)` is valid bash; a bare `a(x)` is a
-/// syntax error).
-fn is_structural_open(chars: &[char], i: usize) -> bool {
-    i == 0 || is_delimiter_boundary(chars[i - 1]) || chars[i - 1] == '$'
-}
-
-/// Whether a *byte* is one of the single-byte shell delimiter / metacharacters
-/// (all delimiters are ASCII, so this is well-defined on a raw byte).
-///
-/// Used by the zero-allocation group / case / substitution scanners, which walk
-/// `cmd.char_indices()` (yielding *byte* positions) and inspect neighbor bytes
-/// directly instead of a collected `Vec<char>`. A neighbor byte is a delimiter
-/// character iff it is one of these ASCII bytes: a byte ≥ 0x80 is a UTF-8
-/// continuation byte and can never be a delimiter, so the byte test agrees with
-/// the char-level [`is_delimiter_boundary`] on exactly the positions those
-/// scanners visit.
+/// Whether a *byte* is one of the single-byte shell delimiter /
+/// metacharacters (whitespace, `;`, `&`, `|`, parens, braces, angle
+/// brackets, newlines). All delimiters are ASCII, so the test is well
+/// defined on a raw byte: a byte ≥ 0x80 is a UTF-8 continuation byte and
+/// can never be a delimiter.
 fn is_delimiter_byte(b: u8) -> bool {
     matches!(
         b,
@@ -246,14 +216,11 @@ fn is_delimiter_byte(b: u8) -> bool {
     )
 }
 
-/// Whether the `{`/`}` whose first byte is at `i` (a char boundary in `s`) is
-/// a **standalone word** — a word of its own — in the zero-allocation scanners
-/// that walk `s.char_indices()`. Mirrors the char-level
-/// [`is_standalone_brace`]: the byte just before the char and the byte just
-/// after it (`i + len`) must each be a delimiter (or the string edge). A byte
-/// ≥ 0x80 is a UTF-8 continuation byte and can never be a delimiter, so the
-/// byte test agrees with the char test at exactly the positions those scanners
-/// visit.
+/// Whether the `{`/`}` whose first byte is at `i` (a char boundary in `s`)
+/// is a **standalone word** — a word of its own: `x{` and `b}` are literal
+/// characters, `{ a; }` is a brace group. The byte just before the char and
+/// the byte just after it (`i + len`) must each be a delimiter (or the string
+/// edge).
 fn is_standalone_brace_byte(s: &str, i: usize, len: usize) -> bool {
     let word_start = i == 0 || is_delimiter_byte(s.as_bytes()[i - 1]);
     let word_end = i + len >= s.len() || is_delimiter_byte(s.as_bytes()[i + len]);
@@ -261,9 +228,9 @@ fn is_standalone_brace_byte(s: &str, i: usize, len: usize) -> bool {
 }
 
 /// Whether the `(` whose first byte is at `i` (a char boundary in `s`) is a
-/// structural opener in the zero-allocation scanners: it starts a word,
-/// follows a delimiter, or follows `$` (as in `$(...)`). Mirrors the
-/// char-level [`is_structural_open`] on bytes.
+/// structural opener (subshell / `$(...)` substitution): it starts a word,
+/// follows a delimiter, or follows `$` (`a$(x)` is valid bash; a bare `a(x)`
+/// is a syntax error).
 fn is_structural_open_byte(s: &str, i: usize) -> bool {
     i == 0 || is_delimiter_byte(s.as_bytes()[i - 1]) || s.as_bytes()[i - 1] == b'$'
 }
@@ -274,53 +241,58 @@ fn is_structural_open_byte(s: &str, i: usize) -> bool {
 fn split_segments(cmd: &str) -> Vec<String> {
     let mut segments = Vec::new();
     let mut cur = String::new();
-    let mut quote: Option<char> = None;
+    let bytes = cmd.as_bytes();
+    let mut quote: Option<u8> = None;
     let mut paren_depth: usize = 0;
     let mut brace_depth: usize = 0;
-    let chars: Vec<char> = cmd.chars().collect();
-    let n = chars.len();
-    let mut i = 0;
-    while i < n {
-        let ch = chars[i];
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = bytes[i];
         if let Some(q) = quote {
             if ch == q {
                 quote = None;
             }
-            cur.push(ch);
+            cur.push(ch as char);
             i += 1;
             continue;
         }
-        if ch == '"' || ch == '\'' {
+        if ch == b'"' || ch == b'\'' {
             quote = Some(ch);
-            cur.push(ch);
+            cur.push(ch as char);
             i += 1;
             continue;
         }
-        let closes_outer = ch == ')' && paren_depth > 0;
-        match ch {
-            '(' if is_structural_open(&chars, i) => paren_depth += 1,
-            ')' if closes_outer => paren_depth -= 1,
-            '{' if is_standalone_brace(&chars, i) => brace_depth += 1,
-            '}' if is_standalone_brace(&chars, i) => brace_depth = brace_depth.saturating_sub(1),
-            _ => {}
+        let closes_outer = ch == b')' && paren_depth > 0;
+        if ch == b'(' && is_structural_open_byte(cmd, i) {
+            paren_depth += 1;
+        } else if ch == b'{' && is_standalone_brace_byte(cmd, i, 1) {
+            brace_depth += 1;
+        } else if ch == b'}' && is_standalone_brace_byte(cmd, i, 1) {
+            brace_depth = brace_depth.saturating_sub(1);
         }
-        let terminator =
-            ch == ')' && (closes_outer || (i == 0 || is_delimiter_boundary(chars[i - 1])));
+        let terminator = ch == b')'
+            && (closes_outer
+                || (i == 0 || is_delimiter_byte(bytes[i - 1])));
         let at_top_level = paren_depth == 0 && brace_depth == 0;
-        if at_top_level && (matches!(ch, '&' | '|' | ';' | '\n' | '\r') || terminator) {
-            if matches!(ch, '&' | '|') && i + 1 < n && chars[i + 1] == ch {
+        if at_top_level
+            && (matches!(ch, b'&' | b'|' | b';' | b'\n' | b'\r') || terminator)
+        {
+            if matches!(ch, b'&' | b'|') && i + 1 < bytes.len() && bytes[i + 1] == ch {
                 i += 2;
             } else {
                 i += 1;
             }
             if terminator {
-                cur.push(ch);
+                cur.push(ch as char);
             }
             flush_seg(&mut segments, &mut cur);
             continue;
         }
-        cur.push(ch);
-        i += 1;
+        // Multibyte UTF-8: copy the whole character through (delimiters are
+        // ASCII, so a continuation byte never matches any test above).
+        let ch_str = cmd[i..].chars().next().unwrap();
+        cur.push(ch_str);
+        i += ch_str.len_utf8();
     }
     flush_seg(&mut segments, &mut cur);
     segments

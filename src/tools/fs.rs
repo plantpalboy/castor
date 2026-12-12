@@ -1117,7 +1117,8 @@ pub(crate) fn atomic_write(target: &Path, content: &str) -> Result<(), FsError> 
     Ok(())
 }
 
-const IGNORED_DIRS: &[&str] = &[
+/// Directories skipped during recursive walks (shared with [`super::ast`]).
+pub(crate) const IGNORED_DIRS: &[&str] = &[
     ".venv",
     "venv",
     "node_modules",

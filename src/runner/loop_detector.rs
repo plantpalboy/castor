@@ -6,6 +6,13 @@
 //! as a loop and must stop.
 
 use std::collections::{VecDeque, hash_map::DefaultHasher};
+
+/// Number of recent tool calls tracked by the sliding-window loop detector.
+pub(crate) const LOOP_WINDOW: usize = 6;
+
+/// Threshold of identical/alternating cycles to trigger loop detection.
+pub(crate) const LOOP_THRESHOLD: usize = 3;
+
 use std::hash::{Hash, Hasher};
 
 /// Outcome of recording an action.
