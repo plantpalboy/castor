@@ -403,7 +403,10 @@ pub fn entries() -> Vec<ContractEntry> {
             audience: Audience::Local,
             source_location: "src/runner/context.rs (IN_FLIGHT_COMPACTION_PROMPT, CONTEXT_CEILING_DIRECTIVE)",
             body: CONTEXT_COMPACTION_CONTRACT.to_string(),
-            bound_constants: vec![("85", "context::COMPACTION_WATERMARK_PCT"), ("90", "context::IN_FLIGHT_CEILING_PCT")],
+            bound_constants: vec![
+                ("85", "context::COMPACTION_WATERMARK_PCT"),
+                ("90", "context::IN_FLIGHT_CEILING_PCT"),
+            ],
         },
         ContractEntry {
             id: "local.directive.salvage",
@@ -484,7 +487,9 @@ mod tests {
     #[test]
     fn bash_contract_pins_timeout_ceiling_and_no_tail_rule() {
         assert!(BASH_TOOL_CONTRACT.contains("120000"));
-        assert!(BASH_TOOL_CONTRACT.contains("never pipe") || BASH_TOOL_CONTRACT.contains("Never pipe"));
+        assert!(
+            BASH_TOOL_CONTRACT.contains("never pipe") || BASH_TOOL_CONTRACT.contains("Never pipe")
+        );
         assert!(BASH_TOOL_CONTRACT.contains("| tail"));
     }
 
@@ -516,7 +521,10 @@ mod tests {
         // The registry constant is the single source of truth for the
         // `bash` schema description the local tool surface serves.
         let schemas = crate::tools::builtin_tool_schemas();
-        let bash = schemas.iter().find(|s| s.name == "bash").expect("bash schema");
+        let bash = schemas
+            .iter()
+            .find(|s| s.name == "bash")
+            .expect("bash schema");
         assert_eq!(bash.description, BASH_TOOL_DESCRIPTION);
     }
 

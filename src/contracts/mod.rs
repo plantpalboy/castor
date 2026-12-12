@@ -69,7 +69,11 @@ mod tests {
                 "contract '{}' has an empty body",
                 e.id
             );
-            assert!(!e.title.trim().is_empty(), "contract '{}' has an empty title", e.id);
+            assert!(
+                !e.title.trim().is_empty(),
+                "contract '{}' has an empty title",
+                e.id
+            );
             assert!(
                 !e.source_location.trim().is_empty(),
                 "contract '{}' has an empty source_location",
@@ -83,11 +87,7 @@ mod tests {
         let entries = all_contracts();
         let mut seen: Vec<&str> = Vec::new();
         for e in &entries {
-            assert!(
-                !seen.contains(&e.id),
-                "duplicate contract id '{}'",
-                e.id
-            );
+            assert!(!seen.contains(&e.id), "duplicate contract id '{}'", e.id);
             seen.push(e.id);
         }
     }
@@ -125,18 +125,14 @@ mod tests {
                     // here (85% / 90%).
                     "context::COMPACTION_WATERMARK_PCT" => 85,
                     "context::IN_FLIGHT_CEILING_PCT" => 90,
-                    other => panic!(
-                        "contract '{}' binds unknown constant '{other}'",
-                        e.id
-                    ),
+                    other => panic!("contract '{}' binds unknown constant '{other}'", e.id),
                 };
-                let claimed: u64 = value
-                    .replace(',', "")
-                    .parse()
-                    .unwrap_or_else(|_| panic!(
+                let claimed: u64 = value.replace(',', "").parse().unwrap_or_else(|_| {
+                    panic!(
                         "contract '{}' binds non-numeric value '{value}' for '{constant}'",
                         e.id
-                    ));
+                    )
+                });
                 assert_eq!(
                     claimed, live,
                     "contract '{}' binds '{constant}' to {value} but the live value is {live}",
@@ -171,7 +167,15 @@ mod tests {
         let arr = parsed.as_array().expect("JSON array");
         assert_eq!(arr.len(), entries.len());
         for e in &entries {
-            assert_eq!(arr[0..].iter().find(|v| v["id"] == e.id).map(|v| v["body"].as_str().unwrap_or("")), Some(e.body.as_str()), "json body mismatch for {}", e.id);
+            assert_eq!(
+                arr[0..]
+                    .iter()
+                    .find(|v| v["id"] == e.id)
+                    .map(|v| v["body"].as_str().unwrap_or("")),
+                Some(e.body.as_str()),
+                "json body mismatch for {}",
+                e.id
+            );
         }
         let html = render::render_html(&entries);
         assert!(html.contains("<!doctype html>"));

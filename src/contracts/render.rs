@@ -11,7 +11,10 @@ use super::{Audience, all_contracts};
 pub const DELETED_V1_PATHS: [&str; 4] = ["src/proxy", "src/evals", "src/evo", "src/pruner"];
 
 /// Filter the registry by audience.
-pub fn filter(entries: &[super::ContractEntry], audience: Option<&str>) -> Vec<super::ContractEntry> {
+pub fn filter(
+    entries: &[super::ContractEntry],
+    audience: Option<&str>,
+) -> Vec<super::ContractEntry> {
     match audience {
         None | Some("all") => entries.to_vec(),
         Some("cloud") => entries
@@ -74,7 +77,10 @@ pub fn render_markdown(entries: &[super::ContractEntry]) -> String {
             Audience::Cloud => "cloud",
             Audience::Local => "local",
         };
-        out.push_str(&format!("# {}\n\n- **id:** `{}`\n- **audience:** {audience}\n- **source:** `{}`\n", e.title, e.id, e.source_location));
+        out.push_str(&format!(
+            "# {}\n\n- **id:** `{}`\n- **audience:** {audience}\n- **source:** `{}`\n",
+            e.title, e.id, e.source_location
+        ));
         if !e.bound_constants.is_empty() {
             let consts: Vec<String> = e
                 .bound_constants
@@ -141,10 +147,14 @@ pub fn render_html(entries: &[super::ContractEntry]) -> String {
     );
     out.push_str("<header>\n<h1>Castor Contract Audit</h1>\n");
     out.push_str("<span class=\"sub\">Every byte shown to the Cloud and Local models &mdash; v2.0.0</span>\n");
-    out.push_str("<button id=\"theme\" onclick=\"toggleTheme()\">Alpine Night</button>\n</header>\n");
+    out.push_str(
+        "<button id=\"theme\" onclick=\"toggleTheme()\">Alpine Night</button>\n</header>\n",
+    );
     out.push_str("<main>\n<div class=\"controls\">\n");
     out.push_str("<input id=\"q\" type=\"search\" placeholder=\"Live search id, title, source, body...\" oninput=\"apply()\">\n");
-    out.push_str("<button id=\"f-all\" class=\"active\" onclick=\"setFilter('all')\">All</button>\n");
+    out.push_str(
+        "<button id=\"f-all\" class=\"active\" onclick=\"setFilter('all')\">All</button>\n",
+    );
     out.push_str("<button id=\"f-cloud\" onclick=\"setFilter('cloud')\">Cloud</button>\n");
     out.push_str("<button id=\"f-local\" onclick=\"setFilter('local')\">Local</button>\n");
     out.push_str("</div>\n<div id=\"list\"></div>\n</main>\n");
@@ -190,18 +200,19 @@ pub fn run_check(repo_root: &Path) -> DriftReport {
                 text.len(),
                 expected.len()
             )),
-            Err(e) => report
-                .failures
-                .push(format!("{label} unreadable: {e} (run `castor install --rules`)")),
+            Err(e) => report.failures.push(format!(
+                "{label} unreadable: {e} (run `castor install --rules`)"
+            )),
         }
     }
 
     for e in all_contracts() {
         for path in DELETED_V1_PATHS {
             if e.body.contains(path) {
-                report
-                    .failures
-                    .push(format!("contract '{}' cites deleted v1 path '{path}'", e.id));
+                report.failures.push(format!(
+                    "contract '{}' cites deleted v1 path '{path}'",
+                    e.id
+                ));
             }
         }
     }
@@ -219,11 +230,7 @@ mod tests {
     #[test]
     fn drift_gate_passes_on_the_live_repo() {
         let report = run_check(&repo_root());
-        assert!(
-            report.ok(),
-            "drift gate failed: {:?}",
-            report.failures
-        );
+        assert!(report.ok(), "drift gate failed: {:?}", report.failures);
     }
 
     #[test]
@@ -251,10 +258,7 @@ mod tests {
             crate::tools::BASH_TIMEOUT_MS_MAX
         );
         assert_eq!(crate::tools::BASH_TIMEOUT_MS_MAX, 300_000);
-        assert_eq!(
-            super::super::local::BASH_TEST_TIMEOUT_CEILING_MS,
-            120_000
-        );
+        assert_eq!(super::super::local::BASH_TEST_TIMEOUT_CEILING_MS, 120_000);
         assert_eq!(crate::tools::fs::MAX_READ_OUTPUT_BYTES, 10_240);
         assert_eq!(crate::tools::fs::MAX_TOTAL_READ_BYTES, 12_288);
         assert_eq!(crate::runner::skeleton::SPILL_THRESHOLD_BYTES, 16_384);
@@ -263,14 +267,17 @@ mod tests {
 
     #[test]
     fn agents_md_has_no_stale_defaults_and_no_v1_paths() {
-        let text = std::fs::read_to_string(repo_root().join("AGENTS.md"))
-            .expect("AGENTS.md unreadable");
+        let text =
+            std::fs::read_to_string(repo_root().join("AGENTS.md")).expect("AGENTS.md unreadable");
         assert!(
             !text.contains("local-token"),
             "AGENTS.md carries the stale `local-token` API-key default"
         );
         for path in DELETED_V1_PATHS {
-            assert!(!text.contains(path), "AGENTS.md cites deleted v1 path '{path}'");
+            assert!(
+                !text.contains(path),
+                "AGENTS.md cites deleted v1 path '{path}'"
+            );
         }
     }
 
