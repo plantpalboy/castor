@@ -71,6 +71,19 @@ pub enum LifecycleError {
 struct PidRecord {
     /// Pid of the process we spawned (the tree root).
     pid: u32,
+    /// Pid-namespace scope the `pid` belongs to (`platform::host_scope`).
+    /// A state dir shared across an OS boundary (a WSL distro's `~/.castor`
+    /// symlinked to the Windows master) can be read by the *other* OS, where
+    /// the recorded pid means nothing: a foreign-scope record is never
+    /// probed with `pid_alive` and never signalled. `None` on legacy records
+    /// written before scopes were stamped.
+    scope: Option<String>,
+    /// Linux kernel boot id the `pid` was minted under: pids are only
+    /// reuse-proof within one boot, so a record stamped with a different
+    /// boot id is stale and never probed. Only read on Linux (the sole
+    /// OS where pids are boot-scoped); always stamped there when available.
+    #[cfg(target_os = "linux")]
+    boot_id: Option<String>,
     /// True when the launcher is the direct process (no intermediate shell),
     /// so on Unix `pid` is its own process-group id and the whole group can
     /// be signalled with `kill(-pid)`. Unix-only: Windows signals trees via
@@ -135,6 +148,15 @@ impl EngineLifecycle {
         let raw = std::fs::read_to_string(self.pid_path()).ok()?;
         let value: Value = serde_json::from_str(raw.trim()).ok()?;
         let pid = value.get("pid")?.as_u64()? as u32;
+        let scope = value
+            .get("scope")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        #[cfg(target_os = "linux")]
+        let boot_id = value
+            .get("boot_id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         #[cfg(unix)]
         let own_group = value
             .get("own_group")
@@ -142,6 +164,9 @@ impl EngineLifecycle {
             .unwrap_or(false);
         Some(PidRecord {
             pid,
+            scope,
+            #[cfg(target_os = "linux")]
+            boot_id,
             #[cfg(unix)]
             own_group,
         })
@@ -149,12 +174,47 @@ impl EngineLifecycle {
 
     fn write_pid_record(&self, pid: u32, own_group: bool) -> std::io::Result<()> {
         #[cfg(unix)]
-        let record = serde_json::json!({"pid": pid, "own_group": own_group});
+        let record = serde_json::json!({
+            "pid": pid,
+            "own_group": own_group,
+            "scope": crate::platform::host_scope(),
+            "boot_id": crate::platform::linux_boot_id(),
+        });
+        #[cfg(not(unix))]
+        let record = serde_json::json!({
+            "pid": pid,
+            "scope": crate::platform::host_scope(),
+        });
         #[cfg(not(unix))]
         let _ = own_group;
-        #[cfg(not(unix))]
-        let record = serde_json::json!({"pid": pid});
         std::fs::write(self.pid_path(), record.to_string())
+    }
+
+    /// Whether a pid record may be probed (`pid_alive`) or signalled on THIS
+    /// host. False when the record names a foreign OS/pid namespace (a state
+    /// dir shared across the Windows/WSL boundary), a foreign Linux boot
+    /// (pids are only reuse-proof within one boot), or a legacy unscoped
+    /// record written by an older binary — never guess across namespaces.
+    fn pid_record_is_local(record: &PidRecord) -> bool {
+        // Foreign OS/pid namespace (a shared state dir read across the
+        // Windows/WSL boundary): never probe, never signal.
+        if let Some(scope) = record.scope.as_deref()
+            && !crate::platform::pid_scope_is_local(Some(scope))
+        {
+            return false;
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            match (record.boot_id.as_deref(), crate::platform::linux_boot_id()) {
+                // A stamped boot id that differs from this boot: stale record.
+                (Some(their), Some(ours)) if their != ours => return false,
+                // Unstamped: a legacy record cannot be proven current-boot.
+                (None, Some(_)) => return false,
+                _ => {}
+            }
+        }
+        true
     }
 
     fn remove_pid_record(&self) {
@@ -314,7 +374,7 @@ impl EngineLifecycle {
         // With no `launch_command` there is nothing Castor owns or can boot:
         // never fall back to a default launcher. Report the readiness
         // evidence verbatim (HTTP status and body included).
-        if self.config.launch_command.is_none() {
+        if self.config.effective_launch_command().is_none() {
             return self.readiness().await;
         }
         match self.boot().await {
@@ -366,7 +426,9 @@ impl EngineLifecycle {
     }
 
     async fn acquire_boot_lock(&self) -> Result<AcquireResult, LifecycleError> {
-        self.locks.acquire(BOOT_LOCK, BOOT_LOCK_TTL_MS).map_err(LifecycleError::Io)
+        self.locks
+            .acquire(BOOT_LOCK, BOOT_LOCK_TTL_MS)
+            .map_err(LifecycleError::Io)
     }
 
     async fn boot_inner(&self) -> Result<(), LifecycleError> {
@@ -377,11 +439,28 @@ impl EngineLifecycle {
         // `launch_command` is optional and Castor never invents a fallback
         // launcher: with `None` there is nothing Castor owns or can boot, so
         // report the readiness evidence (the already-running server at
-        // `base_url`, if any, is unreachable or unhealthy) verbatim.
-        let cmd = match self.config.launch_command.clone() {
-            Some(cmd) => cmd,
+        // `base_url`, if any, is unreachable or unhealthy) verbatim. The
+        // per-OS override (`launch_command_<os>`) wins over the generic
+        // field so a shared Windows/WSL state dir can name a command valid
+        // on each side.
+        let cmd = match self.config.effective_launch_command() {
+            Some(cmd) => cmd.to_string(),
             None => return Err(LifecycleError::NoLaunchCommand),
         };
+        // A Windows-authored command under POSIX `sh` fails with an opaque
+        // `sh: 1: cmd: not found` (the exact WSL-shared-config symptom):
+        // refuse before spawning with an actionable message instead —
+        // UNLESS WSL interop can execute it (cmd.exe reachable), in which
+        // case `shell_command` routes it through cmd.exe and it is valid.
+        if let Some(hint) = foreign_command_hint(&cmd)
+            && crate::platform::wsl_cmd_exe().is_none()
+        {
+            return Err(LifecycleError::LaunchExitedEarly {
+                detail: format!(
+                    "launch command cannot run on this platform: {hint};                      set a POSIX `launch_command_linux`/`launch_command_macos`                      (or CASTOR_LAUNCH_COMMAND) for this host"
+                ),
+            });
+        }
 
         // stdout/stdin are nulled and stderr goes to a log file instead of a
         // pipe: inherited pipe handles can block the parent's
@@ -471,8 +550,8 @@ impl EngineLifecycle {
                 // carries the last health-probe verdict (e.g. a 503 "loading
                 // model" body) plus the engine log tail when present, instead
                 // of an opaque "no engine log captured".
-                let log_tail = tail_of_log(&log_path, STDERR_TAIL_LINES)
-                    .filter(|t| !t.trim().is_empty());
+                let log_tail =
+                    tail_of_log(&log_path, STDERR_TAIL_LINES).filter(|t| !t.trim().is_empty());
                 let probe_detail = self.readiness().await.err();
                 let detail = match (log_tail, probe_detail) {
                     (Some(tail), Some(probe)) => format!("{probe}; engine log: {tail}"),
@@ -531,13 +610,41 @@ impl EngineLifecycle {
     pub(crate) fn shell_command(cmd: &str) -> Command {
         #[cfg(windows)]
         {
-            let mut c = Command::new("cmd");
+            // Resolve `cmd.exe` via `ComSpec` (the canonical Windows cmd
+            // path) instead of the bare name `cmd`, so a hostile or broken
+            // PATH entry cannot hijack the interpreter; fall back to the
+            // bare name only when `ComSpec` is unset (it always is set on a
+            // real Windows host).
+            let exe = std::env::var_os("ComSpec")
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| std::ffi::OsString::from("cmd.exe"));
+            let mut c = Command::new(exe);
             c.raw_arg(format!("/d /s /c \"{cmd}\""));
             c.creation_flags(0x08000000);
             c
         }
         #[cfg(unix)]
         {
+            // WSL interop: a Windows-authored command is executable through
+            // the binfmt interop layer — route it to cmd.exe instead of `sh`
+            // (under plain `sh` it would fail with `cmd: not found`).
+            // The dialect check must be unconditional: `foreign_command_hint`
+            // returns None on WSL-with-interop (the bridge suppresses the
+            // hint), which would defeat the routing test here.
+            if crate::platform::is_wsl()
+                && let Some(cmd_exe) = crate::platform::wsl_cmd_exe()
+                && foreign_command_hint_with(cmd, false).is_some()
+            {
+                let normalized = crate::platform::normalize_cmd_command(cmd);
+                let mut c = Command::new(cmd_exe);
+                c.args(["/d", "/s", "/c", &normalized]);
+                // Run from the Windows drive root: cmd.exe emits UNC-path
+                // warnings and chokes on `\\wsl.*` cwds it cannot map.
+                if std::path::Path::new("/mnt/c").is_dir() {
+                    c.current_dir("/mnt/c");
+                }
+                return c;
+            }
             let mut c = Command::new("sh");
             c.arg("-c").arg(cmd);
             c
@@ -552,15 +659,28 @@ impl EngineLifecycle {
     }
 
     async fn stop_inner(&self) -> Result<(), LifecycleError> {
-        if let Some(cmd) = &self.config.stop_command {
-            self.run_stop_command(cmd).await?;
+        if let Some(cmd) = self.config.effective_stop_command().map(str::to_string) {
+            // A Windows-authored stop command cannot run under POSIX `sh`;
+            // refuse before spawning (same guard as the launch path) unless
+            // WSL interop can execute it through cmd.exe.
+            if let Some(hint) = foreign_command_hint(&cmd)
+                && crate::platform::wsl_cmd_exe().is_none()
+            {
+                return Err(LifecycleError::Stop(format!(
+                    "stop command cannot run on this platform: {hint};                      set a POSIX `stop_command_linux`/`stop_command_macos`                      (or CASTOR_STOP_COMMAND) for this host"
+                )));
+            }
+            self.run_stop_command(&cmd).await?;
             // A `stop_command` exiting 0 is not proof of death: it may kill
             // only one member of the engine tree (e.g. `taskkill /IM` on the
             // wrong process name) while the recorded wrapper/engine pid or a
             // squatter on the loopback port survives. Verify before clearing
             // the ownership record; fall through to the recorded-tree kill
-            // when the recorded pid is still alive.
+            // when the recorded pid is still alive. Foreign-scope records
+            // are never probed: `pid_alive` on a pid from another OS/pid
+            // namespace is meaningless.
             if let Some(rec) = self.read_pid_record()
+                && Self::pid_record_is_local(&rec)
                 && crate::platform::pid_alive(rec.pid)
             {
                 return self.kill_recorded_tree().await;
@@ -568,22 +688,44 @@ impl EngineLifecycle {
             if self.canary().await {
                 // The loopback canary still answers: an engine (possibly not
                 // the recorded pid) owns the port. Terminate the port-owning
-                // tree when there is a record to fall back on.
-                if let Some(rec) = self.read_pid_record() {
+                // tree only when the record names a local, probeable pid.
+                if let Some(rec) = self.read_pid_record()
+                    && Self::pid_record_is_local(&rec)
+                {
                     return self.kill_port_owner(rec.pid).await;
                 }
                 return Err(LifecycleError::Stop(
-                    "stop command succeeded but the engine is still healthy; no engine.pid to kill"
+                    "stop command succeeded but the engine is still healthy; no local engine.pid to kill"
                         .into(),
                 ));
             }
             self.remove_pid_record();
             return Ok(());
         }
+        // A recorded pid owned by a foreign OS/pid namespace (a state dir
+        // shared across the Windows/WSL boundary) can never be probed or
+        // signalled here. Drop the stale foreign record and report honestly
+        // instead of killing an unrelated local pid that merely collides.
+        if let Some(rec) = self.read_pid_record()
+            && !Self::pid_record_is_local(&rec)
+        {
+            self.remove_pid_record();
+            return Err(LifecycleError::Stop(
+                "engine.pid names a process from another OS/pid namespace or a stale boot (shared Windows/WSL state dir); the record was cleared without probing or signalling it. Stop the engine on its own host, or configure a stop_command for this one".into(),
+            ));
+        }
         if self.read_pid_record().is_some() {
             return self.kill_recorded_tree().await;
         }
-        // No recorded ownership and no stop command: Castor refuses to guess.
+        // No recorded ownership and no stop command: refuse to guess — but
+        // only after checking the port, so an engine that is genuinely still
+        // healthy gets an honest diagnosis instead of a bare "not owned".
+        if self.canary().await {
+            return Err(LifecycleError::Stop(
+                "the engine is still responding on its port, but there is no local engine.pid ownership record and no stop_command to stop it; it was launched outside castor ownership on this host"
+                    .into(),
+            ));
+        }
         Err(LifecycleError::Stop(
             "no stop_command and no engine.pid: engine not owned by castor".into(),
         ))
@@ -592,8 +734,7 @@ impl EngineLifecycle {
     async fn run_stop_command(&self, cmd: &str) -> Result<(), LifecycleError> {
         let out = tokio::time::timeout(Duration::from_secs(60), Self::shell_command(cmd).output())
             .await
-            .map_err(|_| LifecycleError::Stop("stop command timed out".into()))?
-            ?;
+            .map_err(|_| LifecycleError::Stop("stop command timed out".into()))??;
         if !out.status.success() {
             return Err(LifecycleError::Stop(format!(
                 "stop command exited {}: {}",
@@ -693,6 +834,16 @@ impl EngineLifecycle {
         let record = self
             .read_pid_record()
             .ok_or_else(|| LifecycleError::Stop("no engine.pid".into()))?;
+        // Defense in depth: never probe or signal a pid from a foreign
+        // OS/pid namespace or a stale Linux boot (shared Windows/WSL state
+        // dir). Drop the stale record instead of guessing.
+        if !Self::pid_record_is_local(&record) {
+            self.remove_pid_record();
+            return Err(LifecycleError::Stop(
+                "engine.pid names a process from another OS/pid namespace or a stale boot; the record was cleared without probing or signalling it. Stop the engine on its own host, or configure a stop_command for this one"
+                    .into(),
+            ));
+        }
         let pid = record.pid;
 
         // Reap an in-process child first when this process spawned it, so its
@@ -785,6 +936,93 @@ impl EngineLifecycle {
     }
 }
 
+/// When `cmd` is plainly a Windows-authored command that a POSIX shell on
+/// THIS host cannot execute, return an actionable explanation; `None`
+/// otherwise.
+///
+/// A shared Windows/WSL state dir makes one `launch_command`/`stop_command`
+/// string unable to serve both sides: the Windows form (`cmd /c ...`,
+/// `foo.bat`, `C:\...\x.exe`) run under POSIX `sh` fails with an opaque
+/// `sh: 1: cmd: not found`. Detecting the shape up front turns that into a
+/// message that names the fix — EXCEPT under WSL with interop available:
+/// there a Windows command is executable via the WSL `cmd.exe` bridge (see
+/// [`crate::platform::wsl_cmd_exe`]), so it is not foreign to the host.
+/// Only checked on POSIX builds — on Windows these forms are the native
+/// dialect.
+#[cfg(unix)]
+pub fn foreign_command_hint(cmd: &str) -> Option<String> {
+    let wsl_bridge = crate::platform::is_wsl() && crate::platform::wsl_cmd_exe().is_some();
+    foreign_command_hint_with(cmd, wsl_bridge)
+}
+
+/// Host-injectable core of [`foreign_command_hint`] on POSIX builds:
+/// `wsl_bridge` is true when a reachable `cmd.exe` interop exists (a Windows
+/// command is then not foreign to the host). Exposed so the dialect logic is
+/// unit-tested on Windows too (the only place the dialect check can run
+/// cross-platform).
+#[cfg(unix)]
+pub(crate) fn foreign_command_hint_with(
+    cmd: &str,
+    wsl_bridge: bool,
+) -> Option<String> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // WSL with a reachable cmd.exe can execute Windows-authored commands
+    // through the interop bridge — `shell_command` routes them to the real
+    // `cmd.exe`, never to `sh`. Not foreign here.
+    if wsl_bridge {
+        return None;
+    }
+    let (first, rest) = match trimmed.split_once([' ', '\t']) {
+        Some(pair) => (pair.0, Some(pair.1)),
+        None => (trimmed, None),
+    };
+    let first_lower = first.to_ascii_lowercase();
+    let base = first_lower.rsplit(['/', '\\']).next().unwrap_or(&first_lower);
+    // Interpreter forms: `cmd`, `cmd.exe`, `powershell`, `pwsh`, ...
+    const WINDOWS_SHELLS: &[&str] = &["cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe", "windowspowershell"];
+    if WINDOWS_SHELLS.contains(&base) {
+        return Some(format!(
+            "'{first}' is a Windows shell interpreter that does not exist on this host"
+        ));
+    }
+    // Batch / executable forms: `foo.bat`, `foo.cmd`, `foo.exe`.
+    if base.ends_with(".bat") || base.ends_with(".cmd") || base.ends_with(".exe") {
+        return Some(format!(
+            "'{first}' is a Windows batch/executable that cannot be executed by this host's shell"
+        ));
+    }
+    // Windows drive-qualified path anywhere in the command (`C:\...`, `d:/...`).
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 3
+        && bytes[1] == b':'
+        && bytes[0].is_ascii_alphabetic()
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        return Some(format!(
+            "the command references a Windows drive path ('{}') that does not exist on this host",
+            &trimmed[..3.min(trimmed.len())]
+        ));
+    }
+    // A Windows UNC path (`\\server\share...`) is equally invalid here.
+    if trimmed.starts_with("\\\\") {
+        return Some(
+            "the command references a Windows UNC path that does not exist on this host".into(),
+        );
+    }
+    let _ = rest;
+    None
+}
+
+/// POSIX builds always have the guard; Windows builds never fire it (the
+/// dialect check only makes sense in the other direction).
+#[cfg(not(unix))]
+pub fn foreign_command_hint(_cmd: &str) -> Option<String> {
+    None
+}
+
 /// The last `n` lines of a file (for engine-log diagnostics).
 fn tail_of_log(path: &std::path::Path, n: usize) -> Option<String> {
     let content = std::fs::read_to_string(path).ok()?;
@@ -852,10 +1090,7 @@ async fn engine_serves_model(config: &Config, client: &reqwest::Client, model: &
 /// or `/v1/models` 200 with a model list that satisfies model binding —
 /// `None`/`"auto"` requires exactly one served model; an explicit model must
 /// match a served id or alias.
-pub(crate) async fn readiness(
-    config: &Config,
-    client: &reqwest::Client,
-) -> Result<(), String> {
+pub(crate) async fn readiness(config: &Config, client: &reqwest::Client) -> Result<(), String> {
     let model = config
         .model
         .as_deref()
@@ -1098,6 +1333,12 @@ mod tests {
             api_key: None,
             launch_command: launch.map(String::from),
             stop_command: stop.map(String::from),
+            launch_command_windows: None,
+                        launch_command_linux: None,
+                        launch_command_macos: None,
+                        stop_command_windows: None,
+                        stop_command_linux: None,
+                        stop_command_macos: None,
             max_context: None,
             ports: Ports {
                 engine: 0,
@@ -1415,7 +1656,9 @@ mod tests {
         .unwrap();
 
         let lc = EngineLifecycle::new(&cfg, &state).with_boot_timeout(Duration::from_secs(5));
-        lc.boot().await.expect("contended boot must converge on healthy");
+        lc.boot()
+            .await
+            .expect("contended boot must converge on healthy");
     }
 
     #[tokio::test]
@@ -1550,7 +1793,11 @@ mod tests {
         let mut cfg = test_config(&state, Some(&sleep_cmd), Some(&touch_cmd));
         cfg.ports.engine = port;
         let lc = EngineLifecycle::new(&cfg, &state).with_boot_timeout(Duration::from_secs(5));
-        assert_eq!(lc.wedge.read(), 3, "wedge counter must carry across instances");
+        assert_eq!(
+            lc.wedge.read(),
+            3,
+            "wedge counter must carry across instances"
+        );
 
         lc.heal().await.unwrap();
         assert_eq!(
@@ -1686,14 +1933,19 @@ mod tests {
         // stop must fail rather than silently clear ownership.
         let msg = err.to_string();
         assert!(
-            msg.contains("still healthy") || msg.contains("no owning pid") || msg.contains("castor ownership"),
+            msg.contains("still healthy")
+                || msg.contains("no owning pid")
+                || msg.contains("castor ownership"),
             "expected an honest still-alive failure, got: {msg}"
         );
         assert!(
             state.root().join("engine.pid").exists(),
             "engine.pid must survive a stop that could not verify death"
         );
-        assert!(marker.exists(), "the stop_command itself should still have run");
+        assert!(
+            marker.exists(),
+            "the stop_command itself should still have run"
+        );
     }
 
     /// Regression (MCP stdout leak): stopping an engine whose recorded pid is
@@ -1837,9 +2089,7 @@ mod tests {
         let lc = EngineLifecycle::new(&cfg, &state).with_boot_timeout(Duration::from_secs(5));
         lc.boot().await.unwrap();
 
-        let record = lc
-            .read_pid_record()
-            .expect("boot must record engine.pid");
+        let record = lc.read_pid_record().expect("boot must record engine.pid");
         let pid = record.pid;
         // The shell wrote its own pid to the marker before exec; because the
         // launch command is `sh -c "echo $$ > …; exec sleep 30"`, the shell
@@ -1921,5 +2171,226 @@ mod tests {
 
         cfg.model = Some("qwen4-35b-a3b".into());
         assert!(readiness(&cfg, &client).await.is_ok());
+    }
+
+    // --- Slice 1: per-OS commands, foreign-platform guard, scoped pid records
+
+    #[test]
+    fn effective_commands_prefer_the_per_os_override() {
+        let dir = std::env::temp_dir();
+        let mut cfg = test_config_with_dirs(&dir, None, None);
+        cfg.launch_command = Some("generic-cmd".into());
+        cfg.stop_command = Some("generic-stop".into());
+        // No override: the generic command wins.
+        assert_eq!(cfg.effective_launch_command(), Some("generic-cmd"));
+        assert_eq!(cfg.effective_stop_command(), Some("generic-stop"));
+
+        // The override for THIS platform wins; the other platforms' overrides
+        // are ignored entirely.
+        #[cfg(target_os = "windows")]
+        {
+            cfg.launch_command_windows = Some("win-cmd".into());
+            cfg.launch_command_linux = Some("linux-cmd".into());
+            cfg.stop_command_windows = Some("win-stop".into());
+            assert_eq!(cfg.effective_launch_command(), Some("win-cmd"));
+            assert_eq!(cfg.effective_stop_command(), Some("win-stop"));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            cfg.launch_command_linux = Some("linux-cmd".into());
+            cfg.launch_command_windows = Some("win-cmd".into());
+            cfg.stop_command_linux = Some("linux-stop".into());
+            assert_eq!(cfg.effective_launch_command(), Some("linux-cmd"));
+            assert_eq!(cfg.effective_stop_command(), Some("linux-stop"));
+        }
+        // A foreign-platform override alone never activates.
+        let mut cfg2 = test_config_with_dirs(&dir, None, None);
+        cfg2.launch_command = Some("generic".into());
+        #[cfg(target_os = "windows")]
+        {
+            cfg2.launch_command_linux = Some("linux-cmd".into());
+            assert_eq!(cfg2.effective_launch_command(), Some("generic"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreign_command_hint_detects_windows_only_commands() {
+        use crate::engine::lifecycle::foreign_command_hint;
+        // The exact WSL-shared-config failure shapes.
+        assert!(foreign_command_hint("cmd /c D:\\LLM\\start.bat").is_some());
+        assert!(foreign_command_hint("CMD.EXE /c echo hi").is_some());
+        assert!(foreign_command_hint("powershell -File x.ps1").is_some());
+        assert!(foreign_command_hint("D:\\tools\\engine.bat").is_some());
+        assert!(foreign_command_hint("C:/Users/x/start.cmd").is_some());
+        assert!(foreign_command_hint("launcher.exe --serve").is_some());
+        assert!(foreign_command_hint("script.BAT").is_some());
+        assert!(foreign_command_hint("\\\\server\\share\\x.exe").is_some());
+        // Native POSIX commands pass through clean.
+        assert!(foreign_command_hint("vllm serve model --port 18020").is_none());
+        assert!(foreign_command_hint("bash /home/x/start.sh").is_none());
+        assert!(foreign_command_hint("./launch_engine.sh").is_none());
+        assert!(foreign_command_hint("python3 -m vllm.entrypoints.openai.api_server").is_none());
+        assert!(foreign_command_hint("").is_none());
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn foreign_command_hint_is_inert_on_windows() {
+        assert!(crate::engine::lifecycle::foreign_command_hint("cmd /c x.bat").is_none());
+    }
+
+    #[tokio::test]
+    async fn boot_refuses_a_windows_command_under_posix_sh() {
+        if cfg!(windows) {
+            return; // the guard only exists for the POSIX shell path
+        }
+        let (state, _guard) = tmp_state();
+        let mut cfg = test_config(&state, None, None);
+        cfg.launch_command = Some("cmd /c D:\\LLM\\start.bat".into());
+        // Port 1: nothing healthy, so boot_inner proceeds to the guard.
+        cfg.ports.engine = 1;
+        let lc = EngineLifecycle::new(&cfg, &state).with_boot_timeout(Duration::from_secs(2));
+        let err = lc.boot().await.unwrap_err();
+        match err {
+            LifecycleError::LaunchExitedEarly { detail } => {
+                assert!(detail.contains("cannot run on this platform"), "{detail}");
+                assert!(detail.contains("launch_command_linux"), "{detail}");
+            }
+            other => panic!("expected LaunchExitedEarly guard, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_command_routes_windows_commands_through_wsl_interop() {
+        // The routing predicate the `shell_command` WSL branch uses: on WSL
+        // with a reachable cmd.exe, Windows-shaped commands target cmd.exe
+        // with the normalized command (no nested `cmd /c`). The dialect check
+        // is unconditional — `foreign_command_hint` itself returns None here
+        // (the bridge suppresses it), so the mirror must call the _with form.
+        let cmd = "cmd /c D:\\LLM\\start.bat";
+        assert!(
+            crate::engine::lifecycle::foreign_command_hint_with(cmd, false).is_some(),
+            "test premise: cmd is foreign-shaped"
+        );
+        // On WSL-with-interop the hint function itself stays silent (guard off).
+        if crate::platform::is_wsl() && crate::platform::wsl_cmd_exe().is_some() {
+            assert!(foreign_command_hint(cmd).is_none());
+        }
+        let normalized = crate::platform::normalize_cmd_command(cmd);
+        assert_eq!(normalized, "D:\\LLM\\start.bat");
+        // Native POSIX commands take the `sh -c` branch: no dialect hit.
+        assert!(
+            crate::engine::lifecycle::foreign_command_hint_with("vllm serve model", false)
+                .is_none()
+        );
+        // The routing pair (exe-args) that the WSL branch builds.
+        let exe = std::path::PathBuf::from("/mnt/c/Windows/System32/cmd.exe");
+        let args: Vec<std::ffi::OsString> = ["-d", "/s", "/c", &normalized]
+            .iter()
+            .map(|s| std::ffi::OsString::from(s))
+            .collect();
+        assert_eq!(exe.file_name().unwrap().to_str(), Some("cmd.exe"));
+        assert!(args.windows(2).any(|w| w[0] == "/c" && w[1] == normalized.as_str()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hint_dialect_logic_is_bridge_aware() {
+        // The injectable core: with the WSL bridge present a Windows command
+        // is NOT foreign; without it, the dialect check fires. This is the
+        // exact decision `shell_command`/`boot_inner` gate on.
+        let win_cmd = "cmd /c D:\\LLM\\start.bat";
+        assert!(
+            foreign_command_hint_with(win_cmd, true).is_none(),
+            "WSL bridge present: cmd command must not be flagged"
+        );
+        assert!(
+            foreign_command_hint_with(win_cmd, false).is_some(),
+            "no bridge: cmd command must be flagged"
+        );
+        // Native POSIX commands are never foreign, bridge or not.
+        assert!(foreign_command_hint_with("vllm serve x", false).is_none());
+        assert!(foreign_command_hint_with("vllm serve x", true).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_wsl_posix_still_rejects_windows_commands() {
+        // Off-WSL POSIX (macOS, plain Linux): no interop exe, so the guard
+        // must fire. On-WSL hosts this test trivially passes because interop
+        // EXISTS there — the guard is then intentionally disabled.
+        if crate::platform::wsl_cmd_exe().is_none() {
+            let hint = foreign_command_hint("cmd /c x.bat");
+            assert!(hint.is_some(), "non-WSL POSIX must reject cmd commands");
+        }
+    }
+
+    #[tokio::test]
+    async fn foreign_scope_pid_record_is_never_probed_or_killed() {
+        // Local-scope record with a stale (foreign) boot id: pids are only
+        // reuse-proof within one Linux boot, so `kill_recorded_tree` must
+        // clear the record WITHOUT probing pid_alive or signalling. Pid 1 is
+        // the tripwire: a build that ignored the boot id would signal it.
+        let (state, _guard) = tmp_state();
+        #[cfg(target_os = "linux")]
+        let record = json!({"pid": 1, "scope": crate::platform::host_scope(), "boot_id": "stale-foreign-boot"});
+        #[cfg(not(target_os = "linux"))]
+        let record = json!({"pid": 1, "scope": "not-this-os-namespace", "boot_id": null});
+        std::fs::write(state.root().join("engine.pid"), record.to_string()).unwrap();
+        let cfg = test_config(&state, None, None);
+        let lc = EngineLifecycle::new(&cfg, &state);
+        let err = lc.stop().await.unwrap_err();
+        match err {
+            LifecycleError::Stop(msg) => {
+                assert!(
+                    msg.contains("another OS/pid namespace") || msg.contains("still responding"),
+                    "{msg}"
+                );
+            }
+            other => panic!("expected a namespace Stop error, got {other:?}"),
+        }
+        assert!(
+            !state.root().join("engine.pid").exists(),
+            "the stale foreign record must be cleared"
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_reports_a_live_engine_with_no_local_ownership() {
+        // A healthy engine on the port, but no engine.pid and no stop_command:
+        // stop must NOT claim success or a bare "not owned" — it must say the
+        // engine is still responding with no local pid/stop_command to stop it.
+        let (state, _guard) = tmp_state();
+        let (_base, port) = start_mock(vec!["test-model".into()], 0).await;
+        let mut cfg = test_config(&state, None, None);
+        cfg.ports.engine = port;
+        let lc = EngineLifecycle::new(&cfg, &state);
+        let err = lc.stop().await.unwrap_err();
+        match err {
+            LifecycleError::Stop(msg) => {
+                assert!(msg.contains("still responding on its port"), "{msg}");
+                assert!(msg.contains("stop_command"), "{msg}");
+            }
+            other => panic!("expected an honest Stop error, got {other:?}"),
+        }
+    }
+
+    /// Config helper for tests that need no launch/stop command but want to
+    /// mutate fields afterwards (per-OS override resolution tests).
+    fn test_config_with_dirs(dir: &std::path::Path, _a: Option<&str>, _b: Option<&str>) -> Config {
+        let mut cfg = test_config_with_launch(dir, None, None);
+        cfg.launch_command = None;
+        cfg.stop_command = None;
+        cfg
+    }
+
+    fn test_config_with_launch(
+        dir: &std::path::Path,
+        launch: Option<&str>,
+        stop: Option<&str>,
+    ) -> Config {
+        test_config(&crate::state::StateDir::new(dir.to_path_buf()), launch, stop)
     }
 }

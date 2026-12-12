@@ -81,6 +81,156 @@ pub fn pid_alive(_pid: u32) -> bool {
     false
 }
 
+/// Identity of the OS process-ID namespace this process's pids belong to.
+///
+/// A pid is only meaningful inside the namespace that minted it, and Castor
+/// state dirs are routinely shared across an OS boundary (a WSL distro's
+/// `~/.castor` is often a symlink to `/mnt/c/Users/<user>/.castor`). A task
+/// record written by a Windows worker is therefore read by a Linux status
+/// server, and `pid_alive(windows_pid)` answers "dead" for a perfectly healthy
+/// worker. Consumers compare this string with the scope stamped into the record
+/// (and into a slot lease) before trusting a pid probe.
+static HOST_SCOPE: std::sync::LazyLock<String> = std::sync::LazyLock::new(host_scope_detect);
+
+fn host_scope_detect() -> String {
+    if cfg!(windows) {
+        // Windows pids are machine-wide for every Windows process.
+        return "windows".to_string();
+    }
+    if cfg!(target_os = "linux") {
+        // A Linux pid is only reuse-proof within one kernel boot, and a WSL
+        // distro is a different namespace from the Windows host that shares
+        // the same state directory.
+        return match std::fs::read_to_string("/proc/sys/kernel/random/boot_id") {
+            Ok(id) => format!("linux:{}", id.trim()),
+            Err(_) => "linux:unknown".to_string(),
+        };
+    }
+    format!("{}:unknown", std::env::consts::OS)
+}
+
+/// The namespace token for this process (see [`host_scope_detect`]).
+pub fn host_scope() -> &'static str {
+    HOST_SCOPE.as_str()
+}
+
+/// The Linux kernel boot id (`/proc/sys/kernel/random/boot_id`), or `None`
+/// on non-Linux or when unreadable. Pids are only reuse-proof within one
+/// boot: a pid record stamped with a different boot id names a process that
+/// cannot exist on this boot and must never be probed or signalled.
+pub fn linux_boot_id() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// True when `scope` — as stamped at dispatch time — belongs to this host's pid
+/// namespace. Records written before scopes were stamped carry `None` and are
+/// assumed local, so a same-host reader keeps the exact previous behaviour.
+pub fn pid_scope_is_local(scope: Option<&str>) -> bool {
+    match scope {
+        None => true,
+        Some(s) => s == host_scope(),
+    }
+}
+
+/// True when this process runs inside WSL (any distro, WSL1 or WSL2).
+///
+/// Detection order: the env markers WSL always sets (`WSL_DISTRO_NAME`,
+/// `WSL_INTEROP`), then the kernel release string (`microsoft` / `WSL2`).
+/// Always `false` on non-Linux targets.
+pub fn is_wsl() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("WSL_DISTRO_NAME").is_some()
+            || std::env::var_os("WSL_INTEROP").is_some()
+        {
+            return true;
+        }
+        if let Ok(release) = std::fs::read_to_string("/proc/sys/kernel/osrelease") {
+            let lower = release.to_ascii_lowercase();
+            return lower.contains("microsoft") || lower.contains("wsl");
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// The Windows `cmd.exe` reachable from this process, for executing
+/// Windows-authored commands through WSL interop.
+///
+/// Inside WSL: the canonical `C:\Windows\System32\cmd.exe` mount path
+/// (`/mnt/c/Windows/System32/cmd.exe`, executable via the binfmt interop
+/// layer), falling back to a `cmd.exe` on PATH. On native Windows: the
+/// `ComSpec` value (fallback `cmd.exe`). `None` on other POSIX hosts —
+/// there is no way to run a Windows command there.
+pub fn wsl_cmd_exe() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        Some(
+            std::env::var_os("ComSpec")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from("cmd.exe")),
+        )
+    }
+    #[cfg(unix)]
+    {
+        if is_wsl() {
+            let canonical = std::path::PathBuf::from("/mnt/c/Windows/System32/cmd.exe");
+            if canonical.is_file() {
+                return Some(canonical);
+            }
+            // Fallback: a `cmd.exe` earlier on PATH (e.g. a Windows Tools
+            // directory mounted into WSL's PATH).
+            if let Some(path) = std::env::var_os("PATH") {
+                for dir in std::env::split_paths(&path) {
+                    let candidate = dir.join("cmd.exe");
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        None
+    }
+}
+
+/// Normalize a Windows command string for `cmd.exe /d /s /c` execution:
+/// strips a redundant leading `cmd` / `cmd.exe` + `/c` prefix (case-
+/// insensitively) so the interpreter is not nested inside itself.
+pub fn normalize_cmd_command(cmd: &str) -> String {
+    let trimmed = cmd.trim_start();
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let head = parts.next().unwrap_or("");
+    let rest = parts.next().map(str::trim_start).unwrap_or("");
+    let head_base = head.rsplit(['/', '\\']).next().unwrap_or(head);
+    let head_is_cmd = head_base.eq_ignore_ascii_case("cmd") || head_base.eq_ignore_ascii_case("cmd.exe");
+    if head_is_cmd {
+        let mut rest_parts = rest.splitn(2, char::is_whitespace);
+        let flag = rest_parts.next().unwrap_or("");
+        if flag.eq_ignore_ascii_case("/c") || flag.eq_ignore_ascii_case("/k") {
+            return rest_parts.next().unwrap_or("").trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
 /// Clear `HANDLE_FLAG_INHERIT` on this process's std handles (Windows only).
 ///
 /// `CreateProcessW` with `bInheritHandles = TRUE` (what `std::process` uses on
@@ -94,7 +244,9 @@ pub fn pid_alive(_pid: u32) -> bool {
 /// through its own startup info.
 #[cfg(windows)]
 pub fn clear_std_handle_inherit() {
-    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation};
+    use windows_sys::Win32::Foundation::{
+        HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+    };
     use windows_sys::Win32::System::Console::{
         GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
     };
@@ -474,6 +626,60 @@ pub fn bash_path() -> std::path::PathBuf {
     std::path::PathBuf::from("bash")
 }
 
+/// Parses a Windows WSL UNC path (`\\wsl.localhost\<distro>\<posix>` or
+/// `\\wsl$\<distro>\<posix>`, including the `\\?\UNC\` long-path form) into
+/// the distro name and the in-distro POSIX path.
+///
+/// Returns `None` for any other path. A WSL UNC path cannot be used as a
+/// Windows process working directory (`CreateProcess` rejects UNC current
+/// directories), so the shell executor runs the command inside the distro
+/// instead of spawning Git Bash in that directory.
+#[cfg(any(windows, test))]
+pub fn wsl_unc_target(path: &std::path::Path) -> Option<(String, String)> {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    let rest = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\"))?;
+    let mut parts = rest.splitn(3, '\\');
+    let server = parts.next()?;
+    if !server.eq_ignore_ascii_case("wsl.localhost") && !server.eq_ignore_ascii_case("wsl$") {
+        return None;
+    }
+    let distro = parts.next().filter(|d| !d.is_empty())?;
+    let tail = parts.next().unwrap_or("");
+    let posix = if tail.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", tail.trim_start_matches('\\').replace('\\', "/"))
+    };
+    Some((distro.to_string(), posix))
+}
+
+/// True when `path` is a WSL UNC share (`\\wsl.localhost\<distro>\...`).
+///
+/// Available on every platform so call sites do not need their own `cfg`:
+/// builds without a WSL bridge always answer `false`.
+pub fn is_wsl_unc(path: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        wsl_unc_target(path).is_some()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// The `wsl.exe` launcher used to run commands inside a WSL distro.
+#[cfg(any(windows, test))]
+pub fn wsl_exe() -> std::path::PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    root.join("System32").join("wsl.exe")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -649,5 +855,71 @@ D:\\Tools\\Git\\bin\\bash.exe\r\n";
             select_bash_from_where_output_with(only_stubs, |_| true),
             None
         );
+    }
+
+    #[test]
+    fn wsl_unc_paths_map_to_distro_and_posix_path() {
+        assert_eq!(
+            wsl_unc_target(std::path::Path::new(
+                r"\\wsl.localhost\Ubuntu\home\apath\Work\temp"
+            )),
+            Some(("Ubuntu".to_string(), "/home/apath/Work/temp".to_string()))
+        );
+        assert_eq!(
+            wsl_unc_target(std::path::Path::new(r"\\wsl$\Ubuntu\home\apath")),
+            Some(("Ubuntu".to_string(), "/home/apath".to_string()))
+        );
+        assert_eq!(
+            wsl_unc_target(std::path::Path::new(
+                r"\\?\UNC\wsl.localhost\Ubuntu\srv\app"
+            )),
+            Some(("Ubuntu".to_string(), "/srv/app".to_string()))
+        );
+        assert_eq!(
+            wsl_unc_target(std::path::Path::new(r"\\wsl.localhost\Ubuntu")),
+            Some(("Ubuntu".to_string(), "/".to_string()))
+        );
+        assert_eq!(
+            wsl_unc_target(std::path::Path::new(r"D:\usecastor\castor")),
+            None
+        );
+        assert_eq!(
+            wsl_unc_target(std::path::Path::new(r"\\server\share\dir")),
+            None
+        );
+    }
+
+    #[test]
+    fn normalize_cmd_command_strips_redundant_prefixes() {
+        // The exact WSL-shared-config shape: a redundant `cmd /c` prefix is
+        // dropped so the interop cmd.exe is not nested inside itself.
+        assert_eq!(
+            normalize_cmd_command("cmd /c D:\\LLM\\start.bat"),
+            "D:\\LLM\\start.bat"
+        );
+        assert_eq!(
+            normalize_cmd_command("cmd.exe /c echo hi"),
+            "echo hi"
+        );
+        assert_eq!(normalize_cmd_command("CMD /C x.bat"), "x.bat");
+        assert_eq!(normalize_cmd_command("cmd /k stay.exe"), "stay.exe");
+        // Bare /c without a cmd head is left untouched.
+        assert_eq!(normalize_cmd_command("/c echo hi"), "/c echo hi");
+        // A non-cmd head is left untouched.
+        assert_eq!(normalize_cmd_command("foo.bat /c"), "foo.bat /c");
+        // Empty-ish inputs are safe.
+        assert_eq!(normalize_cmd_command(""), "");
+        assert_eq!(normalize_cmd_command("cmd"), "cmd");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wsl_cmd_exe_resolves_on_wsl_and_is_absent_off_wsl() {
+        // Inside WSL the canonical interop path must resolve; the env probe
+        // must at least not panic. Off-WSL the function may return None.
+        let exe = wsl_cmd_exe();
+        if is_wsl() {
+            assert!(exe.is_some(), "WSL must resolve a cmd.exe interop path");
+        }
     }
 }

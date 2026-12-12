@@ -188,18 +188,17 @@ async fn fixture_server() {
         std::process::exit(7);
     }
     if std::env::var("CASTOR_ENGINE_FIXTURE_LOAD").as_deref() == Ok("1") {
-        let listener = match tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
-            .await
-        {
-            Ok(l) => l,
-            Err(e) => {
-                let _ = std::fs::write(
-                    PathBuf::from(&root).join("fixture-bind.txt"),
-                    format!("bind error: {e}"),
-                );
-                std::process::exit(9);
-            }
-        };
+        let listener =
+            match tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await {
+                Ok(l) => l,
+                Err(e) => {
+                    let _ = std::fs::write(
+                        PathBuf::from(&root).join("fixture-bind.txt"),
+                        format!("bind error: {e}"),
+                    );
+                    std::process::exit(9);
+                }
+            };
         let _ = std::fs::write(
             PathBuf::from(&root).join("fixture-bind.txt"),
             format!("bound pid={}", std::process::id()),
@@ -325,9 +324,7 @@ fn launch_exit_and_timeout_preserve_errors_and_cleanup() {
         let port = available_port();
         let mut fixture = Fixture::new(&format!("http://127.0.0.1:{port}/v1"));
         fixture.manage(port);
-        let failed = bounded_output(fixture
-            .cli_timeout("start", 3)
-            .env(flag, "1"));
+        let failed = bounded_output(fixture.cli_timeout("start", 3).env(flag, "1"));
         assert!(!failed.status.success(), "{}", text(&failed));
         assert!(text(&failed).contains(expected), "{}", text(&failed));
         assert!(std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).is_err());
@@ -376,7 +373,11 @@ fn unowned_stop_is_refused() {
     let fixture = Fixture::new("http://127.0.0.1:1/v1");
     let unowned = fixture.cli("stop").output().unwrap();
     assert!(!unowned.status.success());
-    assert!(text(&unowned).contains("no stop_command"), "{}", text(&unowned));
+    assert!(
+        text(&unowned).contains("no stop_command"),
+        "{}",
+        text(&unowned)
+    );
 }
 
 #[tokio::test]
@@ -582,13 +583,11 @@ async fn chat_reasoning_and_tool_history() {
         parameters: json!({"type":"object"}),
     }];
     for effort in [Some("low"), Some("medium"), Some("xhigh"), None] {
-        let completion = tokio::time::timeout(
-            PROBE_TIMEOUT,
-            client.chat(&messages, &tools, false, effort),
-        )
-        .await
-        .expect("chat deadline exceeded")
-        .unwrap();
+        let completion =
+            tokio::time::timeout(PROBE_TIMEOUT, client.chat(&messages, &tools, false, effort))
+                .await
+                .expect("chat deadline exceeded")
+                .unwrap();
         let body: Value = serde_json::from_str(&completion.content).unwrap();
         assert_eq!(body.get("reasoning_effort").and_then(Value::as_str), effort);
     }
@@ -613,18 +612,16 @@ async fn fragmented_stream_has_multiple_tools_utf8_and_usage() {
     let fixture = Fixture::new(&base);
     let completion = tokio::time::timeout(
         PROBE_TIMEOUT,
-        EngineClient::from_config(&fixture.config)
-            .unwrap()
-            .chat(
-                &[Message {
-                    role: "user".into(),
-                    content: "hi".into(),
-                    ..Default::default()
-                }],
-                &[],
-                true,
-                None,
-            ),
+        EngineClient::from_config(&fixture.config).unwrap().chat(
+            &[Message {
+                role: "user".into(),
+                content: "hi".into(),
+                ..Default::default()
+            }],
+            &[],
+            true,
+            None,
+        ),
     )
     .await
     .expect("stream deadline exceeded")
@@ -672,8 +669,7 @@ async fn streaming_errors_and_disconnects_are_not_completions() {
 #[ignore = "requires CASTOR_EXISTING_BASE_URL, CASTOR_EXISTING_MODEL and ALLOW_ENGINE_INTERRUPT=1"]
 async fn live_existing_engine_tool_round_trip() {
     assert_eq!(std::env::var("ALLOW_ENGINE_INTERRUPT").as_deref(), Ok("1"));
-    let base = std::env::var("CASTOR_EXISTING_BASE_URL")
-        .expect("set CASTOR_EXISTING_BASE_URL");
+    let base = std::env::var("CASTOR_EXISTING_BASE_URL").expect("set CASTOR_EXISTING_BASE_URL");
     let model = std::env::var("CASTOR_EXISTING_MODEL").expect("set CASTOR_EXISTING_MODEL");
     let mut fixture = Fixture::new(&base);
     fixture.config.model = Some(model);
@@ -799,13 +795,15 @@ fn test_lifecycle_management_is_launch_command_only() {
     );
 
     cfg.launch_command = None;
-    assert!(!EngineProfile {
-        model_id: "any".into(),
-        max_context: None,
-        engine_version: None,
-        is_managed: cfg.launch_command.is_some(),
-    }
-    .is_managed);
+    assert!(
+        !EngineProfile {
+            model_id: "any".into(),
+            max_context: None,
+            engine_version: None,
+            is_managed: cfg.launch_command.is_some(),
+        }
+        .is_managed
+    );
 }
 
 /// Adversarial verification that reasoning-only streams populate reasoning_content
