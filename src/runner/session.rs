@@ -57,6 +57,21 @@ fn push_image_attachments(messages: &mut Vec<Message>, attachments: Vec<String>)
 }
 
 /// Persist the turn's message history.
+/// Render the model-visible remaining-context budget note appended to the
+/// newest tool result of a turn: `[context: ~USED/MAX tokens (PCT% remaining)]`.
+/// `used` is the in-flight footprint (engine-reported prompt tokens plus the
+/// uncounted tail); `max` is the session's `max_context`. Returns `None` when
+/// `max_context` is unset (`0`), so sessions without a known budget never
+/// carry the note.
+fn context_budget_note(used: usize, max_context: usize) -> Option<String> {
+    if max_context == 0 {
+        return None;
+    }
+    let remaining = max_context.saturating_sub(used);
+    let pct = (remaining.saturating_mul(100)) / max_context;
+    Some(format!("[context: ~{used}/{max_context} tokens ({pct}% remaining)]"))
+}
+
 fn persist_and_record_turn(
     options: Option<&SessionOptions>,
     session_id: &str,
@@ -1291,6 +1306,19 @@ pub async fn run_session(
                 pending_image_attachments.push(data_url);
             }
 
+            // Model-visible remaining-context budget: appended to the newest
+            // tool result of this turn only. Prior messages are never touched,
+            // so the conversation KV prefix stays byte-stable and cache-hot.
+            if max_context > 0 {
+                let used = in_flight_context_tokens(&messages, accounted_msgs, last_prompt_tokens);
+                if let Some(note) = context_budget_note(used, max_context) {
+                    if let Some(last) = messages.last_mut() {
+                        last.content.push('\n');
+                        last.content.push_str(&note);
+                    }
+                }
+            }
+
             logger
                 .append(serde_json::json!({
                     "type": "tool_result",
@@ -1727,6 +1755,74 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(state.root());
+    }
+
+    // The model-visible remaining-context budget note lands on the newest
+    // tool result of each turn; prior tool results keep their exact bytes
+    // (append-only, so the KV prefix stays cache-hot), and a session without
+    // a known `max_context` never carries the note.
+    #[tokio::test]
+    async fn budget_footer_appends_to_newest_tool_result_only() {
+        let (state, _guard) = tmp_state();
+        let logger = EventLogger::new(&state, "sess_budget");
+        let engine = RecordingEngine::new(vec![
+            comp("", vec![tc("c1", "read_file", "{\"path\":\"a.txt\"}")], None),
+            comp("", vec![tc("c2", "read_file", "{\"path\":\"b.txt\"}")], None),
+            comp("Done.", Vec::new(), None),
+        ]);
+        let executor = MockExecutor {
+            results: tokio::sync::Mutex::new(
+                vec!["first".to_string(), "second".to_string()].into(),
+            ),
+        };
+        let mut options = SessionOptions::with_state(state.clone());
+        options.max_context = 10_000;
+        let res = run_session(
+            &engine,
+            &executor,
+            &logger,
+            "sys",
+            "work",
+            &[tool_schema("read_file")],
+            Some(&options),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status, "completed");
+        let calls = engine.calls.lock().await;
+        assert_eq!(calls.len(), 3);
+        // The footer is stamped on each turn's newest tool result and is NEVER
+        // rewritten afterwards: the turn-1 result keeps the single note it was
+        // appended with while it was the newest, so every prior message stays
+        // byte-identical across later turns (append-only KV prefix).
+        let first = calls[1]
+            .messages
+            .iter()
+            .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("c1"))
+            .expect("first tool result visible on turn 2");
+        assert_eq!(
+            first.content, "first\n[context: ~532/10000 tokens (94% remaining)]",
+            "turn-1 result must keep exactly the note stamped when it was newest"
+        );
+        // Turn 3's engine call sees the newest result carrying the note.
+        let second = calls[2]
+            .messages
+            .iter()
+            .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("c2"))
+            .expect("second tool result visible on turn 3");
+        assert!(
+            second.content.contains("[context: ~") && second.content.contains("/10000 tokens"),
+            "newest tool result must carry the budget note, got: {}", second.content
+        );
+        let _ = std::fs::remove_dir_all(state.root());
+    }
+
+    /// The budget note is inert without a known `max_context`.
+    #[test]
+    fn context_budget_note_requires_max_context() {
+        assert_eq!(context_budget_note(100, 0), None);
+        let note = context_budget_note(2_500, 10_000).unwrap();
+        assert_eq!(note, "[context: ~2500/10000 tokens (75% remaining)]");
     }
 
     // Pure gate: only a *successful* source-code mutation by the three file

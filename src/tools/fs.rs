@@ -453,6 +453,130 @@ impl FsExecutor {
         out
     }
 
+    /// Normalize typographic smart quotes to their ASCII equivalents so a
+    /// model-authored target still matches file content pasted from rich
+    /// text: the curly single quotes map to ASCII apostrophe and the
+    /// curly double quotes to ASCII quote. Applied to both sides before
+    /// matching; files are never rewritten beyond the replaced spans.
+    fn normalize_smart_quotes(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut changed = false;
+        for ch in text.chars() {
+            let mapped = match ch {
+                '‘' | '’' => '\'',
+                '“' | '”' => '\"',
+                other => other,
+            };
+            changed |= mapped != ch;
+            out.push(mapped);
+        }
+        if changed { out } else { text.to_string() }
+    }
+
+    /// Apply a batch of edits atomically: every target must match
+    /// uniquely (after smart-quote normalization), no two edits may
+    /// overlap, and the fully-rewritten content passes the same AST
+    /// syntax gate as a single edit before anything is written.
+    fn edit_file_multi(
+        &self,
+        path: &str,
+        edits: &[(String, String)],
+    ) -> Result<String, FsError> {
+        if edits.is_empty() {
+            return Err(FsError::EditError("edits array is empty; nothing to apply".into()));
+        }
+        let resolved = self.resolve_write(path)?;
+        if !resolved.exists() {
+            return Err(FsError::InvalidArgs(format!(
+                "File not found for edit: {path}"
+            )));
+        }
+        let original = fs::read_to_string(&resolved)?;
+
+        // Resolve every edit against the ORIGINAL content (smart-quote
+        // normalized on both sides), then apply right-to-left so earlier
+        // byte offsets stay valid.
+        let mut spans: Vec<(usize, usize, String)> = Vec::new();
+        for (i, (old, new)) in edits.iter().enumerate() {
+            if old.is_empty() {
+                return Err(FsError::EditError(format!(
+                    "edits[{i}]: old_string cannot be empty"
+                )));
+            }
+            let norm_old = Self::normalize_smart_quotes(old);
+            let mut matches: Vec<(usize, usize)> = Vec::new();
+            let mut search_from = 0usize;
+            while let Some(rel) = original[search_from..].find(&norm_old) {
+                let start = search_from + rel;
+                matches.push((start, start + norm_old.len()));
+                search_from = start + norm_old.len().max(1);
+            }
+            if matches.is_empty() {
+                return Err(FsError::EditError(format!(
+                    "edits[{i}]: target content not found in file: {path}. Verify the exact lines and relative indentation with read_file before retrying."
+                )));
+            }
+            if matches.len() > 1 {
+                return Err(FsError::EditError(format!(
+                    "edits[{i}]: target content found {} times in file: {path}. Provide a longer unique target. No write performed.",
+                    matches.len()
+                )));
+            }
+            let (start, end) = matches[0];
+            spans.push((start, end, new.clone()));
+        }
+
+        // Overlap rejection: sorted by start; any span starting before
+        // the previous span ends is rejected (atomic all-or-nothing).
+        spans.sort_by_key(|(start, _, _)| *start);
+        for w in spans.windows(2) {
+            if w[1].0 < w[0].1 {
+                return Err(FsError::EditError(format!(
+                    "edits overlap in {path}: byte ranges collide. No write performed."
+                )));
+            }
+        }
+
+        let mut updated = original.clone();
+        for (start, end, new) in spans.iter().rev() {
+            updated.replace_range(*start..*end, new);
+        }
+
+        // Syntax gate: identical policy to the single-edit path - a
+        // clean file must stay clean; an already-broken file may not
+        // get worse.
+        #[cfg(feature = "ast")]
+        {
+            let original_clean =
+                super::ast::validate_file_syntax(&resolved, &original).is_ok();
+            if original_clean {
+                if let Err(e) = super::ast::validate_file_syntax(&resolved, &updated) {
+                    let detail = match e {
+                        super::ast::AstError::SyntaxFailure(d) => d,
+                        other => other.to_string(),
+                    };
+                    return Err(FsError::EditError(format!(
+                        "SyntaxValidationError: edits introduce syntax errors in {path}. No write performed. {detail}"
+                    )));
+                }
+            } else if let Some(orig_errs) =
+                super::ast::count_syntax_errors(&resolved, &original)
+                && let Some(new_errs) =
+                    super::ast::count_syntax_errors(&resolved, &updated)
+                && new_errs > orig_errs
+            {
+                return Err(FsError::EditError(format!(
+                    "SyntaxValidationError: edits worsen syntax errors in {path} (original {orig_errs} -> updated {new_errs}). No write performed."
+                )));
+            }
+        }
+
+        self.atomic_write(&resolved, &updated)?;
+        Ok(format!(
+            "Applied {} edit(s) to {}", edits.len(), resolved.display()
+        ))
+    }
+
     fn edit_file(
         &self,
         path: &str,
@@ -1214,6 +1338,33 @@ impl FsExecutor {
             }
             "edit_file" => {
                 let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                // Batch form: `edits: [{old_string, new_string}, ...]` applied
+                // atomically. Takes precedence over the single-edit form when
+                // present and non-empty.
+                if let Some(edits) = args.get("edits").and_then(|v| v.as_array()) {
+                    let mut pairs: Vec<(String, String)> = Vec::with_capacity(edits.len());
+                    for (i, e) in edits.iter().enumerate() {
+                        let old = e
+                            .get("old_string")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let new = e
+                            .get("new_string")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if old.is_empty() && new.is_empty() {
+                            return Err(FsError::InvalidArgs(format!(
+                                "edits[{i}]: requires old_string and/or new_string"
+                            )));
+                        }
+                        pairs.push((old, new));
+                    }
+                    if !pairs.is_empty() {
+                        return self.edit_file_multi(path, &pairs);
+                    }
+                }
                 let target = args
                     .get("target_content")
                     .and_then(|v| v.as_str())
@@ -1621,6 +1772,103 @@ mod tests {
             "file must be byte-identical after a refused edit"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // Multi-edit batch: all edits apply atomically in one write.
+    #[test]
+    fn edit_file_multi_applies_all_edits_atomically() {
+        let (root, _guard) = test_root("edit_multi_ok");
+        let file = root.join("a.txt");
+        fs::write(&file, "alpha beta gamma").unwrap();
+        let ex = executor(&root);
+        let edits = vec![
+            ("alpha".to_string(), "ALPHA".to_string()),
+            ("gamma".to_string(), "GAMMA".to_string()),
+        ];
+        ex.edit_file_multi("a.txt", &edits).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "ALPHA beta GAMMA");
+    }
+
+    // A missing target rejects the whole batch and leaves the file untouched.
+    #[test]
+    fn edit_file_multi_rejects_missing_target_atomically() {
+        let (root, _guard) = test_root("edit_multi_missing");
+        let file = root.join("a.txt");
+        let original = "alpha beta";
+        fs::write(&file, original).unwrap();
+        let ex = executor(&root);
+        let edits = vec![
+            ("alpha".to_string(), "ALPHA".to_string()),
+            ("nonexistent".to_string(), "X".to_string()),
+        ];
+        let err = ex.edit_file_multi("a.txt", &edits).unwrap_err();
+        assert!(matches!(err, FsError::EditError(_)), "expected EditError, got {err:?}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    }
+
+    // Ambiguous targets reject the batch (unique-match contract).
+    #[test]
+    fn edit_file_multi_rejects_ambiguous_target() {
+        let (root, _guard) = test_root("edit_multi_ambig");
+        let file = root.join("a.txt");
+        let original = "dup dup";
+        fs::write(&file, original).unwrap();
+        let ex = executor(&root);
+        let edits = vec![("dup".to_string(), "D".to_string())];
+        let err = ex.edit_file_multi("a.txt", &edits).unwrap_err();
+        assert!(err.to_string().contains("2 times"), "got: {err}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    }
+
+    // Overlapping spans reject the batch atomically.
+    #[test]
+    fn edit_file_multi_rejects_overlapping_edits() {
+        let (root, _guard) = test_root("edit_multi_overlap");
+        let file = root.join("a.txt");
+        let original = "abcdef";
+        fs::write(&file, original).unwrap();
+        let ex = executor(&root);
+        // `abc` ends at byte 3; `cde` starts at byte 2 - the spans overlap.
+        let edits = vec![
+            ("abc".to_string(), "X".to_string()),
+            ("cde".to_string(), "Y".to_string()),
+        ];
+        let err = ex.edit_file_multi("a.txt", &edits).unwrap_err();
+        assert!(err.to_string().contains("overlap"), "got: {err}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    }
+
+    // Smart-quote normalization: curly quotes in the target match ASCII
+    // quotes in the file (and vice versa).
+    #[test]
+    fn edit_file_multi_normalizes_smart_quotes() {
+        let (root, _guard) = test_root("edit_multi_quotes");
+        let file = root.join("a.txt");
+        fs::write(&file, "say \"hello\" now").unwrap();
+        let ex = executor(&root);
+        // Target carries curly double quotes; the file carries ASCII ones.
+        let curly = "say “hello” now";
+        let edits = vec![(curly.to_string(), "say 'hello' now".to_string())];
+        ex.edit_file_multi("a.txt", &edits).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "say 'hello' now");
+    }
+
+    // Syntax gate: a batch that would break syntax is refused atomically.
+    #[cfg(feature = "ast")]
+    #[test]
+    fn edit_file_multi_syntax_gate_rolls_back() {
+        let (root, _guard) = test_root("edit_multi_syntax");
+        let file = root.join("lib.rs");
+        let original = "fn ok() {}\n";
+        fs::write(&file, original).unwrap();
+        let ex = executor(&root);
+        let edits = vec![(
+            "fn ok() {}".to_string(),
+            "fn ok() { let x = ;;; }".to_string(),
+        )];
+        let err = ex.edit_file_multi("lib.rs", &edits).unwrap_err();
+        assert!(err.to_string().contains("SyntaxValidationError"), "got: {err}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
     }
 
     #[cfg(feature = "ast")]

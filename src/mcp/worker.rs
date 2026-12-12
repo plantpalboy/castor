@@ -519,37 +519,19 @@ pub async fn run_job_with_engine(
         &skills_index,
     );
 
-    // Build the variable Turn-1 augmentation (CPG/PPR retrieved-code context).
-    // It attaches to the user message - never the system prompt - so the
-    // system prompt stays a stable KV prefix.
-    //
-    // Bounded: the CPG walk is CPU-bound and can crawl on a network or WSL-UNC
-    // workspace (9p over hvsocket). A slow filesystem must never wedge the
-    // dispatch before the worker even claims its slot, so a timeout drops the
-    // optional context block instead of hanging the task in `queued`.
-    let user_aug = match tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        build_user_turn_augmentation(
-            &workspace_root,
-            // The CPG/PPR walk over a WSL UNC share (9p over hvsocket) is far
-            // slower than the dispatch itself; skip the optional block rather
-            // than spend the timeout budget on every dispatch.
-            config.workspace_skeleton_prefix && !crate::platform::is_wsl_unc(&workspace_root),
-            &spec.prompt,
-            spec.test_command.as_deref(),
-        ),
+    // Build the variable Turn-1 augmentation (the required-verification-command
+    // block). The full-repo CPG/PPR retrieval is NOT part of the default
+    // Turn-1 path: the tree-sitter graph build is expensive and the worker's
+    // own `search_code` / `read_file` tools retrieve code on demand, so the
+    // dispatch stays lean. `build_user_turn_augmentation` keeps the retrieval
+    // path available for callers that explicitly opt in.
+    let user_aug = build_user_turn_augmentation(
+        &workspace_root,
+        false,
+        &spec.prompt,
+        spec.test_command.as_deref(),
     )
-    .await
-    {
-        Ok(aug) => aug,
-        Err(_) => {
-            tracing::warn!(
-                session_id = %spec.session_id,
-                "[prompt] workspace context build exceeded 10s; dispatching without the retrieved-code block"
-            );
-            String::new()
-        }
-    };
+    .await;
     // The user message: the raw prompt when there is no augmentation (preserves
     // the fresh `[system, user]` byte shape for zero-invalidation retries), or
     // the raw prompt preceded by the variable context block (with exactly one

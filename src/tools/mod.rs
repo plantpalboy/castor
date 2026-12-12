@@ -207,9 +207,21 @@ pub fn builtin_tool_schemas() -> Vec<ToolSchema> {
                     "path": { "type": "string", "description": "Target file path" },
                     "target_content": { "type": "string", "description": "Exact text to find and replace" },
                     "replacement_content": { "type": "string", "description": "Exact replacement text" },
-                    "replace_all": { "type": "boolean", "description": "Replace all occurrences if true (default: false)" }
+                    "replace_all": { "type": "boolean", "description": "Replace all occurrences if true (default: false)" },
+                    "edits": {
+                        "type": "array",
+                        "description": "Optional batch form: an array of {old_string, new_string} objects applied atomically (all targets must match uniquely; no write happens unless every edit applies). Takes precedence over target_content/replacement_content when present.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "old_string": { "type": "string" },
+                                "new_string": { "type": "string" }
+                            },
+                            "required": ["old_string", "new_string"]
+                        }
+                    }
                 },
-                "required": ["path", "target_content", "replacement_content"]
+                "required": ["path"]
             }),
         },
         ToolSchema {
