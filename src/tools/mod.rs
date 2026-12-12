@@ -335,7 +335,7 @@ impl ToolExecutor for CompositeExecutor {
         match name {
             // Filesystem tools
             "read_file" | "write_file" | "edit_file" | "list_dir" | "search_code" => {
-                self.fs.execute(name, args_json).await
+                self.fs.execute_values(name, &args).await
             }
 
             // Shell execution

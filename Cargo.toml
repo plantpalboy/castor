@@ -46,7 +46,7 @@ castor = { path = ".", features = ["castor-test-support"] }
 ast-grep-core = { version = "0.45", optional = true }
 ast-grep-language = { version = "0.45", default-features = false, features = ["builtin-parser"], optional = true }
 rmcp = { version = "3.9.0", features = ["server", "client", "transport-child-process", "transport-io"] }
-tokio = { version = "1.53.1", features = ["full"] }
+tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util", "process", "fs"] }
 axum = "0.8.9"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
@@ -71,7 +71,11 @@ base64 = "0.23"
 unicode-normalization = "0.1"
 infer = "0.16"
 content_inspector = "0.2.4"
-walkdir = "2.5"
+# ripgrep search stack: gitignore-aware walking + SIMD line search.
+ignore = "0.4"
+grep-searcher = "0.1"
+grep-regex = "0.1"
+grep-matcher = "0.1"
 similar = "2.6"
 # Pure-Rust PDF parsing (no C bindings). 0.42+ carries the RUSTSEC-2026-0187
 # recursion-depth fix. Default features disabled to keep the dep lightweight.

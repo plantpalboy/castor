@@ -148,27 +148,6 @@ pub struct TaskRegistry {
 
 static TASK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Convert unix epoch seconds to UTC (year, month, day, hour, min, sec) using
-/// Howard Hinnant's civil day algorithm (0 external dependencies).
-pub fn epoch_secs_to_utc(secs: u64) -> (u32, u32, u32, u32, u32, u32) {
-    let sec = (secs % 60) as u32;
-    let min = ((secs / 60) % 60) as u32;
-    let hour = ((secs / 3600) % 24) as u32;
-    let mut days = (secs / 86400) as i64;
-
-    days += 719468;
-    let era = if days >= 0 { days } else { days - 146096 } / 146097;
-    let doe = (days - era * 146097) as u32;
-    let yoe = (doe - doe / 1029 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-
-    (y as u32, m, d, hour, min, sec)
-}
 
 /// Sanitize session_id or prompt into a clean, concise slug.
 fn sanitize_slug(session_id: &str, prompt: &str) -> String {
@@ -215,11 +194,16 @@ pub fn generate_task_id(session_id: &str, prompt: &str) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    let (y, m, d, hh, mm, ss) = epoch_secs_to_utc(now_ms / 1000);
     let millis = (now_ms % 1000) as u32;
     let pid = (std::process::id() & 0xffff) as u16;
     let seq = (TASK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0xffff) as u16;
-    format!("task_{slug}_{y:04}{m:02}{d:02}_{hh:02}{mm:02}{ss:02}_{millis:03}_{pid:04x}{seq:04x}")
+    // chrono: one UTC civil-calendar render of the epoch instant.
+    let dt = chrono::DateTime::<chrono::Utc>::from_timestamp((now_ms / 1000) as i64, 0)
+        .expect("epoch timestamp in range");
+    format!(
+        "task_{slug}_{}_{millis:03}_{pid:04x}{seq:04x}",
+        dt.format("%Y%m%d_%H%M%S"),
+    )
 }
 
 struct Inner {
@@ -262,21 +246,16 @@ impl TaskRegistry {
         self.state.tasks().join(format!("{id}.json"))
     }
 
-    /// Atomically write a record to its disk mirror (write-temp-then-rename).
+    /// Atomically write a record to its disk mirror (shared canonical
+    /// `atomic_write`: tempfile + fsync + rename, unique temp name).
     fn save_to_disk(&self, rec: &TaskRecord) -> std::io::Result<()> {
         let dir = self.state.tasks();
         fs::create_dir_all(&dir)?;
         let path = self.task_path(&rec.id);
-        let tmp = dir.join(format!(
-            "{}.tmp_{}_{}",
-            rec.id,
-            std::process::id(),
-            now_ms()
-        ));
         let json = serde_json::to_string_pretty(rec)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        fs::write(&tmp, json)?;
-        fs::rename(&tmp, &path)
+        crate::tools::fs::atomic_write(&path, &json)
+            .map_err(|e| std::io::Error::other(e.to_string()))
     }
 
     /// Create a new task in the `queued` state and mirror it to disk.
@@ -1261,13 +1240,16 @@ mod tests {
     #[test]
     fn civil_calendar_date_conversion() {
         // 1970-01-01 00:00:00 UTC
-        assert_eq!(epoch_secs_to_utc(0), (1970, 1, 1, 0, 0, 0));
+        let dt0 = chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).unwrap();
+        assert_eq!(dt0.format("%Y%m%d_%H%M%S").to_string(), "19700101_000000");
 
         // Leap year: 1709214645
-        assert_eq!(epoch_secs_to_utc(1709214645), (2024, 2, 29, 13, 50, 45));
+        let dt1 = chrono::DateTime::<chrono::Utc>::from_timestamp(1709214645, 0).unwrap();
+        assert_eq!(dt1.format("%Y%m%d_%H%M%S").to_string(), "20240229_135045");
 
         // Future epoch seconds: 1791112159
-        assert_eq!(epoch_secs_to_utc(1791112159), (2026, 10, 4, 11, 9, 19));
+        let dt2 = chrono::DateTime::<chrono::Utc>::from_timestamp(1791112159, 0).unwrap();
+        assert_eq!(dt2.format("%Y%m%d_%H%M%S").to_string(), "20261004_110919");
     }
 
     #[tokio::test]

@@ -479,18 +479,8 @@ impl WedgeCounter {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let fname = self
-            .path
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "counter".to_string());
-        let tmp = self
-            .path
-            .parent()
-            .map(|p| p.join(format!("{fname}.tmp_{}", std::process::id())))
-            .unwrap_or_else(|| self.path.clone());
-        fs::write(&tmp, next.to_string())?;
-        fs::rename(&tmp, &self.path)?;
+        crate::tools::fs::atomic_write(&self.path, &next.to_string())
+            .map_err(|e| io::Error::other(e.to_string()))?;
         Ok(next)
     }
 

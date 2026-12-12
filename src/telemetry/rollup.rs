@@ -550,10 +550,8 @@ pub fn derive_stats(state_dir: &Path, opts: &StatsOptions) -> Stats {
         let _ = fs::create_dir_all(&telemetry_dir);
         cache.version = TELEMETRY_CACHE_VERSION;
         if let Ok(raw) = serde_json::to_string(&cache) {
-            let tmp = telemetry_dir.join(format!(".stats_cache.json.tmp.{}", std::process::id()));
-            if fs::write(&tmp, raw).is_ok() {
-                let _ = fs::rename(tmp, cache_path);
-            }
+            let _ = crate::tools::fs::atomic_write(&cache_path, &raw)
+                .map_err(|e| std::io::Error::other(e.to_string()));
         }
     }
 
@@ -896,10 +894,8 @@ pub fn write_stats_json(state_dir: &Path, stats: &Stats) -> std::io::Result<Path
     let telemetry_dir = state_dir.join("telemetry");
     fs::create_dir_all(&telemetry_dir)?;
     let out = telemetry_dir.join("stats.json");
-    let tmp = telemetry_dir.join(format!("stats.json.tmp.{}", std::process::id()));
     let body = serde_json::to_string_pretty(stats).map_err(std::io::Error::other)?;
-    fs::write(&tmp, body)?;
-    fs::rename(&tmp, &out)?;
+    crate::tools::fs::atomic_write(&out, &body).map_err(|e| std::io::Error::other(e.to_string()))?;
     Ok(out)
 }
 

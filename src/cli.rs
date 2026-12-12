@@ -355,21 +355,9 @@ fn merge_into_config(path: &std::path::Path) -> Result<String, String> {
         .map_err(|e| format!("install: cannot serialize config: {e}"))?
         + "\n";
 
-    // Atomic write: temp file in the same directory, then rename.
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("install: cannot create {}: {e}", parent.display()))?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, &out)
-        .map_err(|e| format!("install: cannot write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        format!(
-            "install: cannot rename {} -> {}: {e}",
-            tmp.display(),
-            path.display()
-        )
-    })?;
+    // Atomic write: the canonical tempfile + fsync + rename helper.
+    crate::tools::fs::atomic_write(path, &out)
+        .map_err(|e| format!("install: cannot write {}: {e}", path.display()))?;
 
     Ok(format!(
         "install: merged mcpServers.castor into {} (servers: {})",
@@ -433,16 +421,8 @@ fn run_install_with_rules(
                 out.push_str(&format!("install: {} already canonical\n", name));
                 continue;
             }
-            let tmp = path.with_extension("md.tmp");
-            std::fs::write(&tmp, protocol)
-                .map_err(|e| format!("install: cannot write {}: {e}", tmp.display()))?;
-            std::fs::rename(&tmp, &path).map_err(|e| {
-                format!(
-                    "install: cannot rename {} -> {}: {e}",
-                    tmp.display(),
-                    path.display()
-                )
-            })?;
+            crate::tools::fs::atomic_write(&path, protocol)
+                .map_err(|e| format!("install: cannot write {}: {e}", path.display()))?;
             out.push_str(&format!("install: wrote canonical {name}\n"));
         }
     }

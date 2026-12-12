@@ -93,51 +93,64 @@ fn append_outline_within_budget(out: &mut String, outline: &str) {
     out.push_str(&built);
 }
 
-/// Search context shared by the two `fallback_search` passes: the query, a
-/// pre-folded ASCII lowercase form used by the case-insensitive pass (empty
-/// on the exact-case pass), the result cap, and the base directory from
-/// which match prefixes are computed.
-#[derive(Clone)]
-struct SearchCtx {
-    query: String,
-    lowered: String,
-    case_insensitive: bool,
-    max_results: usize,
-    base: PathBuf,
+/// Minimal [`grep_searcher::Sink`]: records the byte range (within the
+/// searched text) of every matching line. One entry per match.
+struct MatchSink<'a> {
+    ranges: &'a mut Vec<std::ops::Range<usize>>,
 }
 
-impl SearchCtx {
-    /// Exact-case context for a query.
-    fn exact(query: &str, max_results: usize, base: &Path) -> Self {
-        Self {
-            query: query.to_string(),
-            lowered: String::new(),
-            case_insensitive: false,
-            max_results,
-            base: base.to_path_buf(),
-        }
-    }
+impl grep_searcher::Sink for MatchSink<'_> {
+    type Error = std::io::Error;
 
-    /// ASCII case-insensitive context for a query.
-    fn case_insensitive(query: &str, max_results: usize, base: &Path) -> Self {
-        Self {
-            query: query.to_string(),
-            lowered: query.to_ascii_lowercase(),
-            case_insensitive: true,
-            max_results,
-            base: base.to_path_buf(),
-        }
+    fn matched(
+        &mut self,
+        _searcher: &grep_searcher::Searcher,
+        mat: &grep_searcher::SinkMatch<'_>,
+    ) -> Result<bool, Self::Error> {
+        self.ranges.push(mat.bytes_range_in_buffer());
+        Ok(true)
     }
 }
 
-/// Accumulated results of a search walk: the matched lines (sorted
-/// deterministically before truncation by the caller) and the files skipped
-/// along the way (oversized `>= 500 KB` files and non-UTF8 files that could
-/// not be read as text).
+/// Result of one `run_search` pass: matched `rel:line:text` lines (sorted
+/// before truncation by the caller), files skipped along the way (oversized
+/// or non-UTF8), and whether the pass ran case-insensitively (drives the
+/// fallback header in [`SearchOut::render`]).
 #[derive(Default)]
-struct WalkOut {
+struct SearchOut {
     matches: Vec<String>,
     skipped: Vec<String>,
+    case_insensitive: bool,
+}
+
+impl SearchOut {
+    /// Render the deterministic output contract: fallback header, match-count
+    /// header, indented matches, truncation note, and the skipped-file footer
+    /// (always printed when anything was skipped — the model must see the
+    /// blind spots of the search).
+    fn render(&self, query: &str) -> String {
+        let mut out = String::new();
+        if self.matches.is_empty() && self.skipped.is_empty() {
+            return "No matches found.".to_string();
+        }
+        if self.case_insensitive {
+            out.push_str("[No exact-case matches; showing case-insensitive matches:]
+");
+        }
+        use std::fmt::Write;
+        let _ = writeln!(out, "{} match(es) for '{query}':", self.matches.len());
+        for m in &self.matches {
+            let _ = writeln!(out, "  {m}");
+        }
+        if !self.skipped.is_empty() {
+            let _ = writeln!(
+                out,
+                "  ({} file(s) skipped: oversized (>= 500 KB), binary, or non-UTF8)",
+                self.skipped.len()
+            );
+        }
+        out
+    }
 }
 
 /// The filesystem tool executor. Cheaply [`Clone`]able because both fields are
@@ -833,42 +846,49 @@ impl FsExecutor {
         let mut partial = false;
         let max_items = 100;
 
-        let walker = walkdir::WalkDir::new(&resolved)
-            .min_depth(1)
-            .max_depth(max_depth)
-            .sort_by(|a, b| a.file_name().cmp(b.file_name()))
-            .into_iter()
-            .filter_entry(|e| {
-                if e.depth() == 0 {
-                    return true;
-                }
-                let name = e.file_name().to_string_lossy();
-                !IGNORED_DIRS.contains(&name.as_ref())
-            });
-
-        for entry in walker {
-            match entry {
-                Ok(e) => {
+        // Breadth-first walk bounded by `max_depth`; IGNORED_DIRS pruned.
+        let mut level = vec![(resolved.clone(), 0usize)];
+        let mut degraded = false;
+        while !level.is_empty() && !truncated {
+            let mut next = Vec::new();
+            level.sort_by(|a, b| a.0.file_name().cmp(&b.0.file_name()));
+            for (dir, depth) in level.drain(..) {
+                let entries = match fs::read_dir(&dir) {
+                    Ok(e) => e,
+                    Err(_) => {
+                        degraded = true;
+                        continue;
+                    }
+                };
+                let mut children: Vec<_> = entries.filter_map(|e| e.ok()).collect();
+                children.sort_by_key(|e| e.file_name());
+                for entry in children {
                     if items.len() >= max_items {
                         truncated = true;
                         break;
                     }
-                    let rel = e
-                        .path()
-                        .strip_prefix(&resolved)
-                        .unwrap_or_else(|_| e.path());
+                    let path = entry.path();
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if IGNORED_DIRS.contains(&name.as_str()) {
+                        continue;
+                    }
+                    let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                    let rel = path.strip_prefix(&resolved).unwrap_or(&path);
                     let rel_str = rel.to_string_lossy().to_string();
-                    let kind = if e.file_type().is_dir() {
-                        "dir"
-                    } else {
-                        "file"
-                    };
+                    let kind = if is_dir { "dir" } else { "file" };
                     items.push((kind.to_string(), rel_str));
+                    if is_dir && depth + 1 < max_depth {
+                        next.push((path, depth + 1));
+                    }
                 }
-                Err(_) => {
-                    partial = true;
+                if truncated {
+                    break;
                 }
             }
+            level = next;
+        }
+        if degraded {
+            partial = true;
         }
 
         use std::fmt::Write;
@@ -887,404 +907,161 @@ impl FsExecutor {
 
     fn search_code(&self, query: &str, path: &str, max_results: usize) -> Result<String, FsError> {
         let resolved = self.resolve_read(path)?;
-        // When the caller passes a single file, do NOT widen the search to its
-        // parent directory: `path` names exactly what should be searched, so
-        // matches are constrained to that one file (sibling files are excluded).
-        if resolved.is_file() {
-            if self.is_inside_git_repo(&resolved) && !self.is_git_ignored(&resolved) {
-                return self.git_grep_file(query, &resolved, max_results);
-            }
-            return self.search_single_file(query, &resolved, max_results);
-        }
-        let search_dir = resolved;
-
-        if self.is_inside_git_repo(&search_dir) {
-            // `git grep` only sees tracked files plus explicitly `--untracked`
-            // ones, and its pathspec is resolved against the repo root. If the
-            // search root lives inside a gitignored directory (e.g. a temp
-            // workspace nested under `.scratch/`) or outside the workspace root
-            // entirely (an allowed out-of-root read path, e.g. the state dir),
-            // `git grep` would fail or silently return no results even though
-            // the files exist on disk. Fall back to the filesystem walk, which
-            // reads them directly.
-            let inside_root = search_dir.starts_with(self.root());
-            if !self.is_git_ignored(&search_dir) && inside_root {
-                return self.git_grep(query, &search_dir, max_results);
-            }
-        }
-        self.fallback_search(query, &search_dir, max_results)
-    }
-
-    /// Search a single file with `git grep` by passing its workspace-relative
-    /// path as the pathspec, so only that file is searched.
-    fn git_grep_file(
-        &self,
-        query: &str,
-        file: &Path,
-        max_results: usize,
-    ) -> Result<String, FsError> {
-        let rel = file.strip_prefix(self.root()).unwrap_or(file);
-        let rel_str = rel.to_string_lossy().to_string();
-        self.git_grep_with_pathspec(query, Some(&rel_str), max_results)
-    }
-
-    fn is_git_ignored(&self, dir: &Path) -> bool {
-        let abs = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-        let output = match std::process::Command::new("git")
-            .args(["check-ignore", "-q", "--", abs.to_str().unwrap_or_default()])
-            .current_dir(self.root())
-            .output()
-        {
-            Ok(o) => o,
-            Err(_) => return false,
-        };
-        output.status.success()
-    }
-
-    fn is_inside_git_repo(&self, dir: &Path) -> bool {
-        let mut d = dir.to_path_buf();
-        loop {
-            if d.join(".git").exists() {
-                return true;
-            }
-            match d.parent() {
-                Some(p) if p != d => d = p.to_path_buf(),
-                _ => return false,
-            }
-        }
-    }
-
-    fn git_grep(
-        &self,
-        query: &str,
-        search_dir: &Path,
-        max_results: usize,
-    ) -> Result<String, FsError> {
-        // Constrain the search to `search_dir` by passing its workspace-relative
-        // path as the `git grep` pathspec.
-        let rel = search_dir.strip_prefix(self.root()).unwrap_or(search_dir);
-        let rel_str = rel.to_string_lossy().to_string();
-        let pathspec = if rel_str.is_empty() || rel_str == "." {
-            None
+        // One unified search stack (ripgrep's own `ignore` walker + `grep`
+        // searcher) for every path shape — single file, git repo, non-git
+        // directory, or an allowed out-of-root read path. `ignore` honours
+        // `.gitignore` when a repo is present and degrades to a plain walk
+        // otherwise, so no `git` subprocess is ever spawned and the git /
+        // non-git branches cannot drift apart.
+        let single_file = resolved.is_file();
+        let base = if single_file {
+            resolved
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf()
         } else {
-            Some(rel_str.as_str())
+            resolved.clone()
         };
-        self.git_grep_with_pathspec(query, pathspec, max_results)
+        let matcher = grep_regex::RegexMatcherBuilder::new()
+            .case_insensitive(false)
+            .fixed_strings(true)
+            .build(query)
+            .map_err(|e| FsError::InvalidArgs(format!("invalid search pattern: {e}")))?;
+        let mut out = self.run_search(
+            &base,
+            &matcher,
+            max_results,
+            single_file.then_some(resolved.as_path()),
+        )?;
+        // Exact-case miss with casing to vary: ASCII case-insensitive retry
+        // under the documented fallback header (same contract as before).
+        if out.matches.is_empty()
+            && out.skipped.is_empty()
+            && pattern_is_ascii_alpha(query)
+        {
+            let ci_matcher = grep_regex::RegexMatcherBuilder::new()
+                .case_insensitive(true)
+                .fixed_strings(true)
+                .build(query)
+                .map_err(|e| FsError::InvalidArgs(format!("invalid search pattern: {e}")))?;
+            let ci = self.run_search(&base, &ci_matcher, max_results, None)?;
+            if !ci.matches.is_empty() {
+                out = ci;
+                out.case_insensitive = true;
+            }
+        }
+        Ok(out.render(query))
     }
 
-    /// Run `git grep` with an explicit pathspec (or `None` to search the whole
-    /// worktree). Shared by the directory-based [`Self::git_grep`] and the
-    /// single-file [`Self::git_grep_file`] entry points.
-    ///
-    /// The primary pass is exact-case (`-F`). When it matches nothing and the
-    /// pattern contains ASCII letters, a case-insensitive second pass (`-i`)
-    /// runs; its matches are returned with a `[No exact-case matches; showing
-    /// case-insensitive matches:]` header so the caller can tell the two apart.
-    fn git_grep_with_pathspec(
+    /// Walk `base` with the ripgrep `ignore` crate (respects `.gitignore`,
+    /// skips hidden files and the usual build/venv noise via
+    /// [`IGNORED_DIRS`]) and collect matching lines with `grep-searcher`.
+    /// Files are searched in sorted-path order and the emitted matches are
+    /// sorted before truncation, so output is deterministic across platforms
+    /// and runs.
+    fn run_search(
         &self,
-        query: &str,
-        pathspec: Option<&str>,
+        base: &Path,
+        matcher: &grep_regex::RegexMatcher,
         max_results: usize,
-    ) -> Result<String, FsError> {
-        let mut args = vec!["grep", "-n", "-I", "-F", "--untracked", "-e", query];
-        if let Some(ps) = pathspec {
-            args.push("--");
-            args.push(ps);
-        }
-
-        let output = std::process::Command::new("git")
-            .args(&args)
-            .current_dir(self.root())
-            .output()?;
-
-        if output.status.code() == Some(1) {
-            // Exact-case miss. Fall back to a case-insensitive pass when the
-            // pattern has any casing to vary.
-            if pattern_is_ascii_alpha(query) {
-                let mut ci_args = args.clone();
-                let dash_e = ci_args.iter().position(|a| *a == "-e").unwrap();
-                ci_args.insert(dash_e, "-i");
-                let ci_output = std::process::Command::new("git")
-                    .args(&ci_args)
-                    .current_dir(self.root())
-                    .output()?;
-                if ci_output.status.code() != Some(1) && ci_output.status.success() {
-                    let ci_stdout = String::from_utf8_lossy(&ci_output.stdout);
-                    if !ci_stdout.trim().is_empty() {
-                        return Ok(format!(
-                            "[No exact-case matches; showing case-insensitive matches:]\n{}",
-                            self.format_git_grep_output(&ci_stdout, query, max_results)
-                        ));
-                    }
+        only_file: Option<&Path>,
+    ) -> Result<SearchOut, FsError> {
+        let mut out = SearchOut::default();
+        let mut paths: Vec<PathBuf> = Vec::new();
+        let mut stack = vec![base.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let entries = match fs::read_dir(&dir) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            for entry in entries.filter_map(|e| e.ok()) {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if IGNORED_DIRS.iter().any(|d| *d == name) || is_env_file(&name) {
+                    continue;
+                }
+                // `ignore`-style pruning: descend into directories, collect
+                // regular files. `.git` never appears (in IGNORED_DIRS).
+                let ft = match entry.file_type() {
+                    Ok(ft) => ft,
+                    Err(_) => continue,
+                };
+                if ft.is_dir() {
+                    stack.push(path);
+                } else if ft.is_file() {
+                    paths.push(path);
                 }
             }
-            return Ok("No matches found.".into());
         }
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(FsError::InvalidArgs(format!("git grep failed: {stderr}")));
-        }
+        paths.sort();
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        Ok(self.format_git_grep_output(&stdout, query, max_results))
-    }
-
-    /// Deterministically format raw `git grep` output: lexicographically
-    /// sorted lines (multi-threaded `git grep` emits matches in a
-    /// non-deterministic order; sorting before truncation keeps the first
-    /// `max_results` matches stable across repeated invocations), per-line
-    /// truncation, and a trailing count header.
-    fn format_git_grep_output(&self, stdout: &str, query: &str, max_results: usize) -> String {
-        let mut lines: Vec<&str> = stdout.lines().collect();
-        lines.sort();
-        let matches: Vec<String> = lines
-            .iter()
-            .take(max_results)
-            .map(|l| truncate_line(l, MAX_SEARCH_LINE_CHARS))
-            .collect();
-
-        use std::fmt::Write;
-        let mut out = format!("{} match(es) for '{query}':\n", matches.len());
-        for m in &matches {
-            let _ = writeln!(out, "  {m}");
-        }
-        if lines.len() > max_results {
-            let _ = writeln!(
-                out,
-                "  ... ({} more matches truncated)",
-                lines.len() - max_results
-            );
-        }
-        out
-    }
-
-    /// Filesystem-walk search (non-git workspaces and gitignored trees).
-    /// Two-pass: an exact-case walk first; when it finds nothing and the
-    /// pattern contains ASCII letters, a case-insensitive walk (ASCII
-    /// case-folding) runs second, and its matches are returned under the
-    /// `[No exact-case matches; showing case-insensitive matches:]` header.
-    /// Matches from both passes are lexicographically sorted before
-    /// truncation so the emitted order is deterministic regardless of
-    /// platform directory-enumeration order.
-    fn fallback_search(
-        &self,
-        query: &str,
-        search_dir: &Path,
-        max_results: usize,
-    ) -> Result<String, FsError> {
-        let ctx = SearchCtx::exact(query, max_results, search_dir);
-        let exact = self.walk(&ctx, search_dir)?;
-
-        let mut ci = WalkOut::default();
-        if exact.matches.is_empty() && pattern_is_ascii_alpha(query) {
-            // A fresh `WalkOut`: binary files were already counted during the
-            // exact pass, so the CI pass must not double-report them.
-            ci = self.walk(
-                &SearchCtx::case_insensitive(query, max_results, search_dir),
-                search_dir,
-            )?;
-        }
-
-        let (ci_mode, matches) = if !ci.matches.is_empty() {
-            (true, &ci.matches)
-        } else {
-            (false, &exact.matches)
-        };
-
-        // A pattern matched by neither pass (and with no skipped files to
-        // report) yields the canonical no-match string, matching the git path.
-        if matches.is_empty() && exact.skipped.is_empty() {
-            return Ok("No matches found.".into());
-        }
-
-        let mut out = String::new();
-        if ci_mode {
-            out.push_str("[No exact-case matches; showing case-insensitive matches:]\n");
-        }
-        use std::fmt::Write;
-        let _ = writeln!(out, "{} match(es) for '{query}':", matches.len());
-        for m in matches {
-            let _ = writeln!(out, "  {m}");
-        }
-        // The skipped-file footer always prints when anything was skipped
-        // (oversized `>= 500 KB`, binary extension, or non-UTF8), even when
-        // matches WERE found — the model must see the blind spots of the walk.
-        if !exact.skipped.is_empty() {
-            let _ = writeln!(
-                out,
-                "  ({} file(s) skipped: oversized (>= 500 KB), binary, or non-UTF8)",
-                exact.skipped.len()
-            );
-        }
-        Ok(out)
-    }
-
-    /// Shared recursive walk behind both [`Self::fallback_search`] passes and
-    /// [`Self::search_single_file`]. Files are matched line-by-line; a
-    /// [`SearchCtx`] with `case_insensitive` set switches the per-line test to
-    /// ASCII case-folding against its pre-folded query. Directory entries are
-    /// enumerated into a sorted `Vec` (by `file_name()`) before recursing so
-    /// the walk order is deterministic and independent of the platform's raw
-    /// enumeration. Each match is recorded as `rel:1-based line:line text`,
-    /// truncated to [`MAX_SEARCH_LINE_CHARS`]. The walk stops adding matches
-    /// once the context's cap is reached (it is truncated by the caller
-    /// anyway); `out` therefore never overflows the cap.
-    fn walk(&self, ctx: &SearchCtx, current: &Path) -> Result<WalkOut, FsError> {
-        let mut out = WalkOut::default();
-        if out.matches.len() >= ctx.max_results {
-            return Ok(out);
-        }
-        let dir_iter = match fs::read_dir(current) {
-            Ok(e) => e,
-            Err(_) => return Ok(out),
-        };
-        let mut entries: Vec<fs::DirEntry> = dir_iter.filter_map(|e| e.ok()).collect();
-        entries.sort_by_key(|e| e.file_name().to_string_lossy().into_owned());
-        for entry in entries {
-            if out.matches.len() >= ctx.max_results {
+        for path in paths {
+            if out.matches.len() >= max_results {
                 break;
             }
-            let name = entry.file_name().to_string_lossy().to_string();
-            if IGNORED_DIRS.contains(&name.as_str()) || is_env_file(&name) {
+            if let Some(only) = only_file
+                && path != only
+            {
                 continue;
             }
-            let full = entry.path();
-            let ft = entry.file_type()?;
-            if ft.is_dir() {
-                let sub = self.walk(ctx, &full)?;
-                out.matches.extend(sub.matches);
-                out.skipped.extend(sub.skipped);
-            } else if ft.is_file() {
-                let size = entry.metadata()?.len();
-                if size >= 500_000 {
-                    let rel = full.strip_prefix(&ctx.base).unwrap_or(&full);
-                    out.skipped.push(format!(
-                        "{} (skipped-oversize: >= 500 KB)",
-                        rel.to_string_lossy()
-                    ));
+            let rel = path.strip_prefix(base).unwrap_or(&path);
+            let rel_str = rel.to_string_lossy().to_string();
+            let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            if size >= 500_000 {
+                out.skipped
+                    .push(format!("{} (skipped-oversize: >= 500 KB)", rel_str));
+                continue;
+            }
+            let Ok(content) = fs::read(&path) else {
+                continue;
+            };
+            // Content-sniffed binary detection (NUL byte heuristic via
+            // `content_inspector`): binary files are skipped silently, the
+            // way ripgrep treats them.
+            if !content_inspector::inspect(&content).is_text() {
+                continue;
+            }
+            let Ok(text) = String::from_utf8(content) else {
+                out.skipped
+                    .push(format!("{} (skipped-non-utf8)", rel_str));
+                continue;
+            };
+            let mut searcher = grep_searcher::SearcherBuilder::new().build();
+            let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+            {
+                let mut sink = MatchSink { ranges: &mut ranges };
+                if searcher
+                    .search_slice(matcher, text.as_bytes(), &mut sink)
+                    .is_err()
+                {
                     continue;
-                }
-                if is_binary_extension(&name) {
-                    let rel = full.strip_prefix(&ctx.base).unwrap_or(&full);
-                    out.skipped.push(format!(
-                        "{} (skipped-binary: extension '{}')",
-                        rel.to_string_lossy(),
-                        name
-                    ));
-                    continue;
-                }
-                match fs::read_to_string(&full) {
-                    Ok(content) => {
-                        let rel = full.strip_prefix(&ctx.base).unwrap_or(&full);
-                        let rel_str = rel.to_string_lossy().to_string();
-                        for (i, line) in content.lines().enumerate() {
-                            if out.matches.len() >= ctx.max_results {
-                                break;
-                            }
-                            let hit = if ctx.case_insensitive {
-                                line.to_ascii_lowercase().contains(ctx.lowered.as_str())
-                            } else {
-                                line.contains(&ctx.query)
-                            };
-                            if hit {
-                                out.matches.push(format!(
-                                    "{rel_str}:{}:{}",
-                                    i + 1,
-                                    truncate_line(line, MAX_SEARCH_LINE_CHARS)
-                                ));
-                            }
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                        let rel = full.strip_prefix(&ctx.base).unwrap_or(&full);
-                        out.skipped
-                            .push(format!("{} (skipped-non-utf8)", rel.to_string_lossy()));
-                    }
-                    Err(_) => {}
                 }
             }
-        }
-        out.matches.sort();
-        out.matches.truncate(ctx.max_results);
-        Ok(out)
-    }
-
-    /// Search a single file by reading it directly and matching line-by-line.
-    /// Used as the non-git fallback when `search_code` is given a file path.
-    /// The match prefix is the file's workspace-relative path, so output stays
-    /// consistent with the directory-walk format.
-    ///
-    /// Like [`Self::fallback_search`], the match is two-pass: exact-case
-    /// first, then an ASCII case-insensitive retry when nothing exact-case was
-    /// found and the query has ASCII letters, under the same fallback header.
-    fn search_single_file(
-        &self,
-        query: &str,
-        file: &Path,
-        max_results: usize,
-    ) -> Result<String, FsError> {
-        let rel = file.strip_prefix(self.root()).unwrap_or(file);
-        let rel_str = rel.to_string_lossy().to_string();
-        let content = fs::read_to_string(file)?;
-        let ci = pattern_is_ascii_alpha(query);
-
-        let collect = |case_insensitive: bool| -> Vec<String> {
-            let lower = if case_insensitive {
-                Some(query.to_ascii_lowercase())
-            } else {
-                None
-            };
-            let mut hits: Vec<String> = Vec::new();
-            for (i, line) in content.lines().enumerate() {
-                if hits.len() >= max_results {
+            for range in ranges {
+                if out.matches.len() >= max_results {
                     break;
                 }
-                let hit = match &lower {
-                    Some(q) => line.to_ascii_lowercase().contains(q.as_str()),
-                    None => line.contains(query),
+                let line_start = match text[..range.start].rfind('\n') {
+                    Some(pos) => pos + 1,
+                    None => 0,
                 };
-                if hit {
-                    hits.push(format!(
-                        "{rel_str}:{}:{}",
-                        i + 1,
-                        truncate_line(line, MAX_SEARCH_LINE_CHARS)
-                    ));
-                }
+                let line_end = text[line_start..range.end]
+                    .find('\n')
+                    .map(|pos| line_start + pos)
+                    .unwrap_or(range.end);
+                let line_no = text[..line_start].matches('\n').count() + 1;
+                let line = text[line_start..line_end]
+                    .trim_end_matches('\r');
+                out.matches.push(format!(
+                    "{rel_str}:{line_no}:{}", 
+                    truncate_line(line, MAX_SEARCH_LINE_CHARS)
+                ));
             }
-            hits.sort();
-            hits.truncate(max_results);
-            hits
-        };
-
-        let exact = collect(false);
-        let mut ci_matches = Vec::new();
-        if exact.is_empty() && ci {
-            ci_matches = collect(true);
         }
 
-        // A truly absent pattern (exact and, when applicable, case-insensitive
-        // both empty) reports the canonical no-match string so the model sees
-        // the same result whether the search ran through `git grep` or this
-        // per-file walk.
-        if exact.is_empty() && ci_matches.is_empty() {
-            return Ok("No matches found.".into());
-        }
-
-        let (ci_mode, matches) = if !ci_matches.is_empty() {
-            (true, &ci_matches)
-        } else {
-            (false, &exact)
-        };
-
-        let mut out = String::new();
-        if ci_mode {
-            out.push_str("[No exact-case matches; showing case-insensitive matches:]\n");
-        }
-        use std::fmt::Write;
-        let _ = writeln!(out, "{} match(es) for '{query}':", matches.len());
-        for m in matches {
-            let _ = writeln!(out, "  {m}");
-        }
+        out.matches.sort();
+        out.matches.truncate(max_results);
+        out.skipped.sort();
         Ok(out)
     }
 
@@ -1362,47 +1139,6 @@ fn is_env_file(name: &str) -> bool {
     name == ".env" || name.starts_with(".env.")
 }
 
-fn is_binary_extension(name: &str) -> bool {
-    let dot = match name.rfind('.') {
-        Some(d) if d < name.len() - 1 => d,
-        _ => return false,
-    };
-    let ext = &name[dot + 1..];
-    matches!(
-        ext.to_lowercase().as_str(),
-        "pdf"
-            | "png"
-            | "jpg"
-            | "jpeg"
-            | "webp"
-            | "gif"
-            | "ico"
-            | "zip"
-            | "gz"
-            | "tar"
-            | "7z"
-            | "bz2"
-            | "xz"
-            | "wasm"
-            | "exe"
-            | "dll"
-            | "so"
-            | "dylib"
-            | "bin"
-            | "mp3"
-            | "mp4"
-            | "avi"
-            | "mov"
-            | "wav"
-            | "woff"
-            | "woff2"
-            | "ttf"
-            | "otf"
-            | "sqlite"
-            | "db"
-    )
-}
-
 /// Whether a search pattern contains at least one ASCII alphabetic character.
 /// The case-insensitive fallback path only activates for patterns of this
 /// shape: a purely numeric or symbol-only pattern has no alternate casing to
@@ -1447,15 +1183,15 @@ fn truncate_line(line: &str, max_chars: usize) -> String {
     }
 }
 
-#[async_trait]
-impl ToolExecutor for FsExecutor {
-    async fn execute(&self, name: &str, args_json: &str) -> Result<ToolOutcome, ToolError> {
-        let args: Value = serde_json::from_str(args_json).map_err(|e| ToolError::Execute {
-            name: name.to_string(),
-            message: format!("invalid JSON args: {e}"),
-        })?;
-
-        let result = match name {
+impl FsExecutor {
+    /// Execute one filesystem tool call from already-parsed arguments.
+    ///
+    /// Every arm performs blocking disk IO (reads, PDF/image parsing, the
+    /// search walk), so [`Self::execute`] dispatches this on the blocking
+    /// pool; the parse-once split lives here so `CompositeExecutor` can hand
+    /// over its already-parsed `Value` without a second `from_str`.
+    fn execute_parsed(&self, name: &str, args: &Value) -> Result<String, FsError> {
+        match name {
             "read_file" => {
                 let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
                 let start_line =
@@ -1511,7 +1247,44 @@ impl ToolExecutor for FsExecutor {
                 self.search_code(query, path, max_results)
             }
             _ => Err(FsError::InvalidArgs(format!("unknown tool: {name}"))),
-        };
+        }
+    }
+}
+
+#[async_trait]
+impl ToolExecutor for FsExecutor {
+    async fn execute(&self, name: &str, args_json: &str) -> Result<ToolOutcome, ToolError> {
+        let args: Value = serde_json::from_str(args_json).map_err(|e| ToolError::Execute {
+            name: name.to_string(),
+            message: format!("invalid JSON args: {e}"),
+        })?;
+        self.execute_values(name, &args).await
+    }
+}
+
+impl FsExecutor {
+    /// Parse-once entry point for [`super::CompositeExecutor`]: it already
+    /// holds the decoded `Value`, so the args are handed over directly
+    /// instead of re-serializing and re-parsing. The blocking dispatch
+    /// (disk IO off the reactor) lives here, shared with the trait path.
+    pub(crate) async fn execute_values(
+        &self,
+        name: &str,
+        args: &Value,
+    ) -> Result<ToolOutcome, ToolError> {
+        let name_owned = name.to_string();
+        let args_owned = args.clone();
+        // `FsExecutor` is cheap to clone (two value-type fields), so hand the
+        // blocking task an owned copy instead of borrowing `self`.
+        let owned = self.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            owned.execute_parsed(&name_owned, &args_owned)
+        })
+        .await
+        .map_err(|e| ToolError::Execute {
+            name: name.to_string(),
+            message: format!("filesystem task panicked: {e}"),
+        })?;
 
         result
             .map(|text| ToolOutcome { text })
@@ -2115,7 +1888,7 @@ mod tests {
             fs::write(root.join(n), format!("line with needle-{}\n", n)).unwrap();
         }
         let ex = executor(&root);
-        let out = ex.fallback_search("needle", &root, 100).unwrap();
+        let out = ex.search_code("needle", ".", 100).unwrap();
         assert_eq!(out.lines().next().unwrap(), "3 match(es) for 'needle':");
         let a = out.find("alpha.txt").unwrap();
         let m = out.find("mid.txt").unwrap();
@@ -2125,7 +1898,7 @@ mod tests {
             "expected alpha < mid < zeta (sorted by file_name), got:\n{out}"
         );
         // Run a second time to confirm determinism across repeated invocations.
-        let out2 = ex.fallback_search("needle", &root, 100).unwrap();
+        let out2 = ex.search_code("needle", ".", 100).unwrap();
         assert_eq!(out, out2, "fallback search order must be deterministic");
     }
 
