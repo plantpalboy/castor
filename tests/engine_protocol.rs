@@ -27,6 +27,10 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 struct Fixture {
     root: PathBuf,
     config: Config,
+    /// Held until [`Self::release_port`]: the port marker names a port this
+    /// process owns, so the launched engine's bind can never race another
+    /// test's `available_port()` pick and fail on `AddrInUse`.
+    _port_claim: Option<std::net::TcpListener>,
 }
 
 impl Fixture {
@@ -48,7 +52,11 @@ impl Fixture {
         })
         .unwrap()
         .config;
-        Self { root, config }
+        Self {
+            root,
+            config,
+            _port_claim: Some(std::net::TcpListener::bind("127.0.0.1:0").unwrap()),
+        }
     }
 
     fn cli(&self, action: &str) -> std::process::Command {
@@ -81,14 +89,32 @@ impl Fixture {
         command
     }
 
-    fn manage(&mut self, port: u16) {
+    fn manage(&mut self) {
         let exe = std::env::current_exe().unwrap();
         self.config.launch_command = Some(format!(
             "\"{}\" --exact fixture_server --nocapture",
             exe.display()
         ));
         self.config.boot_timeout_secs = 20;
+        let port = self.port();
+        // The CLI's readiness probes target the fixture's own port, not the
+        // placeholder base URL: point the config at it before the port file
+        // is written so the launched engine and the probes agree.
+        self.config.base_url = Some(format!("http://127.0.0.1:{port}/v1"));
         std::fs::write(self.root.join("fixture-port"), port.to_string()).unwrap();
+    }
+
+    /// The port this fixture's engine will bind: the one claimed at
+    /// construction. [`Self::release_port`] hands it over to the launched
+    /// engine at `start` time; until then this process owns it, so no other
+    /// test's fixture can win the same port in between.
+    fn port(&self) -> u16 {
+        self._port_claim.as_ref().unwrap().local_addr().unwrap().port()
+    }
+
+    /// Release the claimed port so the launched fixture engine can bind it.
+    fn release_port(&mut self) {
+        self._port_claim = None;
     }
 
     /// Like [`Self::cli`] but with a short boot timeout so a boot-timeout
@@ -170,7 +196,20 @@ async fn fixture_server() {
     if !port_path.exists() {
         return;
     }
-    let port: u16 = std::fs::read_to_string(port_path).unwrap().parse().unwrap();
+    let port: u16 = std::fs::read_to_string(port_path)
+        .ok()
+        .and_then(|raw| raw.trim().parse().ok())
+        .unwrap_or(0);
+    // A missing or unparseable port marker means this execution was not
+    // launched as a managed fixture: exit rather than block a caller that is
+    // waiting for a readiness probe.
+    if port == 0 {
+        let _ = std::fs::write(
+            PathBuf::from(&root).join("fixture-no-port.txt"),
+            format!("pid={} no parsable fixture-port", std::process::id()),
+        );
+        std::process::exit(8);
+    }
     let env_dump: Vec<String> = std::env::vars()
         .filter(|(k, _)| k.starts_with("CASTOR"))
         .map(|(k, v)| format!("{k}={v}"))
@@ -219,14 +258,6 @@ async fn fixture_server() {
         .await
         .unwrap();
     axum::serve(listener, readiness_routes()).await.unwrap();
-}
-
-fn available_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// Run a child CLI invocation to completion within a hard deadline so a
@@ -296,9 +327,10 @@ fn bounded_wait(mut child: std::process::Child) -> std::process::Output {
 
 #[test]
 fn managed_start_status_stop_across_invocations() {
-    let port = available_port();
-    let mut fixture = Fixture::new(&format!("http://127.0.0.1:{port}/v1"));
-    fixture.manage(port);
+    let mut fixture = Fixture::new("http://127.0.0.1:1/v1");
+    fixture.manage();
+    let port = fixture.port();
+    fixture.release_port();
     let started = bounded_output(&mut fixture.cli("start"));
     assert!(started.status.success(), "{}", text(&started));
     let healthy = bounded_output(&mut fixture.cli("status"));
@@ -321,9 +353,10 @@ fn launch_exit_and_timeout_preserve_errors_and_cleanup() {
         ("CASTOR_ENGINE_FIXTURE_FAIL", "fixture launch failure"),
         ("CASTOR_ENGINE_FIXTURE_LOAD", "fixture loading model"),
     ] {
-        let port = available_port();
-        let mut fixture = Fixture::new(&format!("http://127.0.0.1:{port}/v1"));
-        fixture.manage(port);
+        let mut fixture = Fixture::new("http://127.0.0.1:1/v1");
+        fixture.manage();
+        let port = fixture.port();
+        fixture.release_port();
         let failed = bounded_output(fixture.cli_timeout("start", 3).env(flag, "1"));
         assert!(!failed.status.success(), "{}", text(&failed));
         assert!(text(&failed).contains(expected), "{}", text(&failed));
@@ -333,9 +366,9 @@ fn launch_exit_and_timeout_preserve_errors_and_cleanup() {
 
 #[test]
 fn concurrent_start_does_not_create_two_owners() {
-    let port = available_port();
-    let mut fixture = Fixture::new(&format!("http://127.0.0.1:{port}/v1"));
-    fixture.manage(port);
+    let mut fixture = Fixture::new("http://127.0.0.1:1/v1");
+    fixture.manage();
+    fixture.release_port();
     let first = fixture.cli("start").spawn().unwrap();
     // Every CLI invocation is bounded: no unbounded `.output()`/`wait` that a
     // regression could hang the suite on.
@@ -748,9 +781,10 @@ async fn assert_tool_round_trip(config: &Config) {
 async fn live_managed_engine_tool_round_trip() {
     assert_eq!(std::env::var("ALLOW_ENGINE_INTERRUPT").as_deref(), Ok("1"));
     let launch = std::env::var("CASTOR_LAUNCH_COMMAND").expect("set CASTOR_LAUNCH_COMMAND");
-    let port = available_port();
-    let base = format!("http://127.0.0.1:{port}/v1");
-    let mut fixture = Fixture::new(&base);
+    let mut fixture = Fixture::new("http://127.0.0.1:1/v1");
+    let port = fixture.port();
+    fixture.release_port();
+    fixture.config.base_url = Some(format!("http://127.0.0.1:{port}/v1"));
     fixture.config.launch_command = Some(launch);
     fixture.config.boot_timeout_secs = 180;
     let output = fixture.cli("start").output().unwrap();

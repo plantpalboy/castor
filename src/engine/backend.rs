@@ -81,22 +81,29 @@ fn models_candidates(config: &Config) -> Vec<String> {
 /// Candidate URLs for the `/health` probe: engines serve it under the API
 /// prefix and/or at the server root; probe every location until one answers.
 pub(crate) fn health_candidates(config: &Config) -> Vec<String> {
-    let base = match config
+    let base = config
         .base_url
         .as_deref()
         .map(|b| b.trim_end_matches('/'))
-        .filter(|b| !b.is_empty())
-    {
-        Some(b) => b.to_string(),
-        None => return Vec::new(),
-    };
-    let mut out = vec![format!("{base}/health")];
-    if let Some(root) = server_root(&base) {
-        if !out.iter().any(|u| u == &format!("{root}/v1/health")) {
-            out.push(format!("{root}/v1/health"));
+        .filter(|b| !b.is_empty());
+    let mut out = Vec::new();
+    if let Some(base) = base {
+        out.push(format!("{base}/health"));
+        if let Some(root) = server_root(base) {
+            if !out.iter().any(|u| u == &format!("{root}/v1/health")) {
+                out.push(format!("{root}/v1/health"));
+            }
+            if !out.iter().any(|u| u == &format!("{root}/health")) {
+                out.push(format!("{root}/health"));
+            }
         }
-        if !out.iter().any(|u| u == &format!("{root}/health")) {
-            out.push(format!("{root}/health"));
+    }
+    // With no configured base URL the engine port is the only address: probe
+    // it directly so a dead-port readiness check stays a single fast probe.
+    if config.ports.engine != 0 {
+        let ported = format!("http://127.0.0.1:{}/v1/health", config.ports.engine);
+        if !out.contains(&ported) {
+            out.push(ported);
         }
     }
     out

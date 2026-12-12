@@ -430,10 +430,30 @@ pub struct EngineClient {
     api_key: Option<String>,
     max_turn_reasoning_tokens: u32,
     extra_body: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Connect-phase timeout applied to every request. Tests point the client
+    /// at dead loopback ports, where the connect must fail fast; production
+    /// uses the generous default so a slow-but-alive engine still connects.
+    connect_timeout: std::time::Duration,
 }
 
 impl EngineClient {
     pub fn from_config(cfg: &Config) -> Result<Self, EngineError> {
+        Self::from_config_with_connect_timeout(cfg, Self::default_connect_timeout())
+    }
+
+    /// Generous production connect timeout: a real engine may be busy
+    /// accepting connections for a while.
+    fn default_connect_timeout() -> std::time::Duration {
+        std::time::Duration::from_secs(10)
+    }
+
+    /// Build a client with an explicit connect-phase timeout. Tests inject a
+    /// short one so dead-port error paths resolve in milliseconds; the
+    /// production path uses the generous default.
+    fn from_config_with_connect_timeout(
+        cfg: &Config,
+        connect_timeout: std::time::Duration,
+    ) -> Result<Self, EngineError> {
         let base_url = cfg
             .base_url
             .clone()
@@ -444,6 +464,7 @@ impl EngineClient {
             .ok_or(EngineError::MissingConfig { field: "model" })?;
         let http = reqwest::Client::builder()
             .tcp_keepalive(Some(std::time::Duration::from_secs(15)))
+            .connect_timeout(connect_timeout)
             .build()
             .map_err(|e| EngineError::Connect {
                 url: base_url.clone(),
@@ -456,6 +477,7 @@ impl EngineClient {
             api_key: cfg.api_key.clone(),
             max_turn_reasoning_tokens: cfg.max_turn_reasoning_tokens,
             extra_body: cfg.extra_body.clone(),
+            connect_timeout,
         })
     }
 
@@ -523,10 +545,14 @@ impl EngineClient {
             req = req.bearer_auth(key);
         }
         let t0 = Instant::now();
-        let resp = req.send().await.map_err(|e| EngineError::Connect {
-            url: url.clone(),
-            source: e,
-        })?;
+        let resp = req
+            .timeout(self.connect_timeout)
+            .send()
+            .await
+            .map_err(|e| EngineError::Connect {
+                url: url.clone(),
+                source: e,
+            })?;
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
             let body = resp.text().await.unwrap_or_default();
@@ -591,7 +617,7 @@ impl EngineClient {
         if let Some(key) = &self.api_key {
             req = req.bearer_auth(key);
         }
-        let resp = match req.send().await {
+        let resp = match req.timeout(self.connect_timeout).send().await {
             Ok(r) => r,
             Err(e) => return StrataCount::Failed(EngineError::Connect { url, source: e }),
         };
@@ -2118,7 +2144,13 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         drop(listener);
-        let client = EngineClient::from_config(&test_config(&format!("http://{addr}"))).unwrap();
+        // A short connect timeout keeps the dead-port probe in milliseconds;
+        // the error path under test is identical to the production default.
+        let client = EngineClient::from_config_with_connect_timeout(
+            &test_config(&format!("http://{addr}")),
+            std::time::Duration::from_millis(150),
+        )
+        .unwrap();
         let err = client.chat(&[msg()], &[], true, None).await.unwrap_err();
         assert!(matches!(err, EngineError::Connect { .. }), "{err:?}");
     }

@@ -972,15 +972,29 @@ pub async fn run_wait_cli(
 
     let http_client = reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_s.saturating_add(5)))
+        // A candidate that is not listening must fail in milliseconds: the
+        // sequential candidate walk would otherwise pay the full connect
+        // timeout (and Windows' ~2 s dead-loopback SYN retry) per candidate.
+        .connect_timeout(Duration::from_millis(150))
         .build()
         .map_err(|e| e.to_string())?;
 
     // Try HTTP long-poll to StatusServer. A 404 or transport error on one
-    // candidate does not end the loop — the next candidate is tried before
-    // falling back to disk polling (a server that owns the state dir but not
-    // this task must not mask a healthy instance on another candidate).
-    if let Some(body) = try_wait_candidate_urls(&http_client, &candidate_urls).await {
-        return Ok(body);
+    // candidate does not end the loop — every candidate is probed (in
+    // parallel: a walk of five dead loopback ports would otherwise pay the
+    // connect timeout five times over) before falling back to disk polling
+    // (a server that owns the state dir but not this task must not mask a
+    // healthy instance on another candidate).
+    let mut probe = tokio::task::JoinSet::new();
+    for url in &candidate_urls {
+        let client = http_client.clone();
+        let url = url.clone();
+        probe.spawn(async move { try_wait_candidate_urls(&client, &[url]).await });
+    }
+    while let Some(joined) = probe.join_next().await {
+        if let Ok(Some(body)) = joined {
+            return Ok(body);
+        }
     }
 
     // Disk fallback: poll the disk mirror directly until terminal or timeout.

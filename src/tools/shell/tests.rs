@@ -1126,6 +1126,19 @@ mod orphaned_grandchild_tests {
         dir.join(name).to_string_lossy().replace('\\', "/")
     }
 
+    /// Wait until `cond()` is true or `budget` elapses, polling every 25 ms.
+    /// The guarantee window equals the orphan's fuse; the poll exits the
+    /// instant the condition holds instead of always burning a fixed sleep.
+    async fn poll_until<F: Fn() -> bool>(cond: F, budget: Duration) {
+        let deadline = tokio::time::Instant::now() + budget;
+        while tokio::time::Instant::now() < deadline {
+            if cond() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
     // -- Test A: normal exit with a pipe-holding grandchild ----------------
 
     #[tokio::test]
@@ -1149,8 +1162,10 @@ mod orphaned_grandchild_tests {
         let out = res.unwrap();
         assert_eq!(out.exit_code, 0);
         assert!(out.stdout.contains("START"), "stdout: {:?}", out.stdout);
-        // Give a hypothetical surviving orphan the chance to touch the marker.
-        tokio::time::sleep(Duration::from_millis(3000)).await;
+        // A hypothetical surviving orphan would touch the marker on its 8 s
+        // fuse; poll that window (exits the instant the marker appears) so the
+        // guarantee costs nothing beyond the fuse when the tree died.
+        poll_until(|| dir.join("orphan_a").exists(), Duration::from_secs(9)).await;
         assert!(
             !dir.join("orphan_a").exists(),
             "orphan grandchild survived the shell call"
@@ -1167,7 +1182,7 @@ mod orphaned_grandchild_tests {
         // Backgrounded grandchild (8s fuse marker) plus a foreground sleeper
         // that forces the timeout. The whole tree — including the backgrounded
         // grandchild — must die with the call; a surviving orphan would touch
-        // the marker before the post-return probe at 3s.
+        // the marker within its 8s fuse, which the poll below covers.
         let cmd = format!("( sleep 8; touch '{marker}' ) & sleep 30");
         let res = tokio::time::timeout(
             Duration::from_secs(10),
@@ -1178,7 +1193,9 @@ mod orphaned_grandchild_tests {
         let out = res.unwrap();
         assert_eq!(out.exit_code, 124);
         assert!(out.stderr.contains("timed out"), "{:?}", out.stderr);
-        tokio::time::sleep(Duration::from_millis(3000)).await;
+        // Cover the orphan's full fuse window: poll until the marker would
+        // have appeared, then assert it never did.
+        poll_until(|| dir.join("orphan_b").exists(), Duration::from_secs(9)).await;
         assert!(
             !dir.join("orphan_b").exists(),
             "detached grandchild survived timeout termination"

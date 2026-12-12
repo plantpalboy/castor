@@ -1868,12 +1868,17 @@ mod tests {
     /// that a follow-up call still parses.
     #[tokio::test]
     async fn stdio_purity_server_stop_never_leaks_child_output() {
+        let t_all = std::time::Instant::now();
         let (state_guard, mut child, mut reader, mut stdin) =
             spawn_with_state_for_server_stop().await;
         let state_dir = state_guard.path().to_path_buf();
+        eprintln!("[t] spawned {:?} state_dir={:?}", t_all.elapsed(), state_dir);
 
         // Record a live process as the engine so the stop path reaches the
-        // recorded-tree kill (the taskkill / SIGKILL spawn under test).
+        // recorded-tree kill (the taskkill / SIGKILL spawn under test). The
+        // sleeper is a plain long-running child: the stop path kills it by
+        // pid, so its own duration is irrelevant — it only has to outlive the
+        // assertions below.
         let mut sleeper = if cfg!(windows) {
             std::process::Command::new("cmd")
                 .args(["/c", "ping", "-n", "60", "127.0.0.1", ">nul"])
@@ -1890,6 +1895,7 @@ mod tests {
             json!({"pid": sleeper.id()}).to_string(),
         )
         .unwrap();
+        eprintln!("[t] pid file written: {:?} exists={}", state_dir.join("engine.pid"), state_dir.join("engine.pid").exists());
 
         // initialize + initialized
         send_line(
@@ -1898,11 +1904,13 @@ mod tests {
         )
         .await;
         let _ = read_jsonrpc_line(&mut reader).await;
+        eprintln!("[t] init {:?}", t_all.elapsed());
         send_line(
             &mut stdin,
             r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
         )
         .await;
+        eprintln!("[t] notified {:?}", t_all.elapsed());
 
         // castor_server(action: "stop", force: true)
         send_line(
@@ -1911,6 +1919,7 @@ mod tests {
         )
         .await;
         let resp = read_jsonrpc_line(&mut reader).await;
+        eprintln!("[t] stop resp {:?}", t_all.elapsed());
         assert_eq!(
             resp["id"],
             json!(2),
@@ -1929,12 +1938,15 @@ mod tests {
         )
         .await;
         let follow = read_jsonrpc_line(&mut reader).await;
+        eprintln!("[t] follow {:?}", t_all.elapsed());
         assert_eq!(follow["id"], json!(3), "follow-up call corrupted: {follow}");
 
         let _ = sleeper.kill();
         let _ = sleeper.wait();
+        eprintln!("[t] sleeper dead {:?}", t_all.elapsed());
         drop(stdin);
         let _ = child.wait().await;
+        eprintln!("[t] child gone {:?}", t_all.elapsed());
     }
 
     /// Spawn the MCP server with a caller-chosen state dir (so a test can

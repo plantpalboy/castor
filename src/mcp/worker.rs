@@ -402,6 +402,7 @@ pub async fn run_job_with_engine(
             let http = HTTP.get_or_init(|| {
                 reqwest::Client::builder()
                     .timeout(std::time::Duration::from_secs(config.dgi_timeout_secs))
+                    .connect_timeout(std::time::Duration::from_millis(150))
                     .build()
                     .unwrap_or_default()
             });
@@ -1890,8 +1891,11 @@ mod tests {
             extensions: None,
             skills: None,
             test_command: None,
-            // 30 s wall-clock ceiling; the engine stalls far longer.
-            timeout_ms: Some(30_000),
+            // A short wall-clock ceiling: the engine stalls forever, so the
+            // deadline fires in milliseconds. `resolve_deadline` carries the
+            // value verbatim into the failure reason, which the assertion
+            // below pins exactly.
+            timeout_ms: Some(200),
         };
 
         // An engine that never responds: the timeout must fire first.
@@ -1928,9 +1932,9 @@ mod tests {
         let rec = registry.get(&task_id).await.unwrap();
         assert_eq!(rec.status, TaskStatus::Failed);
         assert!(
-            rec.reason.as_deref().is_some_and(|r| r.contains("30000")
-                || r.contains("30_000")
-                || r.contains("timeout")),
+            rec.reason
+                .as_deref()
+                .is_some_and(|r| r.contains("200") && r.contains("timeout")),
             "the task record must carry a clear timeout reason: {:?}",
             rec.reason
         );

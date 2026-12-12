@@ -80,7 +80,26 @@ const MAX_SEARCH_RESULTS: usize = 50;
 const SEARXNG_MAX_ATTEMPTS: usize = 3;
 
 /// Delay before each SearXNG retry (index `n` → before attempt `n + 1`).
+/// Production keeps a real backoff; test builds shrink it to milliseconds so
+/// dead-instance tests resolve instantly while the retry discipline
+/// (attempts, retryability, terminal error shape) stays identical.
+#[cfg(not(test))]
 const SEARXNG_RETRY_BACKOFF_MS: [u64; SEARXNG_MAX_ATTEMPTS - 1] = [200, 600];
+#[cfg(test)]
+const SEARXNG_RETRY_BACKOFF_MS: [u64; SEARXNG_MAX_ATTEMPTS - 1] = [1, 1];
+
+fn searxng_retry_backoff_ms() -> &'static [u64; SEARXNG_MAX_ATTEMPTS - 1] {
+    &SEARXNG_RETRY_BACKOFF_MS
+}
+
+/// Connect-phase timeout for provider HTTP clients. Tests point the client
+/// at dead loopback ports, where the connect must fail fast; production keeps
+/// the generous default so a slow-but-alive engine still connects.
+#[cfg(test)]
+const PROVIDER_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(150);
+
+#[cfg(not(test))]
+const PROVIDER_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// User-Agent sent on every request (version stays in sync with the crate).
 const USER_AGENT: &str = concat!(
@@ -206,6 +225,7 @@ impl WebClient {
     pub fn new() -> Self {
         let client = reqwest::Client::builder()
             .timeout(TIMEOUT)
+            .connect_timeout(PROVIDER_CONNECT_TIMEOUT)
             .user_agent(USER_AGENT)
             // Redirects are followed manually (bounded, SSRF-checked per hop)
             // in `fetch_docs`; the automatic policy is disabled so a redirect
@@ -485,7 +505,7 @@ impl WebClient {
         let mut last_error: Option<WebError> = None;
 
         for attempt in 0..SEARXNG_MAX_ATTEMPTS {
-            let retry_in = SEARXNG_RETRY_BACKOFF_MS.get(attempt).copied();
+            let retry_in = searxng_retry_backoff_ms().get(attempt).copied();
             match self.search_searxng_once(q, base, category, limit).await {
                 Ok(response) => {
                     if !response.results.is_empty() {

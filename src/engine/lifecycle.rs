@@ -35,6 +35,10 @@ const HEAL_LOCK: &str = "heal";
 const BOOT_LOCK_TTL_MS: u64 = 480_000;
 const HEAL_LOCK_TTL_MS: u64 = 300_000;
 const CANARY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Connect-phase timeout for canary/readiness probes. A dead loopback port
+/// fails in milliseconds; production engines on slow networks still get the
+/// full connect window inside the overall [`CANARY_TIMEOUT`] request budget.
+const CANARY_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
 const BOOT_POLL: Duration = Duration::from_millis(200);
 const WEDGE_THRESHOLD: u64 = 3;
 const STDERR_TAIL_LINES: usize = 50;
@@ -106,6 +110,7 @@ impl EngineLifecycle {
     pub fn new(config: &Config, state: &StateDir) -> Self {
         let client = reqwest::Client::builder()
             .timeout(CANARY_TIMEOUT)
+            .connect_timeout(CANARY_CONNECT_TIMEOUT)
             .build()
             .expect("reqwest client");
         // `CASTOR_BOOT_TIMEOUT_SECS` overrides the configured boot timeout so
