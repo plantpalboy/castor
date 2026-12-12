@@ -1739,9 +1739,14 @@ mod tests {
     #[tokio::test]
     async fn wrapper_exit_with_healthy_engine_is_not_early_exit() {
         let (state, _guard) = tmp_state();
-        // A mock that 404s for the first few probe calls, then serves: the
-        // wrapper exits immediately, and by the time the exited branch probes
-        // the canary the engine is up.
+        // The wrapper exits immediately; the mock engine starts serving only
+        // after `READY_AFTER` probes. The boot loop's canary polls (every
+        // `BOOT_POLL`) absorb the early probes, and by the time the exited
+        // branch probes the canary the engine is up — the exited branch then
+        // confirms health instead of declaring `LaunchExitedEarly`. The
+        // threshold is deterministic (probe-count based, no wall clock), so
+        // the same constant works on Windows and Unix/WSL2.
+        const READY_AFTER: u64 = 3;
         let counter = Arc::new(AtomicU64::new(0));
         let app = Router::new().route(
             "/v1/models",
@@ -1751,7 +1756,7 @@ mod tests {
                     let counter = counter.clone();
                     async move {
                         let n = counter.fetch_add(1, Ordering::SeqCst);
-                        if n < 3 {
+                        if n < READY_AFTER {
                             (axum::http::StatusCode::NOT_FOUND, "loading").into_response()
                         } else {
                             Json(json!({"data": [json!({"id": "test-model"})]})).into_response()
@@ -2026,9 +2031,25 @@ mod tests {
                 .spawn()
                 .unwrap()
         };
+        // The record must carry the same stamps a live `write_pid_record`
+        // emits, or `pid_record_is_local` rejects it on Unix hosts: the OS
+        // pid scope everywhere, plus the current Linux boot id (an unstamped
+        // record is treated as a legacy/foreign-boot record and never
+        // signalled).
+        let record = json!({
+            "pid": sleeper.id(),
+            "scope": crate::platform::host_scope(),
+        });
+        #[cfg(target_os = "linux")]
+        let record = {
+            let mut record = record;
+            record["boot_id"] = json!(crate::platform::linux_boot_id());
+            record["own_group"] = json!(true);
+            record
+        };
         std::fs::write(
             state.root().join("engine.pid"),
-            json!({"pid": sleeper.id()}).to_string(),
+            record.to_string(),
         )
         .unwrap();
 
@@ -2269,21 +2290,89 @@ mod tests {
     #[test]
     fn foreign_command_hint_detects_windows_only_commands() {
         use crate::engine::lifecycle::foreign_command_hint;
-        // The exact WSL-shared-config failure shapes.
-        assert!(foreign_command_hint("cmd /c D:\\LLM\\start.bat").is_some());
-        assert!(foreign_command_hint("CMD.EXE /c echo hi").is_some());
-        assert!(foreign_command_hint("powershell -File x.ps1").is_some());
-        assert!(foreign_command_hint("D:\\tools\\engine.bat").is_some());
-        assert!(foreign_command_hint("C:/Users/x/start.cmd").is_some());
-        assert!(foreign_command_hint("launcher.exe --serve").is_some());
-        assert!(foreign_command_hint("script.BAT").is_some());
-        assert!(foreign_command_hint("\\\\server\\share\\x.exe").is_some());
+        // The dialect core is host-injectable: with no WSL bridge every
+        // Windows-shaped command is foreign. This is the exact predicate the
+        // boot guard uses on native Linux/macOS.
+        assert!(
+            crate::engine::lifecycle::foreign_command_hint_with("cmd /c D:\\LLM\\start.bat", false)
+                .is_some()
+        );
+        assert!(
+            crate::engine::lifecycle::foreign_command_hint_with("CMD.EXE /c echo hi", false)
+                .is_some()
+        );
+        assert!(
+            crate::engine::lifecycle::foreign_command_hint_with("powershell -File x.ps1", false)
+                .is_some()
+        );
+        assert!(
+            crate::engine::lifecycle::foreign_command_hint_with("D:\\tools\\engine.bat", false)
+                .is_some()
+        );
+        assert!(
+            crate::engine::lifecycle::foreign_command_hint_with("C:/Users/x/start.cmd", false)
+                .is_some()
+        );
+        assert!(
+            crate::engine::lifecycle::foreign_command_hint_with("launcher.exe --serve", false)
+                .is_some()
+        );
+        assert!(
+            crate::engine::lifecycle::foreign_command_hint_with("script.BAT", false).is_some()
+        );
+        assert!(
+            crate::engine::lifecycle::foreign_command_hint_with("\\\\server\\share\\x.exe", false)
+                .is_some()
+        );
         // Native POSIX commands pass through clean.
-        assert!(foreign_command_hint("vllm serve model --port 18020").is_none());
-        assert!(foreign_command_hint("bash /home/x/start.sh").is_none());
-        assert!(foreign_command_hint("./launch_engine.sh").is_none());
-        assert!(foreign_command_hint("python3 -m vllm.entrypoints.openai.api_server").is_none());
-        assert!(foreign_command_hint("").is_none());
+        assert!(
+            crate::engine::lifecycle::foreign_command_hint_with(
+                "vllm serve model --port 18020",
+                false
+            )
+            .is_none()
+        );
+        assert!(
+            crate::engine::lifecycle::foreign_command_hint_with("bash /home/x/start.sh", false)
+                .is_none()
+        );
+        assert!(
+            crate::engine::lifecycle::foreign_command_hint_with("./launch_engine.sh", false)
+                .is_none()
+        );
+        assert!(
+            crate::engine::lifecycle::foreign_command_hint_with(
+                "python3 -m vllm.entrypoints.openai.api_server",
+                false
+            )
+            .is_none()
+        );
+        assert!(
+            crate::engine::lifecycle::foreign_command_hint_with("", false).is_none()
+        );
+        // With a reachable WSL bridge the same commands are NOT foreign: the
+        // interop layer executes them, so the dialect check stays silent.
+        assert!(
+            crate::engine::lifecycle::foreign_command_hint_with("cmd /c D:\\LLM\\start.bat", true)
+                .is_none()
+        );
+
+        // The env-resolving wrapper must agree with the injected predicate on
+        // this host: with the bridge reachable every shape is silent; without
+        // it the Windows shapes are flagged.
+        let bridge = crate::platform::is_wsl() && crate::platform::wsl_cmd_exe().is_some();
+        for cmd in [
+            "cmd /c D:\\LLM\\start.bat",
+            "powershell -File x.ps1",
+            "launcher.exe --serve",
+        ] {
+            assert_eq!(
+                foreign_command_hint(cmd).is_some(),
+                !bridge,
+                "{cmd:?}: hint presence must track bridge reachability"
+            );
+        }
+        assert!(foreign_command_hint("vllm serve model").is_none());
     }
 
     #[cfg(not(unix))]
@@ -2303,13 +2392,31 @@ mod tests {
         // Port 1: nothing healthy, so boot_inner proceeds to the guard.
         cfg.ports.engine = 1;
         let lc = EngineLifecycle::new(&cfg, &state).with_boot_timeout(Duration::from_secs(2));
-        let err = lc.boot().await.unwrap_err();
-        match err {
-            LifecycleError::LaunchExitedEarly { detail } => {
-                assert!(detail.contains("cannot run on this platform"), "{detail}");
-                assert!(detail.contains("launch_command_linux"), "{detail}");
+        // The guard fires only when the WSL interop bridge is unreachable:
+        // with a reachable cmd.exe, `shell_command` routes the Windows-shaped
+        // command through interop and boot proceeds past the guard (this test
+        // host then fails on the dead port instead — asserted below).
+        let bridge = crate::platform::is_wsl() && crate::platform::wsl_cmd_exe().is_some();
+        let result = lc.boot().await;
+        if bridge {
+            // Interop routes the command to cmd.exe, which cannot resolve a
+            // Windows drive path from inside WSL: the child exits non-zero
+            // before any engine becomes healthy, so boot must fail — but
+            // with the honest early-exit evidence, never the platform guard.
+            let err = result.expect_err("boot must fail without a healthy engine");
+            assert!(
+                !format!("{err:?}").contains("cannot run on this platform"),
+                "WSL interop must suppress the platform guard: {err:?}"
+            );
+        } else {
+            let err = result.expect_err("boot must fail without a healthy engine");
+            match err {
+                LifecycleError::LaunchExitedEarly { detail } => {
+                    assert!(detail.contains("cannot run on this platform"), "{detail}");
+                    assert!(detail.contains("launch_command_linux"), "{detail}");
+                }
+                other => panic!("expected LaunchExitedEarly guard, got {other:?}"),
             }
-            other => panic!("expected LaunchExitedEarly guard, got {other:?}"),
         }
     }
 

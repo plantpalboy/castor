@@ -1181,7 +1181,10 @@ mod tests {
         let foreign = if cfg!(windows) {
             r#"{"mcpServers":{"castor":{"command":"/home/apath/castor/target/release/castor","args":["mcp"]}}}"#
         } else {
-            r#"{"mcpServers":{"castor":{"command":"C:\usecastor\castor\target\release\castor.exe","args":["mcp"]}}}"#
+            // Backslashes are escaped (`\\`) so the fixture is valid JSON on
+            // every platform: the command value is a Windows path, encoded
+            // the way any JSON writer would encode it.
+            r#"{"mcpServers":{"castor":{"command":"C:\\usecastor\\castor\\target\\release\\castor.exe","args":["mcp"]}}}"#
         };
         std::fs::write(&cfg, foreign).unwrap();
         run_install("antigravity", Some(&cfg)).unwrap();
