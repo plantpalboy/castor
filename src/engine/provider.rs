@@ -217,18 +217,23 @@ pub(crate) fn anthropic_count_tokens_payload(
         body["system"] = json!(system_parts.join("\n\n"));
     }
     if !tools.is_empty() {
-        body["tools"] = json!(tools.iter().map(|t| {
-            let params = if t.parameters.is_null() || t.parameters == json!({}) {
-                json!({ "type": "object", "properties": {} })
-            } else {
-                t.parameters.clone()
-            };
-            json!({
-                "name": t.name,
-                "description": t.description,
-                "input_schema": params,
-            })
-        }).collect::<Vec<_>>());
+        body["tools"] = json!(
+            tools
+                .iter()
+                .map(|t| {
+                    let params = if t.parameters.is_null() || t.parameters == json!({}) {
+                        json!({ "type": "object", "properties": {} })
+                    } else {
+                        t.parameters.clone()
+                    };
+                    json!({
+                        "name": t.name,
+                        "description": t.description,
+                        "input_schema": params,
+                    })
+                })
+                .collect::<Vec<_>>()
+        );
     }
     body
 }
@@ -236,19 +241,52 @@ pub(crate) fn anthropic_count_tokens_payload(
 impl ToolCall {
     /// Serialize to the OpenAI tool-call shape (for assistant messages).
     pub fn to_json(&self) -> Value {
-        let args = if self.arguments.trim().is_empty() {
-            "{}".to_string()
-        } else {
-            self.arguments.clone()
-        };
         json!({
             "id": self.id,
             "type": "function",
             "function": {
                 "name": self.name,
-                "arguments": args,
+                "arguments": sanitize_tool_call_arguments(&self.arguments),
             },
         })
+    }
+}
+
+/// Key under which a non-object tool-call `arguments` payload is preserved
+/// verbatim when normalized into a JSON object for the wire.
+pub const RAW_ARGUMENTS_KEY: &str = "_raw_invalid_arguments";
+
+/// Normalize a tool-call `arguments` payload into a string that parses as a
+/// JSON **object**, as the OpenAI-compatible `/chat/completions` contract
+/// requires.
+///
+/// Upstream engines reject `tool_calls[].function.arguments` values that are
+/// not JSON objects (truncated fragments like `{"command": "ls`, non-object
+/// JSON like `null` / `[]` / `"ls"` / `42` / `true`, or empty strings) with
+/// `HTTP 400: tool call arguments ... must be a JSON object`, poisoning every
+/// subsequent request built from a history that contains them. This function
+/// is the single repair point, applied on the outbound wire in
+/// [`ToolCall::to_json`] so already-poisoned sessions recover on resume:
+///
+/// - empty / blank → `"{}"`
+/// - valid JSON object → unchanged (byte-for-byte)
+/// - valid non-object JSON (`null`, `[]`, `"ls"`, `42`, `true`) or malformed
+///   JSON (truncated fragments) → `{"_raw_invalid_arguments": <raw>}`
+pub fn sanitize_tool_call_arguments(arguments: &str) -> String {
+    let trimmed = arguments.trim();
+    if trimmed.is_empty() {
+        return "{}".to_string();
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(Value::Object(_)) => arguments.to_string(),
+        _ => {
+            let mut obj = serde_json::Map::new();
+            obj.insert(
+                RAW_ARGUMENTS_KEY.to_string(),
+                Value::String(arguments.to_string()),
+            );
+            Value::Object(obj).to_string()
+        }
     }
 }
 
@@ -535,12 +573,11 @@ impl EngineClient {
     }
 
     /// Anthropic-style exact count via `{base_url}/messages/count_tokens`.
-    async fn count_tokens_strata(
-        &self,
-        messages: &[Message],
-        tools: &[ToolSchema],
-    ) -> StrataCount {
-        let url = format!("{}/messages/count_tokens", self.base_url.trim_end_matches('/'));
+    async fn count_tokens_strata(&self, messages: &[Message], tools: &[ToolSchema]) -> StrataCount {
+        let url = format!(
+            "{}/messages/count_tokens",
+            self.base_url.trim_end_matches('/')
+        );
         let body = anthropic_count_tokens_payload(&self.model, messages, tools);
         let mut req = self.http.post(&url).json(&body);
         if let Some(key) = &self.api_key {
@@ -575,7 +612,11 @@ impl EngineClient {
     }
 
     /// OpenAI-style fallback via `{server_root}/tokenize` (vLLM / llama.cpp).
-    async fn count_tokens_tokenize(&self, messages: &[Message], tools: &[ToolSchema]) -> Option<usize> {
+    async fn count_tokens_tokenize(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSchema],
+    ) -> Option<usize> {
         let root = super::backend::server_root(&self.base_url)?;
         let url = format!("{}/tokenize", root.trim_end_matches('/'));
         let mut body = json!({
@@ -1324,6 +1365,12 @@ mod tests {
             api_key: Some("sk-test".into()),
             launch_command: None,
             stop_command: None,
+            launch_command_windows: None,
+                        launch_command_linux: None,
+                        launch_command_macos: None,
+                        stop_command_windows: None,
+                        stop_command_linux: None,
+                        stop_command_macos: None,
             max_context: None,
             ports: Ports::default(),
             max_concurrent_tasks: 1,
@@ -1489,9 +1536,7 @@ mod tests {
         async fn bogus_usage_handler() -> axum::response::Response {
             // 600 varied reasoning chars (avoids the repetition detector):
             // chunks of 120 chars each so no single delta trips char-repeat.
-            let reasoning: String = (0..600)
-                .map(|i| (b'a' + (i % 26) as u8) as char)
-                .collect();
+            let reasoning: String = (0..600).map(|i| (b'a' + (i % 26) as u8) as char).collect();
             let chunks = vec![
                 axum::body::Bytes::from(format!(
                     "data: {}\n\n",
@@ -1525,7 +1570,10 @@ mod tests {
             rt >= 180,
             "streamed 600-char reasoning must yield >= 180 tokens (600/3), got {rt}"
         );
-        assert!(rt < 220, "must not exceed the reported completion total: {rt}");
+        assert!(
+            rt < 220,
+            "must not exceed the reported completion total: {rt}"
+        );
     }
 
     /// RED (audit fix #2): `tokens_per_sec` must reflect true decode velocity,
@@ -1819,7 +1867,10 @@ mod tests {
             Some(&json!(false)),
             "core `stream` must not be clobbered: {sent}"
         );
-        assert!(sent.get("messages").is_some(), "core `messages` must survive: {sent}");
+        assert!(
+            sent.get("messages").is_some(),
+            "core `messages` must survive: {sent}"
+        );
     }
 
     #[test]
@@ -2088,6 +2139,12 @@ I will list the directory:
             api_key: None,
             launch_command: None,
             stop_command: None,
+            launch_command_windows: None,
+                        launch_command_linux: None,
+                        launch_command_macos: None,
+                        stop_command_windows: None,
+                        stop_command_linux: None,
+                        stop_command_macos: None,
             max_context: None,
             ports: crate::config::Ports::default(),
             max_concurrent_tasks: 1,
@@ -2107,7 +2164,8 @@ I will list the directory:
             max_turn_reasoning_tokens: 0,
             tool_spill_bytes: 16384,
             workspace_skeleton_prefix: true,
-            extra_body: None,            state_dir: std::env::temp_dir(),
+            extra_body: None,
+            state_dir: std::env::temp_dir(),
         };
         let client = EngineClient::from_config(&cfg).unwrap();
         let msgs = vec![Message {
@@ -2133,6 +2191,12 @@ I will list the directory:
             api_key: None,
             launch_command: None,
             stop_command: None,
+            launch_command_windows: None,
+                        launch_command_linux: None,
+                        launch_command_macos: None,
+                        stop_command_windows: None,
+                        stop_command_linux: None,
+                        stop_command_macos: None,
             max_context: None,
             ports: crate::config::Ports::default(),
             max_concurrent_tasks: 1,
@@ -2152,7 +2216,8 @@ I will list the directory:
             max_turn_reasoning_tokens: 0,
             tool_spill_bytes: 16384,
             workspace_skeleton_prefix: true,
-            extra_body: None,            state_dir: std::env::temp_dir(),
+            extra_body: None,
+            state_dir: std::env::temp_dir(),
         };
         let missing_client = EngineClient::from_config(&cfg_missing).unwrap();
         assert_eq!(missing_client.count_tokens(&msgs, &tools).await, None);
@@ -2184,6 +2249,12 @@ I will list the directory:
             api_key: None,
             launch_command: None,
             stop_command: None,
+            launch_command_windows: None,
+                        launch_command_linux: None,
+                        launch_command_macos: None,
+                        stop_command_windows: None,
+                        stop_command_linux: None,
+                        stop_command_macos: None,
             max_context: None,
             ports: crate::config::Ports::default(),
             max_concurrent_tasks: 1,
@@ -2410,8 +2481,7 @@ I will list the directory:
                 );
             }
             frames.push(
-                json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})
-                    .to_string(),
+                json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}).to_string(),
             );
             frames.push("[DONE]".to_string());
             let chunks: Vec<axum::body::Bytes> = frames
@@ -2497,11 +2567,9 @@ I will list the directory:
         // A stream that delivers content then EOFs without ever sending
         // `finish_reason` (and without `data: [DONE]`) is a truncation.
         async fn truncate_handler() -> axum::response::Response {
-            let chunks = vec![
-                axum::body::Bytes::from(
-                    "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
-                ),
-            ];
+            let chunks = vec![axum::body::Bytes::from(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+            )];
             Body::from_stream(stream::iter(chunks).map(Ok::<_, std::io::Error>)).into_response()
         }
 
@@ -2541,7 +2609,10 @@ I will list the directory:
         let client = EngineClient::from_config(&test_config(&base)).unwrap();
 
         for input in ["medium", "high", "xhigh", "low", "none"] {
-            let out = client.chat(&[msg()], &[], false, Some(input)).await.unwrap();
+            let out = client
+                .chat(&[msg()], &[], false, Some(input))
+                .await
+                .unwrap();
             let sent = sent_body(&out);
             assert_eq!(
                 sent.get("reasoning_effort").and_then(Value::as_str),
@@ -2549,6 +2620,104 @@ I will list the directory:
                 "input={input}"
             );
             assert!(sent.get("chat_template_kwargs").is_none());
+        }
+    }
+    // Tests: tool-call arguments sanitization (the HTTP-400 "must be a JSON
+    // object" poison class).
+
+    /// A truncated JSON fragment (the exact shape that 400s upstream).
+    #[test]
+    fn sanitize_truncated_json_fragment_is_wrapped() {
+        let raw = r#"{"command": "ls"#;
+        let out = sanitize_tool_call_arguments(raw);
+        let v: Value = serde_json::from_str(&out).expect("output must parse as JSON");
+        assert!(v.is_object(), "output must be a JSON object, got {out}");
+        assert_eq!(v[RAW_ARGUMENTS_KEY].as_str(), Some(raw));
+    }
+
+    /// Valid JSON that is NOT an object must be wrapped, never passed through.
+    #[test]
+    fn sanitize_non_object_json_is_wrapped() {
+        for raw in ["null", "[]", "[1,2]", r#""ls""#, "42", "true", "false", "0"] {
+            let out = sanitize_tool_call_arguments(raw);
+            let v: Value = serde_json::from_str(&out).expect("output must parse as JSON");
+            assert!(v.is_object(), "{raw} normalized to non-object {out}");
+            assert_eq!(v[RAW_ARGUMENTS_KEY].as_str(), Some(raw));
+        }
+    }
+
+    /// Empty / blank arguments normalize to the empty JSON object.
+    #[test]
+    fn sanitize_empty_arguments_become_empty_object() {
+        for raw in ["", "   ", "\n\t"] {
+            assert_eq!(sanitize_tool_call_arguments(raw), "{}");
+        }
+    }
+
+    /// A valid JSON object passes through byte-for-byte (KV-cache stability).
+    #[test]
+    fn sanitize_valid_object_passes_through_verbatim() {
+        let raw = r#"{"command":"ls -la"}"#;
+        assert_eq!(sanitize_tool_call_arguments(raw), raw);
+        let spaced = r#"{ "a" : 1 }"#;
+        assert_eq!(sanitize_tool_call_arguments(spaced), spaced);
+    }
+
+    /// The outbound wire shape never carries a non-object `arguments`.
+    #[test]
+    fn tool_call_to_json_arguments_always_parse_as_object() {
+        let tc = ToolCall {
+            index: 0,
+            id: "c1".into(),
+            name: "bash".into(),
+            arguments: r#"{"command": "ls"#.into(),
+        };
+        let json = tc.to_json();
+        let args = json["function"]["arguments"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(args).unwrap();
+        assert!(parsed.is_object());
+        assert_eq!(parsed[RAW_ARGUMENTS_KEY].as_str(), Some(r#"{"command": "ls"#));
+    }
+
+    /// Non-stream response parsing accepts non-object `arguments` and the
+    /// resulting `ToolCall::to_json` still emits an object (session recovery on
+    /// resume from an already-poisoned upstream frame).
+    #[test]
+    fn outbound_sanitization_recovers_poisoned_history() {
+        let poisoned = [
+            Message {
+                role: "assistant".into(),
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    index: 0,
+                    id: "c1".into(),
+                    name: "bash".into(),
+                    arguments: "null".into(),
+                }],
+                tool_call_id: None,
+            },
+            Message {
+                role: "assistant".into(),
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    index: 0,
+                    id: "c2".into(),
+                    name: "read_file".into(),
+                    arguments: r#"{"path": "Cargo.tom""#.into(),
+                }],
+                tool_call_id: None,
+            },
+        ];
+        let wire: Vec<Value> = poisoned.iter().map(Message::to_json).collect();
+        for m in &wire {
+            for tc in m["tool_calls"].as_array().unwrap() {
+                let args = tc["function"]["arguments"].as_str().unwrap();
+                let parsed: Value = serde_json::from_str(args).unwrap();
+                assert!(
+                    parsed.is_object(),
+                    "wire arguments must be a JSON object, got {args}"
+                );
+            }
         }
     }
 }

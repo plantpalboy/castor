@@ -31,6 +31,12 @@ fn live_config() -> Option<Config> {
         api_key: None,
         launch_command: None,
         stop_command: None,
+        launch_command_windows: None,
+                    launch_command_linux: None,
+                    launch_command_macos: None,
+                    stop_command_windows: None,
+                    stop_command_linux: None,
+                    stop_command_macos: None,
         max_context: None,
         ports: castor::config::Ports::default(),
         max_concurrent_tasks: 1,
@@ -128,8 +134,7 @@ fn live_messages() -> Vec<Message> {
         },
         Message {
             role: "user".into(),
-            content: "Now summarize the exact-count endpoint contract in one sentence."
-                .into(),
+            content: "Now summarize the exact-count endpoint contract in one sentence.".into(),
             tool_calls: Vec::new(),
             tool_call_id: None,
         },
@@ -151,12 +156,16 @@ async fn live_count_tokens_matches_chat_prompt_tokens() {
     let tools = live_tools();
 
     let exact = client.count_tokens(&messages, &tools).await;
-    assert!(exact.is_some(), "Strata must answer /messages/count_tokens exactly");
+    assert!(
+        exact.is_some(),
+        "Strata must answer /messages/count_tokens exactly"
+    );
 
-    let completion = tokio::time::timeout(LIVE_TIMEOUT, client.chat(&messages, &tools, false, None))
-        .await
-        .expect("live chat turn timed out")
-        .expect("live chat turn failed");
+    let completion =
+        tokio::time::timeout(LIVE_TIMEOUT, client.chat(&messages, &tools, false, None))
+            .await
+            .expect("live chat turn timed out")
+            .expect("live chat turn failed");
     let prompt = completion
         .metrics
         .prompt_tokens
@@ -168,7 +177,10 @@ async fn live_count_tokens_matches_chat_prompt_tokens() {
     } else {
         (exact as f64 - prompt as f64) / exact as f64
     };
-    eprintln!("count_tokens={exact} usage.prompt_tokens={prompt} drift={:.4}", drift);
+    eprintln!(
+        "count_tokens={exact} usage.prompt_tokens={prompt} drift={:.4}",
+        drift
+    );
     assert!(
         drift <= 0.02,
         "exact count drifted from usage.prompt_tokens: {exact} vs {prompt}"

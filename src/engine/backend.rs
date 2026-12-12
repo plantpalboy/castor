@@ -221,10 +221,9 @@ impl EngineProfile {
             model_id,
             max_context: config.max_context.or(max_model_len),
             engine_version: version,
-            is_managed: config.launch_command.is_some(),
+            is_managed: config.effective_launch_command().is_some(),
         })
     }
-
 }
 
 /// Extract `max_model_len` from the first `/v1/models` entry that reports one.
@@ -273,6 +272,12 @@ mod tests {
             api_key: None,
             launch_command: None,
             stop_command: None,
+            launch_command_windows: None,
+                        launch_command_linux: None,
+                        launch_command_macos: None,
+                        stop_command_windows: None,
+                        stop_command_linux: None,
+                        stop_command_macos: None,
             max_context: None,
             ports: crate::config::Ports::default(),
             max_concurrent_tasks: 1,
@@ -341,11 +346,8 @@ mod tests {
 
     #[tokio::test]
     async fn discover_reports_is_managed_when_launch_command_configured() {
-        let base = serve(Router::new().route(
-            "/v1/models",
-            get(|| async { Json(models_json()) }),
-        ))
-        .await;
+        let base =
+            serve(Router::new().route("/v1/models", get(|| async { Json(models_json()) }))).await;
         let mut cfg = test_config(Some(format!("{base}/v1")), Some("qwen3.8-27b".into()));
         cfg.launch_command = Some("echo managed".into());
         let profile = EngineProfile::discover(&cfg, &reqwest::Client::new())
@@ -356,11 +358,8 @@ mod tests {
 
     #[tokio::test]
     async fn discover_keeps_explicit_model_and_pinned_context() {
-        let base = serve(Router::new().route(
-            "/v1/models",
-            get(|| async { Json(models_json()) }),
-        ))
-        .await;
+        let base =
+            serve(Router::new().route("/v1/models", get(|| async { Json(models_json()) }))).await;
         let mut cfg = test_config(Some(format!("{base}/v1")), Some("qwen3.8-27b".into()));
         cfg.max_context = Some(32768);
         let profile = EngineProfile::discover(&cfg, &reqwest::Client::new())
@@ -374,9 +373,7 @@ mod tests {
     async fn discover_binds_plain_models_list_without_version_or_metrics() {
         let base = serve(Router::new().route(
             "/v1/models",
-            get(|| async {
-                Json(json!({"data": [{"id": "m1", "owned_by": "acme"}]}))
-            }),
+            get(|| async { Json(json!({"data": [{"id": "m1", "owned_by": "acme"}]})) }),
         ))
         .await;
         let cfg = test_config(Some(format!("{base}/v1")), Some("m1".into()));
