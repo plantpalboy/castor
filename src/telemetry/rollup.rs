@@ -663,25 +663,38 @@ pub fn derive_stats(state_dir: &Path, opts: &StatsOptions) -> Stats {
         None
     };
 
-    // Velocity is engine-reported only. Aggregation is token-weighted, so a
-    // one-token request with a 1 ms window cannot dominate the mean.
-    if session_rollup.engine_decode_ms > 0.0 && session_rollup.engine_decode_tokens > 0 {
-        stats.avg_decode_tps = Some(
-            (session_rollup.engine_decode_tokens as f64
-                / (session_rollup.engine_decode_ms / 1000.0)
-                * 10.0)
-                .round()
-                / 10.0,
-        );
+    // Headline velocity is engine-reported only and scoped to the newest
+    // config cohort: the certified v2 cohort when it carries engine-timed
+    // turns, otherwise the overall native engine-reported turns (the
+    // fallback keeps pre-cutoff-only installs reporting their real speed).
+    // Older sessions on retired hardware never blend into the headline.
+    // Aggregation is token-weighted, so a one-token request with a 1 ms
+    // window cannot dominate the mean.
+    let (hl_decode_tokens, hl_decode_ms, hl_prompt_tokens, hl_prompt_ms) =
+        if session_rollup.v2_engine_decode_ms > 0.0
+            || session_rollup.v2_engine_prompt_ms > 0.0
+        {
+            (
+                session_rollup.v2_engine_decode_tokens,
+                session_rollup.v2_engine_decode_ms,
+                session_rollup.v2_engine_prompt_tokens,
+                session_rollup.v2_engine_prompt_ms,
+            )
+        } else {
+            (
+                session_rollup.engine_decode_tokens,
+                session_rollup.engine_decode_ms,
+                session_rollup.engine_prompt_tokens,
+                session_rollup.engine_prompt_ms,
+            )
+        };
+    if hl_decode_ms > 0.0 && hl_decode_tokens > 0 {
+        stats.avg_decode_tps =
+            Some((hl_decode_tokens as f64 / (hl_decode_ms / 1000.0) * 10.0).round() / 10.0);
     }
-    if session_rollup.engine_prompt_ms > 0.0 && session_rollup.engine_prompt_tokens > 0 {
-        stats.engine_prefill_tps = Some(
-            (session_rollup.engine_prompt_tokens as f64
-                / (session_rollup.engine_prompt_ms / 1000.0)
-                * 10.0)
-                .round()
-                / 10.0,
-        );
+    if hl_prompt_ms > 0.0 && hl_prompt_tokens > 0 {
+        stats.engine_prefill_tps =
+            Some((hl_prompt_tokens as f64 / (hl_prompt_ms / 1000.0) * 10.0).round() / 10.0);
     }
     if session_rollup.engine_prompt_turns > 0 {
         stats.avg_prefill_ms = Some(
@@ -2715,6 +2728,53 @@ mod tests {
         assert_eq!(stats.engine_prefill_tps, Some(1600.0));
         assert_eq!(stats.avg_prefill_ms, Some(250.0));
         assert_eq!(stats.inference_compute_ms, 3250);
+
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    /// Headline velocity is scoped to the newest config cohort: a slow
+    /// pre-cutoff live session must not drag the headline decode/prefill
+    /// speeds down when a certified v2 session reports engine timings.
+    #[test]
+    fn headline_velocity_ignores_pre_cutoff_sessions_when_v2_present() {
+        let (state, _guard) = tmp_state();
+        // Slow legacy engine, entirely pre-cutoff: 1000 tokens / 10 s = 100 t/s.
+        write(
+            &state.join("sessions/legacy/events.jsonl"),
+            "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-11-01T00:00:00.000Z\",\"metrics\":{\"prompt_tokens\":5000,\"completion_tokens\":1000,\"engine_prompt_tokens\":5000,\"engine_prompt_ms\":50000.0,\"engine_decode_tokens\":1000,\"engine_decode_ms\":10000.0}}\n",
+        );
+        // Current engine, post-cutoff: 5200 tokens / 20 s = 260 t/s decode,
+        // 2600 fresh tokens / 2 s = 1300 t/s prefill.
+        write(
+            &state.join("sessions/current/events.jsonl"),
+            "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-12-06T00:00:00.000Z\",\"metrics\":{\"prompt_tokens\":3000,\"cached_tokens\":400,\"completion_tokens\":5200,\"engine_prompt_tokens\":2600,\"engine_prompt_ms\":2000.0,\"engine_decode_tokens\":5200,\"engine_decode_ms\":20000.0}}\n",
+        );
+
+        let stats = derive_stats(&state, &Default::default());
+        assert_eq!(stats.avg_decode_tps, Some(260.0));
+        assert_eq!(stats.engine_prefill_tps, Some(1300.0));
+        // The lifetime volume ledger still counts both sessions.
+        assert_eq!(stats.total_turns, 2);
+        assert_eq!(stats.inference_compute_ms, 10000 + 50000 + 20000 + 2000);
+
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    /// With no v2-cohort engine timings anywhere, the headline falls back to
+    /// the overall native engine-reported turns — pre-cutoff-only installs
+    /// still report their real speed.
+    #[test]
+    fn headline_velocity_falls_back_to_all_engine_timed_turns_without_v2() {
+        let (state, _guard) = tmp_state();
+        write(
+            &state.join("sessions/legacy/events.jsonl"),
+            "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-11-01T00:00:00.000Z\",\"metrics\":{\"prompt_tokens\":1000,\"completion_tokens\":400,\"engine_prompt_tokens\":500,\"engine_prompt_ms\":1000.0,\"engine_decode_tokens\":400,\"engine_decode_ms\":4000.0}}\n",
+        );
+
+        let stats = derive_stats(&state, &Default::default());
+        assert!(stats.v2_cohort.is_none());
+        assert_eq!(stats.avg_decode_tps, Some(100.0));
+        assert_eq!(stats.engine_prefill_tps, Some(500.0));
 
         let _ = fs::remove_dir_all(&state);
     }

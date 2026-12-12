@@ -4,11 +4,9 @@ Thank you for your interest in contributing to **Castor** — the Universal 245K
 Agent-First Harness for Local LLMs. This guide gives you a frictionless path from
 clone to merged pull request.
 
-> **Machine-readable contract:** AI agents (Claude Code, Antigravity, Cursor,
-> Codex) should read [`AGENTS.md`](AGENTS.md) first — it is the canonical
-> operating contract. This file is the human workflow.
-
----
+> > **Machine-readable contract:** the canonical LLM-facing contracts live in
+> the registry rendered by `castor contracts` (`src/contracts/`). This file
+> is the human workflow.-
 
 ## 1. Local Environment Setup
 

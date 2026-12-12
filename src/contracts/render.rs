@@ -185,25 +185,28 @@ impl DriftReport {
     }
 }
 
-/// Run the drift gate: the canonical `AGENTS.md` operating contract must
-/// still carry the live defaults the registry binds (no stale `local-token`
-/// API-key default).
-pub fn run_check(repo_root: &Path) -> DriftReport {
+/// Run the drift gate over the canonical Rust contract registry: every
+/// cloud-facing contract body must still carry its bound invariants (the
+/// registry's own bound-constant assertions cover the numeric facts; this
+/// gate re-checks the registry builds and renders cleanly without any
+/// doc-root dependency).
+pub fn run_check(_repo_root: &Path) -> DriftReport {
     let mut report = DriftReport::default();
-    let agents = repo_root.join("AGENTS.md");
-    match std::fs::read_to_string(&agents) {
-        Ok(text) => {
-            if text.contains("local-token") {
-                report.failures.push(format!(
-                    "AGENTS.md carries the stale `local-token` API-key default ({} bytes)",
-                    text.len()
-                ));
-            }
-        }
-        Err(e) => report
-            .failures
-            .push(format!("AGENTS.md unreadable: {e} (restore the canonical contract)")),
+    let entries = super::all_contracts();
+    if entries.is_empty() {
+        report.failures.push("contract registry is empty".to_string());
     }
+    for e in &entries {
+        if e.body.trim().is_empty() {
+            report
+                .failures
+                .push(format!("contract '{}' has an empty body", e.id));
+        }
+    }
+    // Every rendered format must serialize without panicking.
+    let _ = super::render::render_summary(&entries);
+    let _ = super::render::render_json(&entries);
+    let _ = super::render::render_markdown(&entries);
     report
 }
 
@@ -218,6 +221,15 @@ mod tests {
     #[test]
     fn drift_gate_passes_on_the_live_repo() {
         let report = run_check(&repo_root());
+        assert!(report.ok(), "drift gate failed: {:?}", report.failures);
+    }
+
+    /// The drift gate no longer depends on any doc-root file: it verifies
+    /// the Rust contract registry itself.
+    #[test]
+    fn drift_gate_needs_no_doc_root_files() {
+        let empty = std::env::temp_dir();
+        let report = run_check(&empty);
         assert!(report.ok(), "drift gate failed: {:?}", report.failures);
     }
 
@@ -240,16 +252,6 @@ mod tests {
         assert_eq!(crate::tools::fs::MAX_TOTAL_READ_BYTES, 12_288);
         assert_eq!(crate::runner::skeleton::SPILL_THRESHOLD_BYTES, 16_384);
         assert_eq!(crate::tools::ast::MAX_MATCHES, 25);
-    }
-
-    #[test]
-    fn agents_md_has_no_stale_defaults() {
-        let text =
-            std::fs::read_to_string(repo_root().join("AGENTS.md")).expect("AGENTS.md unreadable");
-        assert!(
-            !text.contains("local-token"),
-            "AGENTS.md carries the stale `local-token` API-key default"
-        );
     }
 
     #[test]

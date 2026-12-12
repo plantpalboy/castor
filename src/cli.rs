@@ -416,7 +416,7 @@ fn run_contracts(
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let report = crate::contracts::render::run_check(&root);
         if report.ok() {
-            return Ok("contracts check: OK (docs canonical)".to_string());
+            return Ok("contracts check: OK (registry canonical)".to_string());
         }
         let mut msg = String::from("contracts check: DRIFT DETECTED\n");
         for f in &report.failures {

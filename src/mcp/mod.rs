@@ -37,14 +37,14 @@ pub const TOOL_BASE_NAMES: [&str; 3] = [TOOL_COWORKER, TOOL_TASK, TOOL_SERVER];
 /// Input schema for the `coworker` tool.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct CoworkerParams {
-    /// Task, inquiry, or architectural instruction (supports code, diagnostics, and image inspection via read_file).
+    /// Single-concern task, inquiry, or architectural instruction for the local peer engineer — the only channel for repository work. The cloud client never runs file, shell, git, cargo, test, or web tools against the repo itself; everything executes sandboxed here (code, diagnostics, and image/PDF inspection included).
     pub prompt: String,
-    /// Working directory for filesystem and shell tools (must be an explicit, valid directory).
+    /// Working directory for the peer's filesystem and shell tools (must be an explicit, valid directory). Cloud-side shell actions stay outside this sandbox: only the backgrounded task's wait command and host actions on paths outside this cwd are allowed.
     pub cwd: String,
     /// Named persistent session ID (maintains KV-cache and conversation context across turns).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
-    /// Per-dispatch reasoning-effort tier (xhigh | high | medium | low). Prefer "high" for normal work ("medium" at minimum for trivial tasks; avoid "low").
+    /// Per-dispatch reasoning-effort tier (xhigh | high | medium | low). Run normal work at "high" so the peer has full deliberation budget for design arguments ("medium" at minimum for trivial tasks; avoid "low").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
     /// Optional stdio extensions (e.g. `["uvx free-search-mcp"]`).
