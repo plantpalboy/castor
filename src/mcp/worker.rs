@@ -60,8 +60,6 @@ pub struct JobSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub turns_budget: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
 }
 
@@ -952,7 +950,6 @@ mod tests {
             extensions: None,
             skills: None,
             test_command: None,
-            turns_budget: Some(10),
             timeout_ms: None,
         };
 
@@ -1026,7 +1023,6 @@ mod tests {
             extensions: None,
             skills: None,
             test_command: None,
-            turns_budget: Some(10),
             timeout_ms: None,
         };
 
@@ -1079,7 +1075,6 @@ mod tests {
             extensions: None,
             skills: None,
             test_command: None,
-            turns_budget: Some(10),
             timeout_ms: None,
         };
 
@@ -1133,7 +1128,6 @@ mod tests {
             extensions: None,
             skills: None,
             test_command: None,
-            turns_budget: Some(10),
             timeout_ms: None,
         };
 
@@ -1188,7 +1182,6 @@ mod tests {
             extensions: None,
             skills: None,
             test_command: None,
-            turns_budget: None,
             timeout_ms: None,
         };
 
@@ -1378,7 +1371,6 @@ mod tests {
             extensions: None,
             skills: None,
             test_command: None,
-            turns_budget: None,
             timeout_ms: None,
         };
 
@@ -1450,7 +1442,6 @@ mod tests {
             extensions: None,
             skills: None,
             test_command: None,
-            turns_budget: None,
             timeout_ms: None,
         };
 
@@ -1504,7 +1495,6 @@ mod tests {
             extensions: None,
             skills: None,
             test_command: None,
-            turns_budget: None,
             timeout_ms: None,
         };
 
@@ -1600,7 +1590,6 @@ mod tests {
             extensions: None,
             skills: None,
             test_command: None,
-            turns_budget: None,
             timeout_ms: None,
         };
 
@@ -1653,7 +1642,6 @@ mod tests {
             extensions: None,
             skills: None,
             test_command: None,
-            turns_budget: Some(4),
             timeout_ms: None,
         };
 
@@ -1864,7 +1852,6 @@ mod tests {
             extensions: None,
             skills: None,
             test_command: None,
-            turns_budget: None,
             timeout_ms: None,
         };
         assert_eq!(resolve_deadline(&spec), None);
@@ -1898,7 +1885,6 @@ mod tests {
             extensions: None,
             skills: None,
             test_command: None,
-            turns_budget: None,
             // 30 s wall-clock ceiling; the engine stalls far longer.
             timeout_ms: Some(30_000),
         };

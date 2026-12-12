@@ -98,7 +98,9 @@ pub(crate) fn save_messages(state: &StateDir, session_id: &str, messages: &[Mess
         warn!(session = %session_id, "failed to create session history dir: {e}");
         return;
     }
-    match serde_json::to_vec_pretty(&sanitized) {
+    // Compact JSON: `messages.json` is machine-read on resume only; the
+    // pretty-printed bytes cost IO and disk on every turn for no consumer.
+    match serde_json::to_vec(&sanitized) {
         Ok(bytes) => {
             if let Err(e) = fs::write(&path, bytes) {
                 warn!(session = %session_id, "failed to persist session history: {e}");

@@ -790,9 +790,26 @@ impl WebClient {
                         status: 0,
                         reason: format!("invalid JSON: {e}"),
                     })?;
-                let s = serde_json::to_string_pretty(&v).unwrap_or_default();
-                let len = s.len();
-                ("application/json".to_string(), s, len)
+                // Cap the raw JSON *before* pretty-printing: a multi-megabyte
+                // document would otherwise be fully expanded (whitespace can
+                // multiply the size) only for `cap_output` to truncate it to
+                // 12 KiB. The compact form is parsed to the same value; the
+                // head of it is what the truncation notice reports on.
+                let compact = serde_json::to_string(&v).unwrap_or_default();
+                let full_len = compact.len();
+                let head_cap = if full_len > MAX_OUTPUT_BYTES {
+                    compact.floor_char_boundary(MAX_OUTPUT_BYTES)
+                } else {
+                    full_len
+                };
+                let head = &compact[..head_cap];
+                // Pretty-print only the bounded head (best-effort: a head cut
+                // mid-value is not valid JSON, so fall back to the raw slice).
+                let s = serde_json::from_str::<serde_json::Value>(head)
+                    .ok()
+                    .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                    .unwrap_or_else(|| head.to_string());
+                ("application/json".to_string(), s, full_len)
             }
             Category::Text => {
                 let s = String::from_utf8_lossy(&bytes).into_owned();

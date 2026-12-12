@@ -60,8 +60,6 @@ pub struct TaskSummary {
     #[serde(rename = "endedAt", skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<u64>,
     pub mtime: u64,
-    #[serde(rename = "turnsBudget")]
-    pub turns_budget: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
 }
@@ -339,11 +337,6 @@ pub fn read_recent_tasks(state: &StateDir, limit: usize) -> (Vec<TaskSummary>, u
 
         let started_at = val.get("started_at").and_then(|v| v.as_u64());
         let ended_at = val.get("ended_at").and_then(|v| v.as_u64());
-        let turns_budget = val
-            .get("turns_budget")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as u32;
-
         let summary = TaskSummary {
             id,
             status: raw_status.clone(),
@@ -354,7 +347,6 @@ pub fn read_recent_tasks(state: &StateDir, limit: usize) -> (Vec<TaskSummary>, u
             started_at,
             ended_at,
             mtime,
-            turns_budget,
             pid,
         };
 
@@ -751,7 +743,6 @@ async fn poll_handler(
                         started_at: val.get("started_at").and_then(|v| v.as_u64()),
                         ended_at: val.get("ended_at").and_then(|v| v.as_u64()),
                         mtime,
-                        turns_budget: 0,
                         pid,
                     })
                 })
@@ -1062,7 +1053,6 @@ mod tests {
             "cwd": "/tmp",
             "session_id": format!("sess_{id}"),
             "created_at": created_at,
-            "turns_budget": 10,
             "pid": pid,
         });
         let path = state.tasks().join(format!("{id}.json"));
@@ -1173,7 +1163,6 @@ mod tests {
             "prompt": "task no_created",
             "cwd": "/tmp",
             "session_id": "sess_no_created",
-            "turns_budget": 10
         });
         std::fs::write(&nc_path, nc_val.to_string()).unwrap();
 

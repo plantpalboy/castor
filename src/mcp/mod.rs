@@ -65,10 +65,10 @@ pub struct CoworkerParams {
 /// Input schema for the `task` tool.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct TaskParams {
-    /// Task ID (required for `status`, `cancel`, `kill`, and `extend_lease`).
+    /// Task ID (required for `status`, `cancel`, and `kill`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
-    /// Action to perform (status, cancel, cancel_all, list, kill, stats, extend_lease).
+    /// Action to perform (status, cancel, cancel_all, list, kill, stats).
     #[schemars(with = "TaskActionKind")]
     pub action: String,
 }
@@ -86,14 +86,13 @@ pub struct ServerParams {
 
 /// Valid `task` actions. The JSON Schema carries this as an explicit enum
 /// (`TaskActionKind`) so MCP clients can self-validate before dispatch.
-pub const TASK_ACTIONS: [&str; 7] = [
+pub const TASK_ACTIONS: [&str; 6] = [
     "status",
     "cancel",
     "cancel_all",
     "list",
     "kill",
     "stats",
-    "extend_lease",
 ];
 
 /// Valid `server` lifecycle actions (explicit JSON Schema enum via
@@ -119,8 +118,6 @@ pub enum TaskActionKind {
     Kill,
     /// View operational telemetry stats.
     Stats,
-    /// Extend a task's turn budget.
-    ExtendLease,
 }
 
 /// Schema-side enum view of [`SERVER_ACTIONS`].
@@ -419,7 +416,6 @@ impl CastorMcpServer {
             extensions: params.extensions,
             skills: params.skills,
             test_command: params.test_command,
-            turns_budget: None,
             timeout_ms: params.timeout_ms,
         };
 
@@ -780,24 +776,6 @@ impl CastorMcpServer {
                 CallToolResult::success(vec![ContentBlock::text(format!(
                     "Task '{task_id}' cancelled."
                 ))])
-            }
-            "extend_lease" => {
-                let task_id = match params.task_id {
-                    Some(ref id) => id,
-                    None => {
-                        return CallToolResult::error(vec![ContentBlock::text(
-                            "Error: 'task_id' parameter is required for extend_lease.",
-                        )]);
-                    }
-                };
-                match registry.extend_budget(task_id, 25).await {
-                    Ok(new_budget) => CallToolResult::success(vec![ContentBlock::text(format!(
-                        "Budget for '{task_id}' extended to {new_budget} turns."
-                    ))]),
-                    Err(e) => CallToolResult::error(vec![ContentBlock::text(format!(
-                        "Failed to extend budget: {e}"
-                    ))]),
-                }
             }
             "stats" => {
                 let stats =
@@ -1961,7 +1939,6 @@ mod tests {
             pid: None,
             heartbeat: 0,
             pid_scope: None,
-            turns_budget: 8,
             created_at: 0,
             started_at: Some(0),
             ended_at: None,
@@ -2091,7 +2068,6 @@ mod tests {
             "pid": 1,
             "pid_scope": "foreign-os-scope",
             "heartbeat": crate::platform::now_epoch_ms(),
-            "turns_budget": 0,
             "created_at": crate::platform::now_epoch_ms(),
             "started_at": crate::platform::now_epoch_ms(),
         });

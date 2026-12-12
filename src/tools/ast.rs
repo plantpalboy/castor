@@ -331,8 +331,9 @@ pub fn ast_replace(
     let files = resolve_files(&target)?;
     let target_lang = parse_lang(lang)?;
 
-    // Validate pattern syntax upfront.
-    Pattern::try_new(pattern, target_lang).map_err(|e| AstError::Pattern(e.to_string()))?;
+    // Build the pattern once: it is fully owned and language-scoped, so the
+    // per-file loop reuses it instead of re-parsing the pattern per file.
+    let pat = Pattern::try_new(pattern, target_lang).map_err(|e| AstError::Pattern(e.to_string()))?;
 
     let mut summary = ReplaceSummary {
         files_scanned: files.len(),
@@ -364,7 +365,7 @@ pub fn ast_replace(
 
         let is_pure_crlf =
             original.contains("\r\n") && !original.replace("\r\n", "").contains('\n');
-        let result = replace_in_memory(&original, pattern, replacement, target_lang);
+        let result = replace_in_memory(&original, &pat, replacement, target_lang);
         match result {
             Ok((mut new_content, replacements)) => {
                 if is_pure_crlf {
@@ -406,14 +407,15 @@ pub fn ast_replace(
 }
 
 /// Compute the rewrite fully in memory. Returns `(new_content, replacements)`.
+///
+/// The caller pre-builds [`pat`] (one parse per batch, not per file).
 fn replace_in_memory(
     original: &str,
-    pattern: &str,
+    pat: &Pattern,
     replacement: &str,
     lang: SupportLang,
 ) -> Result<(String, usize), AstError> {
     let doc = lang.ast_grep(original);
-    let pat = Pattern::try_new(pattern, lang).map_err(|e| AstError::Pattern(e.to_string()))?;
 
     // Collect the edits as owned values (they do not borrow the doc), so the
     // matches can be dropped before we mutate the source.

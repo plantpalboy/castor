@@ -462,7 +462,6 @@ fn terminal_response(rec: &TaskRecord) -> (StatusCode, String) {
         "created_at": rec.created_at,
         "started_at": rec.started_at,
         "ended_at": rec.ended_at,
-        "turns_budget": rec.turns_budget,
     });
     (StatusCode::OK, body.to_string())
 }
@@ -482,7 +481,6 @@ fn status_response(rec: &TaskRecord) -> (StatusCode, String) {
         "created_at": rec.created_at,
         "started_at": rec.started_at,
         "ended_at": rec.ended_at,
-        "turns_budget": rec.turns_budget,
     });
     (StatusCode::OK, body.to_string())
 }

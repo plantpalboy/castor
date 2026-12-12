@@ -411,7 +411,9 @@ fn dedup_tool_content(messages: &[Message], tc: &ToolCall, sanitized: &str) -> S
         if m.role != "tool" {
             continue;
         }
-        if m.content != sanitized {
+        // Length pre-filter: a full string compare per tool message is the
+        // hot cost of this scan; unequal lengths can never be byte-identical.
+        if m.content.len() != sanitized.len() || m.content != sanitized {
             continue;
         }
         let prior_id = m.tool_call_id.as_deref();
@@ -686,6 +688,7 @@ pub async fn run_session(
     // One-shot latch: an empty / malformed `finish(summary)` is rejected (with
     // a tool result asking for a non-empty summary) at most once per session.
     let mut empty_finish_rejected = false;
+    let msg_shape = |ms: &[Message]| (ms.len(), ms.iter().map(|m| m.content.len()).sum::<usize>());
     let mut last_prompt_tokens: Option<usize> = if ceiling_tokens > 0 {
         engine.count_tokens(&messages, tools).await
     } else {
@@ -696,15 +699,25 @@ pub async fn run_session(
     } else {
         0
     };
+    // Shape (message count, total content bytes) of the message list the
+    // last `count_tokens` probe covered; `None` forces the next probe.
+    let mut last_count_shape: Option<(usize, usize)> =
+        last_prompt_tokens.is_some().then(|| msg_shape(&messages));
     loop {
         turns += 1;
 
         if !ceiling_triggered && ceiling_tokens > 0 {
+            // Skip the count_tokens round-trip when the message list is
+            // unchanged since the last successful count (append-only turns
+            // re-count; a repeated identical shape does not).
+            let count_shape = msg_shape(&messages);
             if accounted_msgs < messages.len()
+                && Some(count_shape) != last_count_shape
                 && let Some(exact) = engine.count_tokens(&messages, tools).await
             {
                 last_prompt_tokens = Some(exact);
                 accounted_msgs = messages.len();
+                last_count_shape = Some(count_shape);
             }
             let mut current_tokens =
                 in_flight_context_tokens(&messages, accounted_msgs, last_prompt_tokens);
@@ -723,6 +736,7 @@ pub async fn run_session(
                     if let Some(exact) = engine.count_tokens(&messages, tools).await {
                         last_prompt_tokens = Some(exact);
                         accounted_msgs = messages.len();
+                        last_count_shape = Some(msg_shape(&messages));
                     }
                     current_tokens =
                         in_flight_context_tokens(&messages, accounted_msgs, last_prompt_tokens);
@@ -796,6 +810,7 @@ pub async fn run_session(
                 if let Some(exact) = engine.count_tokens(&messages, tools).await {
                     last_prompt_tokens = Some(exact);
                     accounted_msgs = messages.len();
+                    last_count_shape = Some(msg_shape(&messages));
                 }
                 current_tokens =
                     in_flight_context_tokens(&messages, accounted_msgs, last_prompt_tokens);

@@ -27,7 +27,7 @@ named session_id with a steady reasoning_effort (default \"high\") so the \
 engine keeps its KV prefix cache warm. \
 Short tasks return their result directly; longer tasks return a task ID and a \
 wait command — run the wait command and wait, don't poll status in a loop. \
-Manage tasks with castor_task (status, list, stats, extend_lease, cancel, \
+Manage tasks with castor_task (status, list, stats, cancel, \
 cancel_all, kill) and the local serving engine with castor_server (status, \
 start, stop); the coworker boots the engine automatically, so start it with \
 castor_server when it is offline instead of falling back to cloud tools. \
@@ -112,7 +112,6 @@ ledger), plus terminal results, reasons, and wait commands.
 - list: every task record (ID | Status | Session | Created).
 - stats: operational telemetry rollup (token totals, task status counts, \
 tool-call totals, decode/prefill TPS, estimated cost saved).
-- extend_lease (task_id required): extend the task's turn budget.
 - cancel (task_id required): kill the worker process tree and stamp the \
 record terminal `cancelled`; idempotent.
 - cancel_all: cancel every active/queued task and reap stale slots.
@@ -146,8 +145,8 @@ the isolated shell (bash), and web research (web_search, web_fetch).";
 
 pub const TASK_TOOL_DESCRIPTION: &str = "\
 Manage coworker tasks and telemetry: inspect live turn metrics and output \
-(status), list tasks (list), view operational telemetry (stats), extend turn \
-budget (extend_lease), or cancel tasks (cancel, cancel_all, kill).";
+(status), list tasks (list), view operational telemetry (stats), or cancel \
+tasks (cancel, cancel_all, kill).";
 
 pub const SERVER_TOOL_DESCRIPTION: &str = "\
 Manage the local OpenAI-compatible serving engine lifecycle: check health \

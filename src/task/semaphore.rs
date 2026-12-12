@@ -524,7 +524,6 @@ mod tests {
             pid: None,
             heartbeat: now_ms(),
             pid_scope: None,
-            turns_budget: 10,
             created_at: now_ms(),
             started_at: None,
             ended_at: None,

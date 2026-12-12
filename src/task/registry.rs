@@ -10,8 +10,6 @@
 //!   transition is rejected.
 //! - **Orphan reaping**: an `executing` task whose worker pid is dead is
 //!   transitioned to `failed` with reason `"orphaned worker died"`.
-//! - **Elastic budget extension**: `extend_budget` fails fast on a missing or
-//!   terminal task and clamps the resulting budget at `MAX_ELASTIC_TURNS`.
 
 use std::collections::HashMap;
 use std::fs;
@@ -24,9 +22,6 @@ use tokio::sync::{Mutex, broadcast};
 use crate::platform::now_epoch_ms as now_ms;
 use crate::state::StateDir;
 use crate::task::semaphore::{TaskGate, pid_alive};
-
-/// Hard cap on the elastic turn budget.
-pub const MAX_ELASTIC_TURNS: u32 = 200;
 
 /// Task lifecycle status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,8 +91,6 @@ pub struct TaskRecord {
     /// Epoch ms of the last heartbeat.
     #[serde(default)]
     pub heartbeat: u64,
-    #[serde(default)]
-    pub turns_budget: u32,
     /// Epoch ms.
     pub created_at: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -316,7 +309,6 @@ impl TaskRegistry {
             pid: None,
             pid_scope: None,
             heartbeat: now,
-            turns_budget: 0,
             created_at: now,
             started_at: None,
             ended_at: None,
@@ -672,50 +664,6 @@ impl TaskRegistry {
         Ok(snapshot)
     }
 
-    /// Extend the turn budget of an active task by `n` turns.
-    ///
-    /// Fails fast with [`RegistryError::NotFound`] if the task does not exist
-    /// and with [`RegistryError::AlreadyTerminal`] if it is terminal. The
-    /// resulting budget is clamped at [`MAX_ELASTIC_TURNS`].
-    ///
-    /// Returns the new budget.
-    pub async fn extend_budget(&self, id: &str, n: u32) -> Result<u32, RegistryError> {
-        // Refresh from disk first (like `transition`): a concurrent writer
-        // (cancel, reaper) may have rewritten the record since the last read.
-        // Mutating a stale in-memory copy would silently clobber that write.
-        if let Ok(raw) = fs::read_to_string(self.task_path(id))
-            && let Ok(fresh) = serde_json::from_str::<TaskRecord>(&raw)
-        {
-            self.inner.tasks.lock().await.insert(id.to_string(), fresh);
-        }
-        let new_budget = {
-            let mut map = self.inner.tasks.lock().await;
-            let rec = map
-                .get_mut(id)
-                .ok_or_else(|| RegistryError::NotFound { id: id.to_string() })?;
-            if rec.status.is_terminal() {
-                return Err(RegistryError::AlreadyTerminal {
-                    id: id.to_string(),
-                    status: rec.status,
-                });
-            }
-            rec.turns_budget = (rec.turns_budget + n).min(MAX_ELASTIC_TURNS);
-            rec.heartbeat = now_ms();
-            rec.turns_budget
-        };
-        // Persist the mutated record itself — never re-read through `get`:
-        // a stale disk read here would overwrite the extension on disk.
-        let rec = self
-            .inner
-            .tasks
-            .lock()
-            .await
-            .get(id)
-            .cloned()
-            .ok_or_else(|| RegistryError::NotFound { id: id.to_string() })?;
-        self.save_to_disk(&rec)?;
-        Ok(new_budget)
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -988,7 +936,6 @@ mod tests {
                 pid: Some(1),
                 pid_scope: Some("foreign-os-scope".into()),
                 heartbeat: old,
-                turns_budget: 0,
                 created_at: old,
                 started_at: None,
                 ended_at: None,
@@ -1041,7 +988,6 @@ mod tests {
                 pid: Some(dead),
                 heartbeat: old,
                 pid_scope: None,
-                turns_budget: 0,
                 created_at: old,
                 started_at: Some(old),
                 ended_at: None,
@@ -1060,7 +1006,6 @@ mod tests {
                 pid: None,
                 heartbeat: old,
                 pid_scope: None,
-                turns_budget: 0,
                 created_at: old,
                 started_at: None,
                 ended_at: None,
@@ -1079,7 +1024,6 @@ mod tests {
                 pid: None,
                 heartbeat: now,
                 pid_scope: None,
-                turns_budget: 0,
                 created_at: now,
                 started_at: None,
                 ended_at: None,
@@ -1098,7 +1042,6 @@ mod tests {
                 pid: Some(std::process::id() as u32),
                 heartbeat: now,
                 pid_scope: None,
-                turns_budget: 0,
                 created_at: now,
                 started_at: Some(now),
                 ended_at: None,
@@ -1117,7 +1060,6 @@ mod tests {
                 pid: Some(dead),
                 heartbeat: old,
                 pid_scope: None,
-                turns_budget: 0,
                 created_at: old,
                 started_at: Some(old),
                 ended_at: Some(old),
@@ -1190,7 +1132,6 @@ mod tests {
                 pid: Some(dead),
                 heartbeat: now,
                 pid_scope: None,
-                turns_budget: 10,
                 created_at: now,
                 started_at: Some(now),
                 ended_at: None,
@@ -1217,7 +1158,6 @@ mod tests {
                 pid: Some(dead),
                 heartbeat: stale,
                 pid_scope: None,
-                turns_budget: 10,
                 created_at: stale,
                 started_at: Some(stale),
                 ended_at: None,
@@ -1231,7 +1171,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reap_orphans_reaps_legacy_october_queued_task_missing_turns_budget() {
+    async fn reap_orphans_reaps_legacy_october_queued_task() {
         let (state, _guard) = tmp_state();
         let reg = TaskRegistry::new(&state);
         let task_id = "task_comment_hygiene_task_and_state_1792868815446";
@@ -1316,75 +1256,6 @@ mod tests {
         // Idempotent: a second pass reaps nothing.
         assert_eq!(reg.reap_slots().await, 0);
         let _ = fs::remove_file(gate.slot_path(1));
-    }
-
-    #[tokio::test]
-    async fn extend_budget_persists_to_disk() {
-        let (state, _guard) = tmp_state();
-        let reg = TaskRegistry::new(&state);
-        let id = reg.create("p", "/tmp", "s").await.unwrap();
-        let _ = reg
-            .transition(&id, TaskStatus::Executing, None)
-            .await
-            .unwrap();
-
-        let base = reg.get(&id).await.unwrap().turns_budget;
-        let b = reg.extend_budget(&id, 7).await.unwrap();
-        assert_eq!(b, base + 7);
-
-        // The extension must survive on disk: a fresh registry (cold memory)
-        // reading the mirror sees the extended budget, not the pre-extension
-        // record.
-        let fresh = TaskRegistry::new(&state);
-        let rec = fresh.get(&id).await.expect("record on disk");
-        assert_eq!(
-            rec.turns_budget,
-            base + 7,
-            "extend_budget must persist the mutated record, not a stale re-read"
-        );
-
-        // And a second extension stacks on the persisted value.
-        let b2 = fresh.extend_budget(&id, 3).await.unwrap();
-        assert_eq!(b2, base + 10);
-        let rec2 = TaskRegistry::new(&state).get(&id).await.unwrap();
-        assert_eq!(rec2.turns_budget, base + 10);
-    }
-
-    #[tokio::test]
-    async fn extend_budget_clamps_and_fail_fast() {
-        let (state, _guard) = tmp_state();
-        let reg = TaskRegistry::new(&state);
-        let id = reg.create("p", "/tmp", "s").await.unwrap();
-        let _ = reg
-            .transition(&id, TaskStatus::Executing, None)
-            .await
-            .unwrap();
-
-        // Normal extension.
-        let b = reg.extend_budget(&id, 30).await.unwrap();
-        assert_eq!(b, 30);
-
-        // Clamp at MAX_ELASTIC_TURNS.
-        let b = reg.extend_budget(&id, 10_000).await.unwrap();
-        assert_eq!(b, MAX_ELASTIC_TURNS);
-
-        // Fail fast: missing task.
-        let err = reg.extend_budget("nope", 5).await.unwrap_err();
-        assert_eq!(err, RegistryError::NotFound { id: "nope".into() });
-
-        // Fail fast: terminal task.
-        let _ = reg
-            .transition(&id, TaskStatus::Completed, None)
-            .await
-            .unwrap();
-        let err = reg.extend_budget(&id, 5).await.unwrap_err();
-        assert_eq!(
-            err,
-            RegistryError::AlreadyTerminal {
-                id: id.clone(),
-                status: TaskStatus::Completed
-            }
-        );
     }
 
     #[test]

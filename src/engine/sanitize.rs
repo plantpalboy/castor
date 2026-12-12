@@ -80,14 +80,28 @@ pub struct RepetitionDetector {
     last_char: char,
     char_repeat_count: usize,
     rolling: String,
+    /// Reusable reversed-bytes scratch (no per-feed reallocation).
     rev_buf: Vec<u8>,
+    /// Reusable Z-array scratch (no per-feed reallocation).
     z_buf: Vec<usize>,
+    /// Bytes fed since the last periodicity scan. Scans are throttled: a
+    /// per-delta full-window rescan is quadratic in stream length, while a
+    /// detection delayed by at most this many bytes is behaviorally
+    /// irrelevant (the breaker fires within the same runaway burst).
+    unscanned: usize,
 }
 
 impl RepetitionDetector {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Bytes accumulated between periodicity scans. A detection may lag by
+    /// at most this many bytes — irrelevant for a runaway breaker whose
+    /// trigger spans hundreds to thousands of repeated bytes — while
+    /// eliminating the per-delta full-window rescan (quadratic in stream
+    /// length).
+    const SCAN_THRESHOLD: usize = 256;
 
     fn limit_for(ch: char) -> usize {
         if CODE_REPEAT_CHARS.contains(&ch) {
@@ -143,6 +157,14 @@ impl RepetitionDetector {
             self.rolling.drain(..cut);
         }
 
+        // Throttle: only scan once enough new bytes have accumulated. A
+        // detection may lag by at most `SCAN_THRESHOLD` bytes — irrelevant for
+        // a runaway breaker whose trigger spans thousands of repeated bytes.
+        self.unscanned += text.len();
+        if self.unscanned < Self::SCAN_THRESHOLD {
+            return None;
+        }
+        self.unscanned = 0;
         self.detect_periodic_suffix()
     }
 

@@ -646,6 +646,10 @@ impl EngineClient {
     ) -> Result<Completion, EngineError> {
         let mut stream = resp.bytes_stream();
         let mut buf: Vec<u8> = Vec::new();
+        // Read cursor into `buf`: complete lines are consumed by advancing the
+        // cursor instead of `drain`-ing (an O(n) memmove per line otherwise),
+        // and the buffer is compacted only when the unconsumed tail is large.
+        let mut cursor = 0usize;
         let mut content = String::new();
         let mut reasoning_content = String::new();
         let mut finish_reason: Option<String> = None;
@@ -661,9 +665,10 @@ impl EngineClient {
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| EngineError::Sse(e.to_string()))?;
             buf.extend_from_slice(&chunk);
-            while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
-                let line: Vec<u8> = buf.drain(..=pos).collect();
-                let line = String::from_utf8_lossy(&line);
+            while let Some(rel) = buf[cursor..].iter().position(|b| *b == b'\n') {
+                let pos = cursor + rel;
+                let line = String::from_utf8_lossy(&buf[cursor..=pos]).into_owned();
+                cursor = pos + 1;
                 let frame = match crate::engine::sanitize::parse_sse_line(&line) {
                     crate::engine::sanitize::SseLine::Ignore => continue,
                     crate::engine::sanitize::SseLine::Done => {
@@ -797,6 +802,13 @@ impl EngineClient {
                         }
                     }
                 }
+            }
+            // Compact: drop the consumed prefix when the unconsumed partial
+            // line has grown large or everything has been consumed, keeping
+            // `buf` bounded regardless of stream length.
+            if cursor > 0 && (buf.len() == cursor || buf.len() - cursor > 64 * 1024) {
+                buf.drain(..cursor);
+                cursor = 0;
             }
         }
         // Clean HTTP EOF is the universal termination contract: accept it
