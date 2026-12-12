@@ -416,7 +416,12 @@ impl TaskRegistry {
 
         rec.status = new;
         rec.reason = reason;
-        rec.output = None;
+        // A non-terminal transition never clears a previously recorded
+        // `output` (e.g. a salvaged report folded in before a follow-up
+        // status stamp); only the terminal transition finalizes the record.
+        if new.is_terminal() {
+            rec.output = None;
+        }
         rec.heartbeat = now;
         if new == TaskStatus::Executing && rec.started_at.is_none() {
             rec.started_at = Some(now);
@@ -831,6 +836,53 @@ mod tests {
         let reg2 = TaskRegistry::new(&state);
         let from_disk = reg2.get(&id).await.unwrap();
         assert_eq!(from_disk.output.as_deref(), Some(report));
+    }
+
+    /// A non-terminal transition must never wipe an already-recorded
+    /// `output`: only the terminal transition finalizes (and clears) the
+    /// field. `transition_with_output` on a terminal status keeps its own
+    /// output intact, and a later non-terminal transition cannot erase it.
+    #[tokio::test]
+    async fn non_terminal_transition_preserves_existing_output() {
+        let (state, _guard) = tmp_state();
+        let reg = TaskRegistry::new(&state);
+        let id = reg.create("p", "/tmp", "s").await.unwrap();
+
+        // Record output on the live record via the with_output path.
+        let rec = reg
+            .transition_with_output(
+                &id,
+                TaskStatus::Executing,
+                Some("starting".to_string()),
+                Some("partial report".to_string()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rec.output.as_deref(), Some("partial report"));
+
+        // A subsequent non-terminal transition keeps the output.
+        let rec = reg
+            .transition(&id, TaskStatus::Executing, Some("still running".to_string()))
+            .await
+            .unwrap();
+        assert_eq!(
+            rec.output.as_deref(),
+            Some("partial report"),
+            "a non-terminal transition must not clear output"
+        );
+
+        // The terminal transition is where the record finalizes; the plain
+        // `transition` path clears output only then.
+        let rec = reg
+            .transition(&id, TaskStatus::Completed, Some("done".to_string()))
+            .await
+            .unwrap();
+        assert_eq!(rec.output, None);
+
+        // And the disk mirror agrees at every step (fresh reader, disk first).
+        let reg2 = TaskRegistry::new(&state);
+        let from_disk = reg2.get(&id).await.unwrap();
+        assert_eq!(from_disk.status, TaskStatus::Completed);
     }
 
     /// Cancel semantics: a `queued` or `executing` task cancelled by request

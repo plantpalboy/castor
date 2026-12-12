@@ -396,8 +396,17 @@ pub(super) fn load_task_metrics_cached(
         let meta = get_file_meta(path);
         let (status, ts, exec) = if let Some(cached) = cache_tasks.get(name) {
             // Task records are mutable (queued -> completed): the cached read
-            // is only valid while the file bytes are unchanged.
-            if meta == Some((cached.file_size, cached.mtime_ms)) {
+            // is only valid while the file bytes are unchanged AND the cached
+            // status is terminal. A non-terminal cache entry (`queued` /
+            // `executing`) is never served: the same stats refresh that wrote
+            // it can observe the worker's terminal flip within one mtime
+            // granularity window, and serving the stale live status would
+            // pin a just-finished task as still running.
+            let cached_is_terminal = !matches!(
+                cached.status.as_str(),
+                "queued" | "executing" | "unknown"
+            );
+            if cached_is_terminal && meta == Some((cached.file_size, cached.mtime_ms)) {
                 (
                     cached.status.clone(),
                     cached.timestamp_ms,
@@ -846,7 +855,13 @@ fn fold_archived_baseline(base: Option<&ArchivedBaseline>, rollup: &mut SessionR
     rollup.total_prompt_tokens += base.prompt_tokens;
     rollup.total_cached_tokens += base.cached_tokens;
     rollup.total_cache_eligible_prompt_tokens += base.cache_eligible_prompt_tokens;
-    rollup.cloud_cache_read_tokens += base.cloud_cache_read_tokens.unwrap_or(base.cached_tokens);
+    // The cloud read/write split is TTL evidence the live pipeline computes
+    // per turn; an archived baseline WITHOUT the explicit split carries no
+    // such evidence, so its cached tokens are folded as unclassified cache
+    // traffic (0/0) instead of being billed wholesale as cache reads — the
+    // old `unwrap_or(cached_tokens)` fallback invented read-rate billing for
+    // prefixes the archive never proved were within TTL.
+    rollup.cloud_cache_read_tokens += base.cloud_cache_read_tokens.unwrap_or(0);
     rollup.cloud_cache_write_tokens += base.cloud_cache_write_tokens.unwrap_or(0);
     rollup.total_completion_tokens += base.completion_tokens;
     rollup.total_reasoning_tokens += base.reasoning_tokens;
@@ -2411,6 +2426,118 @@ mod tests {
         assert_eq!(s2.total_task_execution_ms, s1.total_task_execution_ms);
 
         let _ = fs::remove_dir_all(&state);
+    }
+
+    /// A cached NON-terminal status must never be served: when the task file
+    /// flips to a terminal status without its mtime/size changing (coarse
+    /// filesystem granularity, in-place rewrite within the same millisecond),
+    /// a byte-identity cache hit would pin the task as still live forever.
+    /// Only terminal cache entries are trustworthy without a re-read.
+    #[test]
+    fn non_terminal_task_cache_entry_is_never_served() {
+        let (state, _guard) = tmp_state();
+        let path = state.join("tasks/task_flip.json");
+        write(
+            &path,
+            "{\"id\":\"task_flip\",\"status\":\"executing\",\"started_at\":1000}",
+        );
+
+        // First pass: cached as `executing` (non-terminal).
+        let s1 = derive_stats(&state, &Default::default());
+        assert_eq!(s1.task_statuses.get("executing").copied(), Some(1));
+
+        // Flip the record in place to a terminal status. Keep the byte length
+        // identical so a size-only check cannot catch it: `executing` and
+        // `completed` differ only in the status string's length, so pad the
+        // id field instead to hold the size constant.
+        write(
+            &path,
+            "{\"id\":\"task_flip_x\",\"status\":\"completed\",\"started_at\":1000,\"ended_at\":2000}",
+        );
+        let meta = get_file_meta(&path).unwrap();
+
+        // Force the poisoned cache state: terminal-eligible mtime/size with a
+        // stale NON-terminal status (exactly what a same-granularity in-place
+        // rewrite leaves behind on a coarse-mtime filesystem).
+        let cache_path = state.join("telemetry/.stats_cache.json");
+        let mut cache: TelemetryCache =
+            serde_json::from_str(&fs::read_to_string(&cache_path).unwrap()).unwrap();
+        cache.tasks.insert(
+            "task_flip.json".to_string(),
+            CachedTask {
+                status: "executing".to_string(),
+                timestamp_ms: None,
+                execution_ms: None,
+                file_size: meta.0,
+                mtime_ms: meta.1,
+            },
+        );
+        fs::write(&cache_path, serde_json::to_string(&cache).unwrap()).unwrap();
+
+        // The non-terminal cache entry must be ignored: the record re-reads
+        // from disk and reports `completed`, never a stale `executing`.
+        let s2 = derive_stats(&state, &Default::default());
+        assert_eq!(
+            s2.task_statuses.get("executing"),
+            None,
+            "a stale non-terminal cache entry must never be served: {:?}",
+            s2.task_statuses
+        );
+        assert_eq!(s2.total_tasks_completed, 1);
+
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    /// The archived baseline's `cloud_cache_read_tokens` fallback accounts
+    /// for the TTL split the live pipeline computes: a baseline archived
+    /// WITHOUT the explicit cloud split must not bill its whole cached total
+    /// as cache reads (the live path only counts within-TTL reads as reads;
+    /// the rest are expired-prefix writes). The fold stays additive with the
+    /// live totals — no double count between `total_cached_tokens` and the
+    /// cloud read/write buckets, which are disjoint partitions by design.
+    #[test]
+    fn archived_baseline_cloud_split_is_not_double_counted() {
+        let (state, _guard) = tmp_state();
+        // Baseline WITHOUT the explicit cloud split fields: the fallback must
+        // keep the read bucket empty rather than assuming every cached token
+        // was a within-TTL read.
+        write(
+            &state.join("telemetry/archive/archived_baseline.json"),
+            r#"{"first_ms":1788562680000,"sessions":2,"turns":4,"prompt_tokens":10000,"cached_tokens":8000,"cache_eligible_prompt_tokens":10000,"completion_tokens":500,"reasoning_tokens":100,"tool_calls":3,"tool_errors":0,"duration_ms":5000}"#,
+        );
+
+        let stats = derive_stats(&state, &Default::default());
+        assert_eq!(stats.total_cached_tokens, 8000);
+        assert_eq!(
+            stats.cloud_cache_read_tokens, 0,
+            "an unsplit baseline must not bill cached tokens as cache reads"
+        );
+        assert_eq!(stats.cloud_cache_write_tokens, 0);
+        // Cost sanity: with no split evidence the cached tokens still count
+        // as non-uncached (they were served from cache at some point), and
+        // no read/write cost is invented.
+        assert_eq!(stats.estimated_cache_read_cost_usd, 0.0);
+        assert_eq!(stats.estimated_cache_write_cost_usd, 0.0);
+
+        // With the explicit split present, the fold is a straight pass-through
+        // and reads + writes account for exactly the cached total (no
+        // double-counting against `total_cached_tokens`).
+        let (state2, _guard2) = tmp_state();
+        write(
+            &state2.join("telemetry/archive/archived_baseline.json"),
+            r#"{"first_ms":1788562680000,"sessions":2,"turns":4,"prompt_tokens":10000,"cached_tokens":8000,"cache_eligible_prompt_tokens":10000,"cloud_cache_read_tokens":6000,"cloud_cache_write_tokens":2000,"completion_tokens":500,"reasoning_tokens":100,"tool_calls":3,"tool_errors":0,"duration_ms":5000}"#,
+        );
+        let stats2 = derive_stats(&state2, &Default::default());
+        assert_eq!(stats2.cloud_cache_read_tokens, 6000);
+        assert_eq!(stats2.cloud_cache_write_tokens, 2000);
+        assert_eq!(
+            stats2.cloud_cache_read_tokens + stats2.cloud_cache_write_tokens,
+            stats2.total_cached_tokens,
+            "the cloud split must partition the cached total exactly once"
+        );
+
+        let _ = fs::remove_dir_all(&state);
+        let _ = fs::remove_dir_all(&state2);
     }
 
     #[test]

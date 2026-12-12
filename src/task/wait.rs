@@ -274,11 +274,15 @@ async fn wait_handler(
 ) -> Response {
     let reg = &server.inner.registry;
 
-    // Fast path: already terminal (memory or disk). Orphan reconciliation is
-    // owned by the background reaper (30 s tick) and the boot reaper — a
-    // per-request reap here would re-scan every task on every poll.
+    // Fast path: already terminal (memory or disk). A hard worker crash is
+    // reconciled here too: a non-terminal record whose local-scope pid is
+    // dead is failed immediately (one probe, one transition) so the crash
+    // does not wait out the 30 s background reaper tick.
     if let Some(rec) = reg.get(&id).await {
         if rec.status.is_terminal() {
+            return task_response(&rec).into_response();
+        }
+        if let Some(rec) = reconcile_dead_worker(reg, &id).await {
             return task_response(&rec).into_response();
         }
     } else {
@@ -287,7 +291,11 @@ async fn wait_handler(
             DiskRead::Ok(rec) if rec.status.is_terminal() => {
                 return task_response(&rec).into_response();
             }
-            DiskRead::Ok(_) => {}
+            DiskRead::Ok(_) => {
+                if let Some(rec) = reconcile_dead_worker(reg, &id).await {
+                    return task_response(&rec).into_response();
+                }
+            }
             DiskRead::NotFound => {
                 return (
                     StatusCode::NOT_FOUND,
@@ -332,6 +340,44 @@ async fn wait_handler(
         json!({"status": "executing", "timed_out": true}).to_string(),
     )
         .into_response()
+}
+
+/// Reconcile a single non-terminal task whose recorded worker pid is dead:
+/// one `pid_alive` probe + at most one `Failed` transition, no directory
+/// scan. Returns the reconciled record when the task was found non-terminal
+/// with a dead local-scope pid (the caller then serves it immediately
+/// instead of waiting out the 30 s background reaper tick).
+///
+/// Foreign-namespace pids (shared Windows/WSL state dir) are never probed:
+/// the pid names a process in another namespace, so liveness is unknown here
+/// and the background reaper stays the authority.
+async fn reconcile_dead_worker(reg: &TaskRegistry, id: &str) -> Option<TaskRecord> {
+    let rec = match reg.read_disk(id) {
+        DiskRead::Ok(rec) => *rec,
+        _ => return None,
+    };
+    if rec.status.is_terminal() {
+        return None;
+    }
+    let pid = rec.pid?;
+    if !crate::platform::pid_scope_is_local(rec.pid_scope.as_deref()) {
+        return None;
+    }
+    if crate::platform::pid_alive(pid) {
+        return None;
+    }
+    match reg
+        .transition(id, TaskStatus::Failed, Some("orphaned worker died".into()))
+        .await
+    {
+        Ok(rec) => Some(rec),
+        // Lost the race (worker reached a terminal state first, or another
+        // reconciler won): serve whatever the record now says.
+        Err(_) => match reg.read_disk(id) {
+            DiskRead::Ok(r) => Some(*r),
+            _ => None,
+        },
+    }
 }
 
 /// Wait for a terminal transition on a task, polling the disk mirror for
@@ -383,12 +429,26 @@ async fn status_handler(
 
     // Memory first.
     if let Some(rec) = reg.get(&id).await {
+        if rec.status.is_terminal() {
+            return task_response(&rec).into_response();
+        }
+        if let Some(rec) = reconcile_dead_worker(reg, &id).await {
+            return task_response(&rec).into_response();
+        }
         return task_response(&rec).into_response();
     }
 
     // Disk fallback.
     match reg.read_disk(&id) {
-        DiskRead::Ok(rec) => task_response(&rec).into_response(),
+        DiskRead::Ok(rec) => {
+            if rec.status.is_terminal() {
+                return task_response(&rec).into_response();
+            }
+            if let Some(rec) = reconcile_dead_worker(reg, &id).await {
+                return task_response(&rec).into_response();
+            }
+            task_response(&rec).into_response()
+        }
         DiskRead::NotFound => (
             StatusCode::NOT_FOUND,
             json!({"error": "task not found"}).to_string(),
@@ -927,6 +987,15 @@ pub async fn run_wait_cli(
                 let (_, body) = task_response(&rec);
                 return Ok(body);
             }
+            DiskRead::Ok(_) => {
+                // A hard worker crash is reconciled here too (one pid probe,
+                // one transition): the CLI never waits out the background
+                // reaper tick for a task whose worker is already dead.
+                if let Some(rec) = reconcile_dead_worker(&reg, task_id).await {
+                    let (_, body) = task_response(&rec);
+                    return Ok(body);
+                }
+            }
             DiskRead::Corrupt(msg) => {
                 return Err(format!("malformed task file: {msg}"));
             }
@@ -1275,6 +1344,74 @@ mod tests {
         );
     }
 
+    /// A hard worker crash (dead pid on an `executing` record) must be
+    /// reconciled on the first status/wait request — one pid probe plus one
+    /// transition — instead of parking the caller until the 30 s background
+    /// reaper tick. A foreign-namespace pid is never probed (the record stays
+    /// non-terminal for the reaper to own).
+    #[tokio::test]
+    async fn dead_pid_executing_task_is_reconciled_immediately() {
+        let (state, _guard) = tmp_state();
+        let server = StatusServer::new(&state);
+        let reg = server.inner.registry.clone();
+        let addr = server.serve_ephemeral().await.unwrap();
+
+        // Local-scope executing task whose worker pid is dead.
+        let id = reg.create("crashed worker", "/tmp", "sc").await.unwrap();
+        let _ = reg
+            .transition(&id, TaskStatus::Executing, None)
+            .await
+            .unwrap();
+        let dead = dead_pid();
+        let _ = reg
+            .update(&id, |r| {
+                r.pid = Some(dead);
+                r.pid_scope = Some(crate::platform::host_scope().to_string());
+            })
+            .await
+            .unwrap();
+
+        let (status, body) = http_get(&addr, &format!("/task/{id}/status")).await;
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            v["status"], "failed",
+            "dead-pid executing task must reconcile to failed: {body}"
+        );
+        assert_eq!(
+            v["reason"], "orphaned worker died",
+            "reconcile reason must be honest: {body}"
+        );
+        // The record on disk is terminal too (the wait path reads it next).
+        let rec = match reg.read_disk(&id) {
+            crate::task::registry::DiskRead::Ok(r) => *r,
+            other => panic!("task must be readable on disk: {other:?}"),
+        };
+        assert_eq!(rec.status, TaskStatus::Failed);
+        assert!(rec.ended_at.is_some());
+
+        // Foreign-namespace pid: never probed, record stays non-terminal.
+        let id_foreign = reg.create("foreign worker", "/tmp", "sf").await.unwrap();
+        let _ = reg
+            .transition(&id_foreign, TaskStatus::Executing, None)
+            .await
+            .unwrap();
+        let _ = reg
+            .update(&id_foreign, |r| {
+                r.pid = Some(1);
+                r.pid_scope = Some("foreign-os-scope".to_string());
+            })
+            .await
+            .unwrap();
+        let (status, body) = http_get(&addr, &format!("/task/{id_foreign}/status")).await;
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            v["status"], "executing",
+            "a foreign-scope pid must never be declared dead: {body}"
+        );
+    }
+
     #[tokio::test]
     async fn status_malformed_file_returns_400() {
         let (state, _guard) = tmp_state();
@@ -1345,9 +1482,9 @@ mod tests {
 
     #[tokio::test]
     async fn background_reaper_converges_orphan_to_terminal() {
-        // Orphan reconciliation is owned by the 30 s background reaper and
-        // the boot reaper; a wait never mutates state. An orphan resolves to
-        // an honest terminal state once the durable reaper runs.
+        // A wait reconciles a dead-pid `executing` record on demand (one pid
+        // probe, one transition) instead of parking the caller for the 30 s
+        // background tick; the durable reaper stays idempotent afterwards.
         let (state, _guard) = tmp_state();
         let server = StatusServer::new(&state);
         let reg = server.inner.registry.clone();
@@ -1365,20 +1502,23 @@ mod tests {
         let _ = reg
             .update(&id, |r| {
                 r.pid = Some(dead);
+                r.pid_scope = Some(crate::platform::host_scope().to_string());
                 r.heartbeat = old;
             })
             .await
             .unwrap();
 
-        // A wait with a short timeout reports still-executing: reads no
-        // longer reap on demand.
+        // The wait itself reconciles the dead-pid record to `failed`.
         let (status, body) = http_get(&addr, &format!("/task/{id}/wait?timeout_s=0")).await;
         assert_eq!(status, 200);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(v["status"], "executing");
+        assert_eq!(
+            v["status"], "failed",
+            "a dead-pid executing task must reconcile on wait: {body}"
+        );
 
-        // The durable reaper converges it to `failed`, and is idempotent.
-        assert_eq!(reg.reap_orphans_disk().await, 1);
+        // The durable reaper has nothing left to converge, and stays idempotent.
+        assert_eq!(reg.reap_orphans_disk().await, 0);
         let rec = reg.get(&id).await.unwrap();
         assert_eq!(rec.status, TaskStatus::Failed);
         assert_eq!(reg.reap_orphans_disk().await, 0);

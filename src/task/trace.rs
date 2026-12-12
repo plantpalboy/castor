@@ -277,16 +277,47 @@ pub fn read_recent_tasks(state: &StateDir, limit: usize) -> (Vec<TaskSummary>, u
         paths.push(path);
     }
 
-    #[derive(Default)]
-    struct CacheSnapshot {
-        records: HashMap<PathBuf, CachedTaskRecord>,
+    // Phase 1 (read lock, identities only): list the directory and copy just
+    // the cheap `(mtime, size, created_at)` identity triple per path out of
+    // the cache — never the records themselves. The full deep clone of
+    // `DirectoryTaskCache` this replaces copied every cached `TaskSummary`
+    // (prompt strings included) on every poll; the identity triple is all
+    // the hit test needs.
+    #[derive(Clone, Copy)]
+    struct Identity {
+        mtime: u64,
+        size: u64,
+        created_at: u64,
+        /// Cached status was already terminal (safe to reuse without a
+        /// re-read; a live/unknown status is always re-validated).
+        terminal: bool,
     }
-    let snapshot = TASK_CACHE
+    let identities: HashMap<PathBuf, Identity> = TASK_CACHE
         .read()
         .unwrap()
         .get(&dir)
-        .map(|c| CacheSnapshot {
-            records: c.records.clone(),
+        .map(|c| {
+            c.records
+                .iter()
+                .map(|(p, r)| {
+                    (
+                        p.clone(),
+                        Identity {
+                            mtime: r.mtime,
+                            size: r.size,
+                            created_at: r.created_at,
+                            terminal: matches!(
+                                r.raw_status.as_str(),
+                                "completed"
+                                    | "failed"
+                                    | "cancelled"
+                                    | "completed_with_salvage"
+                                    | "rejected_decomposition"
+                            ),
+                        },
+                    )
+                })
+                .collect()
         })
         .unwrap_or_default();
 
@@ -311,20 +342,12 @@ pub fn read_recent_tasks(state: &StateDir, limit: usize) -> (Vec<TaskSummary>, u
         // it to a terminal state within the same mtime granularity (Windows
         // mtime granularity is coarse), and serving the stale projection is
         // exactly what pins a cancelled task under Live Sessions as QUEUED.
-        let cached = snapshot.records.get(&path);
-        let cache_hit = cached.is_some_and(|c| c.mtime == mtime && c.size == size);
-        let cached_is_terminal = cached.is_some_and(|c| {
-            matches!(
-                c.raw_status.as_str(),
-                "completed"
-                    | "failed"
-                    | "cancelled"
-                    | "completed_with_salvage"
-                    | "rejected_decomposition"
-            )
-        });
-        if cache_hit && cached_is_terminal {
-            eligible.push((cached.unwrap().created_at, path));
+        if let Some(id) = identities.get(&path)
+            && id.mtime == mtime
+            && id.size == size
+            && id.terminal
+        {
+            eligible.push((id.created_at, path));
             continue;
         }
         let Ok(raw) = fs::read_to_string(&path) else {
@@ -427,16 +450,16 @@ fn find_task_file(state: &StateDir, id: &str) -> Option<PathBuf> {
 
     // Check the in-memory cache (read lock only) before the disk walk. Exact
     // stem match only: a substring match would let a shorter id resolve to an
-    // unrelated longer task file.
+    // unrelated longer task file. A cached path whose file was deleted since
+    // the last scan is skipped (not returned) so the caller falls through to
+    // the disk walk instead of resolving to a dead path.
     if let Ok(cache_map) = TASK_CACHE.read()
         && let Some(dir_cache) = cache_map.get(&state.tasks())
     {
         for (path, record) in dir_cache.records.iter() {
-            if record.summary.id == id {
-                return Some(path.clone());
-            }
-            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-            if stem == id {
+            if (record.summary.id == id || path.file_stem().and_then(|s| s.to_str()) == Some(id))
+                && path.is_file()
+            {
                 return Some(path.clone());
             }
         }
@@ -1230,6 +1253,32 @@ mod tests {
         assert!(!is_orphaned("executing", None, None, 0));
         // Terminal statuses are never orphans.
         assert!(!is_orphaned("completed", Some(999_999), None, 0));
+    }
+
+    /// `find_task_file` must not resolve a cache entry whose file was deleted
+    /// since the last scan: the stale path would make `parse_task_trace` read
+    /// a nonexistent file. After the delete, lookup falls through to the disk
+    /// walk and reports the task gone.
+    #[test]
+    fn test_find_task_file_skips_deleted_cache_entry() {
+        let root =
+            std::env::temp_dir().join(format!("castor_trace_del_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = StateDir::new(&root);
+        std::fs::create_dir_all(state.tasks()).unwrap();
+        write_task(&state, "doomed", "completed", None);
+
+        // Prime the cache: the task is found and cached.
+        assert!(find_task_file(&state, "doomed").is_some());
+
+        // Delete the file out from under the cache.
+        std::fs::remove_file(state.tasks().join("doomed.json")).unwrap();
+        assert!(
+            find_task_file(&state, "doomed").is_none(),
+            "a deleted task file must not resolve through the cache"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// `/api/context` returns the config's `max_context` when present and

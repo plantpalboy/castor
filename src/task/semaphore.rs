@@ -40,6 +40,12 @@ const DEFAULT_POLL_MS: u64 = 1_000;
 /// Cadence (ms) at which a queued waiter re-reads its task record to detect
 /// a cancel (terminal state) while waiting.
 const TASK_POLL_MS: u64 = 250;
+/// A zero-byte slot file older than this (ms) is an abandoned claim: a worker
+/// that crashed between the O_EXCL create and the publish rename leaves no
+/// pid to probe, so age is the only reclamation signal. 30 s comfortably
+/// exceeds any legitimate create-to-publish window (two same-directory IO
+/// ops), so a live writer is never reclaimed.
+const ZERO_BYTE_SLOT_STALE_MS: u64 = 30_000;
 
 /// A slot record as persisted on disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +91,9 @@ struct Inner {
     state: StateDir,
     max_slots: usize,
     poll_interval: Duration,
+    /// Zero-byte-slot staleness threshold (ms) for [`TaskGate::reap_slots`].
+    /// Tests shorten it; production always uses [`ZERO_BYTE_SLOT_STALE_MS`].
+    zero_byte_stale_ms: u64,
     waiters: Mutex<Waiters>,
     next_id: AtomicU64,
 }
@@ -105,6 +114,7 @@ impl TaskGate {
                 state: state.clone(),
                 max_slots: max_slots.max(1),
                 poll_interval: Duration::from_millis(poll_ms.max(1)),
+                zero_byte_stale_ms: ZERO_BYTE_SLOT_STALE_MS,
                 waiters: Mutex::new(Waiters::default()),
                 next_id: AtomicU64::new(0),
             }),
@@ -272,13 +282,21 @@ impl TaskGate {
         }
     }
 
-    /// Reap stale slot files (dead owner pid, or corrupt/unreadable) and
-    /// return how many were removed. Idempotent.
+    /// Reap stale slot files (dead owner pid, corrupt/unreadable, or a
+    /// zero-byte claim abandoned before its first publish) and return how
+    /// many were removed. Idempotent.
+    ///
+    /// A zero-byte slot file is normally an in-flight claim by a live writer
+    /// (between the O_EXCL create and the publish rename). If the worker
+    /// crashes in that window the file would wedge the slot forever — no pid
+    /// is recorded to probe — so a zero-byte file whose mtime is older than
+    /// [`ZERO_BYTE_SLOT_STALE_MS`] is treated as abandoned and reclaimed.
     pub fn reap_slots(&self) -> usize {
         let entries = match fs::read_dir(&self.inner.slots_dir) {
             Ok(e) => e,
             Err(_) => return 0,
         };
+        let now = now_ms();
         let mut reaped = 0;
         for entry in entries.flatten() {
             let path = entry.path();
@@ -289,15 +307,43 @@ impl TaskGate {
             if !name.starts_with("slot_") || !name.ends_with(".json") {
                 continue;
             }
-            if let Some(slot) = read_slot(&path)
-                && crate::platform::pid_scope_is_local(slot.pid_scope.as_deref())
-                && !pid_alive(slot.tenant)
+            if let Some(slot) = read_slot(&path) {
+                if crate::platform::pid_scope_is_local(slot.pid_scope.as_deref())
+                    && !pid_alive(slot.tenant)
+                    && fs::remove_file(&path).is_ok()
+                {
+                    reaped += 1;
+                }
+                continue;
+            }
+            // Unreadable slot: a zero-byte file is an unpublished claim. It
+            // is only reclaimable once provably old (see doc above); a fresh
+            // empty file belongs to a live writer mid-publish.
+            if let Ok(meta) = fs::metadata(&path)
+                && meta.len() == 0
+                && let Ok(modified) = meta.modified()
+                && let Some(age_ms) = modified
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|d| d.as_millis() as u64)
+                    .and_then(|mtime_ms| now.checked_sub(mtime_ms))
+                && age_ms > self.inner.zero_byte_stale_ms
                 && fs::remove_file(&path).is_ok()
             {
                 reaped += 1;
             }
         }
         reaped
+    }
+
+    /// Test seam: shorten the zero-byte-slot staleness threshold so the
+    /// abandoned-claim reclaim is observable without wall-clock waits.
+    #[cfg(test)]
+    fn with_zero_byte_stale_ms(mut self, ms: u64) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("gate must not be cloned before tuning")
+            .zero_byte_stale_ms = ms;
+        self
     }
 }
 
@@ -504,6 +550,43 @@ mod tests {
         let guard = gate.acquire("live").await.unwrap();
         assert_eq!(guard.task_id(), "live");
         assert_eq!(gate.reap_slots(), 0, "live slot must not be reaped");
+        guard.release();
+        let _ = fs::remove_dir_all(state.root());
+    }
+
+    /// A zero-byte slot file is a worker that crashed between the O_EXCL
+    /// create and the publish rename: with no pid recorded, age is the only
+    /// reclamation signal. A fresh zero-byte file (a live writer mid-publish)
+    /// must survive; one older than the staleness threshold must be reclaimed
+    /// so the slot never wedges permanently.
+    #[tokio::test]
+    async fn zero_byte_slot_is_reclaimed_once_stale() {
+        let (state, _guard) = tmp_state("zero_byte");
+        // 100 ms threshold: long enough that the fresh file below is well
+        // inside the live-writer window, short enough to age out in-test.
+        let gate = TaskGate::new(&state, 1).with_zero_byte_stale_ms(100);
+
+        // Fresh zero-byte claim: untouched.
+        fs::write(gate.slot_path(0), b"").unwrap();
+        assert_eq!(
+            gate.reap_slots(),
+            0,
+            "a fresh zero-byte slot is a live writer mid-publish"
+        );
+        assert!(gate.slot_path(0).exists());
+
+        // Age past the threshold, then reclaim.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            gate.reap_slots(),
+            1,
+            "an abandoned zero-byte slot must be reclaimed"
+        );
+        assert!(!gate.slot_path(0).exists());
+
+        // The slot is free again: a fresh acquire succeeds.
+        let guard = gate.acquire("after").await.unwrap();
+        assert_eq!(guard.task_id(), "after");
         guard.release();
         let _ = fs::remove_dir_all(state.root());
     }
