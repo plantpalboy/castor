@@ -80,6 +80,11 @@ fn models_candidates(config: &Config) -> Vec<String> {
 
 /// Candidate URLs for the `/health` probe: engines serve it under the API
 /// prefix and/or at the server root; probe every location until one answers.
+///
+/// The loopback engine-port fallback is appended only when no `base_url` is
+/// configured: with a configured base URL, a stale local process on
+/// `ports.engine` must never satisfy readiness for a different remote or
+/// different-port engine.
 pub(crate) fn health_candidates(config: &Config) -> Vec<String> {
     let base = config
         .base_url
@@ -97,16 +102,37 @@ pub(crate) fn health_candidates(config: &Config) -> Vec<String> {
                 out.push(format!("{root}/health"));
             }
         }
-    }
-    // With no configured base URL the engine port is the only address: probe
-    // it directly so a dead-port readiness check stays a single fast probe.
-    if config.ports.engine != 0 {
-        let ported = format!("http://127.0.0.1:{}/v1/health", config.ports.engine);
-        if !out.contains(&ported) {
-            out.push(ported);
-        }
+    } else if config.ports.engine != 0 {
+        // No configured base URL: the engine port is the only address, so a
+        // dead-port readiness check stays a single fast probe.
+        out.push(format!(
+            "http://127.0.0.1:{}/v1/health",
+            config.ports.engine
+        ));
     }
     out
+}
+
+/// The `/v1/models` probe URL for a config: the configured base URL when
+/// present, else the loopback engine port. `None` when neither is set —
+/// callers must treat that as "no endpoint to probe" instead of guessing a
+/// different engine's address.
+pub(crate) fn models_url(config: &Config) -> Option<String> {
+    if let Some(base) = config
+        .base_url
+        .as_deref()
+        .map(|b| b.trim_end_matches('/'))
+        .filter(|b| !b.is_empty())
+    {
+        return Some(format!("{base}/models"));
+    }
+    if config.ports.engine != 0 {
+        return Some(format!(
+            "http://127.0.0.1:{}/v1/models",
+            config.ports.engine
+        ));
+    }
+    None
 }
 
 /// Candidate URLs for the `/version` probe.
@@ -291,11 +317,11 @@ mod tests {
             launch_command: None,
             stop_command: None,
             launch_command_windows: None,
-                        launch_command_linux: None,
-                        launch_command_macos: None,
-                        stop_command_windows: None,
-                        stop_command_linux: None,
-                        stop_command_macos: None,
+            launch_command_linux: None,
+            launch_command_macos: None,
+            stop_command_windows: None,
+            stop_command_linux: None,
+            stop_command_macos: None,
             max_context: None,
             ports: crate::config::Ports::default(),
             max_concurrent_tasks: 1,
@@ -469,5 +495,58 @@ mod tests {
             server_root("http://h:1234/v1/").as_deref(),
             Some("http://h:1234")
         );
+    }
+
+    /// A configured `base_url` never gains a loopback `ports.engine`
+    /// fallback candidate: a stale local process on that port must never
+    /// satisfy readiness or the canary for a different engine. The fallback
+    /// exists only when no base URL is configured.
+    #[test]
+    fn health_candidates_never_mix_loopback_port_into_configured_base_url() {
+        let mut cfg = test_config(Some("http://remote.example:9999/v1".into()), None);
+        cfg.ports.engine = 18020;
+        let candidates = health_candidates(&cfg);
+        assert!(
+            !candidates.iter().any(|u| u.contains("127.0.0.1")),
+            "configured base_url must not gain a loopback candidate: {candidates:?}"
+        );
+        assert_eq!(
+            candidates,
+            vec![
+                "http://remote.example:9999/v1/health".to_string(),
+                "http://remote.example:9999/health".to_string(),
+            ]
+        );
+
+        // No base URL: the engine port is the only candidate.
+        let mut cfg = test_config(None, None);
+        cfg.ports.engine = 18020;
+        assert_eq!(
+            health_candidates(&cfg),
+            vec!["http://127.0.0.1:18020/v1/health".to_string()]
+        );
+    }
+
+    /// The single-source models-URL resolution: configured base URL first,
+    /// loopback engine port as fallback, `None` when neither resolves.
+    #[test]
+    fn models_url_resolution_is_single_sourced() {
+        let mut cfg = test_config(Some("http://remote.example:9999/v1/".into()), None);
+        cfg.ports.engine = 18020;
+        assert_eq!(
+            models_url(&cfg).as_deref(),
+            Some("http://remote.example:9999/v1/models")
+        );
+
+        let mut cfg = test_config(None, None);
+        cfg.ports.engine = 18020;
+        assert_eq!(
+            models_url(&cfg).as_deref(),
+            Some("http://127.0.0.1:18020/v1/models")
+        );
+
+        let mut cfg = test_config(None, None);
+        cfg.ports.engine = 0;
+        assert_eq!(models_url(&cfg), None);
     }
 }

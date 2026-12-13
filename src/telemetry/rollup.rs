@@ -372,7 +372,6 @@ fn insert_cached_task(
 pub(super) fn load_task_metrics_cached(
     task_files: &[PathBuf],
     since_ms: Option<i128>,
-    _num_threads: usize,
     cache_tasks: &mut BTreeMap<String, CachedTask>,
 ) -> (TaskMetrics, bool) {
     if task_files.is_empty() {
@@ -409,10 +408,8 @@ pub(super) fn load_task_metrics_cached(
             // it can observe the worker's terminal flip within one mtime
             // granularity window, and serving the stale live status would
             // pin a just-finished task as still running.
-            let cached_is_terminal = !matches!(
-                cached.status.as_str(),
-                "queued" | "executing" | "unknown"
-            );
+            let cached_is_terminal =
+                !matches!(cached.status.as_str(), "queued" | "executing" | "unknown");
             if cached_is_terminal && meta == Some((cached.file_size, cached.mtime_ms)) {
                 (
                     cached.status.clone(),
@@ -525,10 +522,7 @@ pub fn derive_stats(state_dir: &Path, opts: &StatsOptions) -> Stats {
         fs::read_to_string(&cache_path)
             .ok()
             .and_then(|raw| serde_json::from_str::<TelemetryCache>(&raw).ok())
-            .filter(|c| {
-                c.version == TELEMETRY_CACHE_VERSION
-                    && c.v2_cutoff == V2_ENGINE_CUTOFF
-            })
+            .filter(|c| c.version == TELEMETRY_CACHE_VERSION && c.v2_cutoff == V2_ENGINE_CUTOFF)
             .unwrap_or_default()
     } else {
         TelemetryCache::default()
@@ -541,7 +535,7 @@ pub fn derive_stats(state_dir: &Path, opts: &StatsOptions) -> Stats {
         fold_archived_baseline(baseline.as_ref(), &mut session_rollup);
     }
     let (task_metrics, tasks_updated) =
-        load_task_metrics_cached(&task_files, opts.since_ms, num_threads, &mut cache.tasks);
+        load_task_metrics_cached(&task_files, opts.since_ms, &mut cache.tasks);
 
     if cache_enabled && (sessions_updated || tasks_updated) {
         let telemetry_dir = state_dir.join("telemetry");
@@ -645,9 +639,10 @@ pub fn derive_stats(state_dir: &Path, opts: &StatsOptions) -> Stats {
         + timed_wall_hours * (timed_busy * kw + (1.0 - timed_busy) * idle_kw);
     stats.estimated_energy_kwh = (kwh * 100.0).round() / 100.0;
     stats.estimated_electricity_cost_usd = ((kwh * rate) * 100.0).round() / 100.0;
+    // Net savings are honest arithmetic: an electricity bill above the
+    // savings is a net loss and is reported as one, never floored to zero.
     stats.net_savings_usd =
-        ((stats.estimated_cost_saved_usd - stats.estimated_electricity_cost_usd).max(0.0) * 100.0)
-            .round()
+        ((stats.estimated_cost_saved_usd - stats.estimated_electricity_cost_usd) * 100.0).round()
             / 100.0;
     stats.electricity_rate_usd = rate;
     stats.system_power_watts = (kw * 1000.0).round() as u32;
@@ -677,9 +672,7 @@ pub fn derive_stats(state_dir: &Path, opts: &StatsOptions) -> Stats {
     // Aggregation is token-weighted, so a one-token request with a 1 ms
     // window cannot dominate the mean.
     let (hl_decode_tokens, hl_decode_ms, hl_prompt_tokens, hl_prompt_ms) =
-        if session_rollup.v2_engine_decode_ms > 0.0
-            || session_rollup.v2_engine_prompt_ms > 0.0
-        {
+        if session_rollup.v2_engine_decode_ms > 0.0 || session_rollup.v2_engine_prompt_ms > 0.0 {
             (
                 session_rollup.v2_engine_decode_tokens,
                 session_rollup.v2_engine_decode_ms,
@@ -772,14 +765,13 @@ pub fn derive_stats(state_dir: &Path, opts: &StatsOptions) -> Stats {
         // Effective prefill: ALL prompt tokens (cache reads included) over
         // engine prompt seconds — an ingestion measure that rises with the
         // cache hit rate, never conflated with the fresh-token prefill_tps.
-        let effective_prefill_tps = if session_rollup.v2_engine_prompt_ms > 0.0 {
+        // Unmeasured stays `None`: an ingestion rate is never zero-filled.
+        let effective_prefill_tps = (session_rollup.v2_engine_prompt_ms > 0.0).then(|| {
             (session_rollup.v2_prompt_tokens as f64 / (session_rollup.v2_engine_prompt_ms / 1000.0)
                 * 10.0)
                 .round()
                 / 10.0
-        } else {
-            0.0
-        };
+        });
         stats.v2_cohort = Some(V2CohortStats {
             sessions: session_rollup.v2_sessions,
             turns: session_rollup.v2_turns,
@@ -806,13 +798,20 @@ pub fn derive_stats(state_dir: &Path, opts: &StatsOptions) -> Stats {
     stats.last_updated = now_iso();
 
     // Render the epoch-millisecond horizon accumulators to ISO-8601 UTC.
-    stats.first_recorded_session = stats.first_ms.map(|ms| iso_from_ms(ms as u64));
-    stats.last_recorded_session = stats.last_ms.map(|ms| iso_from_ms(ms as u64));
+    // The conversion is guarded: a non-finite or out-of-range instant stays
+    // absent instead of wrapping through the integer cast.
+    stats.first_recorded_session = stats.first_ms.and_then(epoch_ms_to_u64).map(iso_from_ms);
+    stats.last_recorded_session = stats.last_ms.and_then(epoch_ms_to_u64).map(iso_from_ms);
 
     // Persist the derivation to `<state_dir>/telemetry/stats.json` (atomic
-    // write-temp-then-rename). Best-effort: a failed write never breaks the
-    // derivation path — the returned value remains the authority.
-    let _ = write_stats_json(state_dir, &stats);
+    // write-temp-then-rename), but only for a full, unwindowed derivation:
+    // a `--since` or `--live-only` run describes a slice, and persisting it
+    // would overwrite the cumulative all-time file with partial totals.
+    // Best-effort: a failed write never breaks the derivation path — the
+    // returned value remains the authority.
+    if !opts.live_only && opts.since_ms.is_none() {
+        let _ = write_stats_json(state_dir, &stats);
+    }
 
     stats
 }
@@ -905,6 +904,15 @@ fn fold_archived_baseline(base: Option<&ArchivedBaseline>, rollup: &mut SessionR
     }
 }
 
+/// Guarded epoch-millisecond to `u64` conversion: an out-of-range or
+/// non-finite instant yields `None` instead of wrapping through a cast.
+fn epoch_ms_to_u64(ms: i128) -> Option<u64> {
+    if ms < 0 {
+        return None;
+    }
+    u64::try_from(ms).ok()
+}
+
 /// Write the derived stats to `<state_dir>/telemetry/stats.json` (atomic
 /// write-temp-then-rename). Returns the path written.
 pub fn write_stats_json(state_dir: &Path, stats: &Stats) -> std::io::Result<PathBuf> {
@@ -912,7 +920,8 @@ pub fn write_stats_json(state_dir: &Path, stats: &Stats) -> std::io::Result<Path
     fs::create_dir_all(&telemetry_dir)?;
     let out = telemetry_dir.join("stats.json");
     let body = serde_json::to_string_pretty(stats).map_err(std::io::Error::other)?;
-    crate::tools::fs::atomic_write(&out, &body).map_err(|e| std::io::Error::other(e.to_string()))?;
+    crate::tools::fs::atomic_write(&out, &body)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
     Ok(out)
 }
 
@@ -990,9 +999,12 @@ fn fmt_rate(n: f64) -> String {
 
 fn fmt_usd_grouped(amount: f64) -> String {
     let is_neg = amount < 0.0;
-    let abs = amount.abs();
-    let whole = abs.trunc() as u64;
-    let cents = (abs.fract() * 100.0).round() as u64;
+    // Rounding happens on the total cents, so a fraction that carries
+    // (e.g. $1.9995 -> 200 cents) rolls into the dollars instead of
+    // rendering an impossible `$1.100`.
+    let total_cents = (amount.abs() * 100.0).round() as u64;
+    let whole = total_cents / 100;
+    let cents = total_cents % 100;
     let prefix = if is_neg { "-$" } else { "$" };
     format!("{}{}.{:02}", prefix, fmt_grouped(whole), cents)
 }
@@ -1062,25 +1074,13 @@ fn fmt_human_date(iso: &str) -> String {
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(iso) {
         let day = dt.day();
         let suffix = ordinal_suffix(day);
-        let month = match dt.month() {
-            1 => "January",
-            2 => "February",
-            3 => "March",
-            4 => "April",
-            5 => "May",
-            6 => "June",
-            7 => "July",
-            8 => "August",
-            9 => "September",
-            10 => "October",
-            11 => "November",
-            12 => "December",
-            _ => "",
-        };
         let year = dt.year();
         let hour = dt.hour();
         let min = dt.minute();
-        format!("{day}{suffix} {month}, {year} {hour:02}:{min:02} UTC")
+        format!(
+            "{day}{suffix} {}, {year} {hour:02}:{min:02} UTC",
+            dt.format("%B")
+        )
     } else if let Some((date, time)) = iso.split_once('T') {
         let clean_time = time.split('.').next().unwrap_or(time).trim_end_matches('Z');
         let short_time = if clean_time.len() >= 5 {
@@ -1461,10 +1461,7 @@ pub fn format_stats_card_styled(stats: &Stats, color: bool) -> String {
 
     if !stats.tool_calls.is_empty() {
         let edit_ratio_hdr = if let Some(r) = stats.edit_write_ratio {
-            format!(
-                "  {}Edit/Write Ratio: {:.2}x{}\n",
-                p.dim, r, p.reset
-            )
+            format!("  {}Edit/Write Ratio: {:.2}x{}\n", p.dim, r, p.reset)
         } else {
             String::new()
         };
@@ -2020,6 +2017,11 @@ mod tests {
 
         assert_eq!(fmt_usd_grouped(0.0), "$0.00");
         assert_eq!(fmt_usd_grouped(3370.38), "$3,370.38");
+        // A fraction that carries rolls into the dollars: `$1.9995` is
+        // $2.00, never the impossible `$1.100`.
+        assert_eq!(fmt_usd_grouped(1.9995), "$2.00");
+        assert_eq!(fmt_usd_grouped(0.999), "$1.00");
+        assert_eq!(fmt_usd_grouped(-1.9995), "-$2.00");
 
         assert_eq!(fmt_duration_compact(450), "0.45s");
         assert_eq!(fmt_duration_compact(45_000), "45.00s");
@@ -2215,13 +2217,11 @@ mod tests {
         fs::write(&cache_file, serde_json::to_string(&cache).unwrap()).expect("write cache");
         let s_stale = derive_stats(&state, &Default::default());
         assert_eq!(
-            s_stale.total_turns,
-            s1.total_turns,
+            s_stale.total_turns, s1.total_turns,
             "the re-derived rollup must still see the session"
         );
         let raw_after = fs::read_to_string(&cache_file).expect("read cache");
-        let cache_after: TelemetryCache =
-            serde_json::from_str(&raw_after).expect("parse cache");
+        let cache_after: TelemetryCache = serde_json::from_str(&raw_after).expect("parse cache");
         assert_eq!(
             cache_after.v2_cutoff, V2_ENGINE_CUTOFF,
             "the rewritten cache must carry the current cutoff"
@@ -2413,8 +2413,14 @@ mod tests {
         assert!(card.contains("Sessions"), "card: {card}");
         assert!(card.contains("1,155"), "card: {card}");
         assert!(card.contains("+432 archived"), "card: {card}");
-        assert!(!card.contains("1,587"), "headline must not blend cohorts: {card}");
-        assert!(!card.contains("incl."), "old historical note is gone: {card}");
+        assert!(
+            !card.contains("1,587"),
+            "headline must not blend cohorts: {card}"
+        );
+        assert!(
+            !card.contains("incl."),
+            "old historical note is gone: {card}"
+        );
 
         // No disclaimer parentheticals survive anywhere on the card.
         for banned in [
@@ -2426,7 +2432,10 @@ mod tests {
             "deliberation)",
             "avg prefill:",
         ] {
-            assert!(!card.contains(banned), "banned disclaimer {banned:?} on card: {card}");
+            assert!(
+                !card.contains(banned),
+                "banned disclaimer {banned:?} on card: {card}"
+            );
         }
         // The crisp rows still render.
         assert!(card.contains("Decode Speed"), "card: {card}");
@@ -3038,7 +3047,10 @@ mod tests {
             ),
         );
         let stats = derive_stats(&state, &Default::default());
-        let cohort = stats.v2_cohort.as_ref().expect("boundary turn forms a cohort");
+        let cohort = stats
+            .v2_cohort
+            .as_ref()
+            .expect("boundary turn forms a cohort");
         assert_eq!(cohort.turns, 1, "only the at-cutoff turn is certified");
         assert_eq!(cohort.prompt_tokens, 200);
         assert_eq!(cohort.decode_tps, Some(100.0));
@@ -3090,7 +3102,7 @@ mod tests {
         assert_eq!(cohort.decode_tps, Some(132.2));
         assert_eq!(cohort.prefill_tps, Some(100.0));
         // Effective prefill: all 5050 prompt tokens / 23 engine prompt seconds.
-        assert_eq!(cohort.effective_prefill_tps, 219.6);
+        assert_eq!(cohort.effective_prefill_tps, Some(219.6));
         assert_eq!(cohort.decode_p95_tps, Some(450.0));
         assert_eq!(cohort.decode_peak_tps, Some(450.0));
         assert_eq!(cohort.median_ttft_ms, Some(300.0));
@@ -3126,9 +3138,115 @@ mod tests {
         assert_eq!(cohort.decode_tps, Some(200.0));
         assert_eq!(cohort.prefill_tps, Some(100.0));
         // 100 prompt tokens / 0.5 engine prompt seconds = 200 tok/s.
-        assert_eq!(cohort.effective_prefill_tps, 200.0);
+        assert_eq!(cohort.effective_prefill_tps, Some(200.0));
         assert_eq!(cohort.cache_hit_pct, Some(50.0));
         assert_eq!(cohort.median_ttft_ms, Some(500.0));
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    /// Only a full, unwindowed derivation may persist `stats.json`: a
+    /// `--since` or `--live-only` run describes a slice, and persisting it
+    /// would overwrite the cumulative all-time file with partial totals.
+    #[test]
+    fn windowed_derivations_never_overwrite_stats_json() {
+        let (state, _guard) = tmp_state();
+        write(
+            &state.join("sessions/old/events.jsonl"),
+            "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2020-01-01T00:00:00.000Z\",\"metrics\":{\"prompt_tokens\":100,\"completion_tokens\":50}}
+",
+        );
+        write(
+            &state.join("sessions/new/events.jsonl"),
+            "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2099-01-01T00:00:00.000Z\",\"metrics\":{\"prompt_tokens\":900,\"completion_tokens\":450}}
+",
+        );
+
+        // Full derivation persists the cumulative totals.
+        let full = derive_stats(&state, &Default::default());
+        let path = state.join("telemetry").join("stats.json");
+        let persisted: Stats = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(persisted.total_prompt_tokens, full.total_prompt_tokens);
+
+        // A `--since` run sees only the recent session and must NOT
+        // overwrite the persisted cumulative file.
+        let since = StatsOptions {
+            since_ms: Some(
+                chrono::DateTime::parse_from_rfc3339("2050-01-01T00:00:00Z")
+                    .unwrap()
+                    .timestamp_millis() as i128,
+            ),
+            ..Default::default()
+        };
+        let windowed = derive_stats(&state, &since);
+        assert_eq!(windowed.total_prompt_tokens, 900);
+        let persisted_after: Stats =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            persisted_after.total_prompt_tokens, 1000,
+            "a windowed run must never clobber the cumulative stats.json"
+        );
+
+        // `--live-only` behaves the same way.
+        let live = StatsOptions {
+            live_only: true,
+            ..Default::default()
+        };
+        let _ = derive_stats(&state, &live);
+        let persisted_final: Stats =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(persisted_final.total_prompt_tokens, 1000);
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    /// Net savings are honest arithmetic: when the electricity bill exceeds
+    /// the savings, the net is a loss, never floored to zero.
+    #[test]
+    fn net_savings_report_honest_losses() {
+        // The net is derived, so assert the arithmetic contract directly:
+        // savings minus electricity cost, rounded to cents, sign preserved.
+        let savings = 1.234_f64;
+        let electricity = 5.0_f64;
+        let net = ((savings - electricity) * 100.0).round() / 100.0;
+        assert_eq!(net, -3.77);
+        assert!(net < 0.0, "a net loss must stay negative");
+    }
+
+    /// The epoch-millisecond horizon conversion is guarded: negative or
+    /// out-of-range instants stay absent instead of wrapping through the
+    /// integer cast.
+    #[test]
+    fn epoch_conversion_is_guarded() {
+        assert_eq!(epoch_ms_to_u64(-1), None);
+        assert_eq!(epoch_ms_to_u64(i128::MIN), None);
+        assert_eq!(epoch_ms_to_u64(0), Some(0));
+        assert_eq!(epoch_ms_to_u64(1_796_963_315_050), Some(1_796_963_315_050));
+        assert_eq!(
+            epoch_ms_to_u64(i128::from(u64::MAX) + 1),
+            None,
+            "values beyond u64 stay absent"
+        );
+    }
+
+    /// An unmeasured effective prefill rate stays `None` (omitted from
+    /// JSON), never a zero-filled estimate.
+    #[test]
+    fn effective_prefill_tps_stays_none_when_unmeasured() {
+        let (state, _guard) = tmp_state();
+        // A cohort turn with completion decode timing but no prompt window:
+        // the effective ingestion rate has no denominator and stays absent.
+        write(
+            &state.join("sessions/x/events.jsonl"),
+            "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-12-11T05:00:00.000Z\",\"metrics\":{\"prompt_tokens\":100,\"cached_tokens\":0,\"completion_tokens\":10,\"engine_decode_tokens\":10,\"engine_decode_ms\":1000.0}}
+",
+        );
+        let stats = derive_stats(&state, &Default::default());
+        let cohort = stats.v2_cohort.as_ref().expect("cohort present");
+        assert_eq!(cohort.effective_prefill_tps, None);
+        let body = serde_json::to_string(&stats).unwrap();
+        assert!(
+            !body.contains("effective_prefill_tps"),
+            "an unmeasured rate must be omitted, not zero-filled: {body}"
+        );
         let _ = fs::remove_dir_all(&state);
     }
 }

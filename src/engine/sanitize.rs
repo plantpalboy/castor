@@ -1,38 +1,98 @@
 //! Text stream sanitization, SSE line parsing, and runaway-repetition circuit breaker.
 //!
-//! Provides shared SSE `data:` line framing and stateful runaway-repetition
-//! detection across streamed LLM deltas, combining single-character
-//! thresholding with linear-time Z-algorithm periodicity scanning over arbitrary
-//! pattern lengths.
+//! Provides shared SSE `data:` line framing — including multi-line `data:`
+//! concatenation per the SSE spec — and stateful runaway-repetition detection
+//! across streamed LLM deltas, combining single-character thresholding with
+//! linear-time Z-algorithm periodicity scanning over arbitrary pattern
+//! lengths.
 
-/// Parsed representation of a single SSE line.
+/// Parsed representation of one SSE event dispatched by the [`SseFrameParser`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum SseLine {
-    /// Non-`data:` line (comment, event name, blank separator) or empty `data:` payload.
-    Ignore,
     /// End-of-stream sentinel (`data: [DONE]`).
     Done,
-    /// Decoded JSON frame from a `data:` line.
+    /// Decoded JSON frame assembled from one or more `data:` lines.
     Json(serde_json::Value),
-    /// A `data:` line whose payload failed JSON decoding.
+    /// A complete `data:` block whose payload failed JSON decoding.
     Malformed(String),
 }
 
-/// Parse a single SSE line into a structured [`SseLine`].
-pub fn parse_sse_line(line: &str) -> SseLine {
-    let Some(raw) = line.trim().strip_prefix("data:") else {
-        return SseLine::Ignore;
-    };
-    let payload = raw.trim();
-    if payload.is_empty() {
-        return SseLine::Ignore;
+/// Incremental SSE line parser with multi-line `data:` concatenation.
+///
+/// The SSE wire format lets one event's payload span several `data:` lines;
+/// they are joined with newlines and the block dispatches when a non-`data`
+/// line (the blank event separator, a comment, or an event-name field) ends
+/// it. `data: [DONE]` dispatches the sentinel immediately. Any non-`data`
+/// line with no block in progress is silently ignored.
+pub struct SseFrameParser {
+    /// `data:` payload lines of the block currently in progress.
+    pending: Vec<String>,
+}
+
+impl Default for SseFrameParser {
+    fn default() -> Self {
+        Self::new()
     }
-    if payload == "[DONE]" {
-        return SseLine::Done;
+}
+
+impl SseFrameParser {
+    pub fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+        }
     }
-    match serde_json::from_str::<serde_json::Value>(payload) {
-        Ok(val) => SseLine::Json(val),
-        Err(e) => SseLine::Malformed(e.to_string()),
+
+    /// Feed one input line (the trailing newline may be included) and return
+    /// the events it completes, in wire order. A single line can complete
+    /// several events: `data: [DONE]` first flushes a buffered non-sentinel
+    /// block, then emits the sentinel.
+    pub fn feed(&mut self, line: &str) -> Vec<SseLine> {
+        let mut out = Vec::new();
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        match trimmed.strip_prefix("data:") {
+            Some(raw) => {
+                let payload = raw.trim_start();
+                if payload.is_empty() {
+                    // An empty `data:` line joins the block as an empty line.
+                    self.pending.push(String::new());
+                } else if payload == "[DONE]" {
+                    // The sentinel terminates the event: flush any buffered
+                    // block first, then the sentinel itself.
+                    self.flush_block(&mut out);
+                    out.push(SseLine::Done);
+                } else {
+                    self.pending.push(payload.to_string());
+                }
+            }
+            None => {
+                // A non-`data:` line (blank separator, comment, event name)
+                // ends the block without contributing a payload line.
+                self.flush_block(&mut out);
+            }
+        }
+        out
+    }
+
+    /// The event boundary at end of stream: dispatch any buffered block.
+    pub fn flush(&mut self) -> Vec<SseLine> {
+        let mut out = Vec::new();
+        self.flush_block(&mut out);
+        out
+    }
+
+    fn flush_block(&mut self, out: &mut Vec<SseLine>) {
+        // A block holding only empty `data:` lines carries no payload.
+        let has_payload = self.pending.iter().any(|l| !l.is_empty());
+        if self.pending.is_empty() || !has_payload {
+            self.pending.clear();
+            return;
+        }
+        let payload = self.pending.join("\n");
+        self.pending.clear();
+        match serde_json::from_str::<serde_json::Value>(&payload) {
+            Ok(value) => out.push(SseLine::Json(value)),
+            Err(_) => out.push(SseLine::Malformed(payload)),
+        }
     }
 }
 
@@ -241,20 +301,68 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_sse_line_handles_all_variants() {
-        assert_eq!(parse_sse_line(""), SseLine::Ignore);
-        assert_eq!(parse_sse_line(": keepalive"), SseLine::Ignore);
-        assert_eq!(parse_sse_line("event: message"), SseLine::Ignore);
-        assert_eq!(parse_sse_line("data:   "), SseLine::Ignore);
-        assert_eq!(parse_sse_line("data: [DONE]"), SseLine::Done);
-        assert_eq!(parse_sse_line("data:[DONE]\r"), SseLine::Done);
+    fn single_line_frames_dispatch_on_blank_separator() {
+        let mut p = SseFrameParser::new();
+        assert_eq!(p.feed(": keepalive")[..], Vec::<SseLine>::new());
+        assert_eq!(p.feed("event: message")[..], Vec::<SseLine>::new());
+        // A `data:` line alone does not dispatch: the event ends at the
+        // blank separator line.
+        assert_eq!(p.feed(r#"data: {"choices":[]}"#), Vec::<SseLine>::new());
         assert!(matches!(
-            parse_sse_line(r#"data: {"choices":[]}"#),
-            SseLine::Json(v) if v["choices"].is_array()
+            p.feed("")[..],
+            [SseLine::Json(ref v)] if v["choices"].is_array()
         ));
+        assert_eq!(p.feed("data:   ")[..], Vec::<SseLine>::new());
+        assert_eq!(p.feed("")[..], Vec::<SseLine>::new());
+        assert!(matches!(p.feed("data: [DONE]")[..], [SseLine::Done]));
+        assert!(matches!(p.feed("data:[DONE]\r")[..], [SseLine::Done]));
+    }
+
+    #[test]
+    fn multi_line_data_blocks_concatenate_with_newlines() {
+        let mut p = SseFrameParser::new();
+        // Pretty-printed JSON spread across `data:` lines: the SSE spec
+        // concatenates them with newline separators before decoding.
+        assert_eq!(p.feed("data: {")[..], Vec::<SseLine>::new());
+        assert_eq!(p.feed("data:   \"a\": 1")[..], Vec::<SseLine>::new());
+        assert_eq!(p.feed("data: }")[..], Vec::<SseLine>::new());
+        assert!(matches!(p.feed("")[..], [SseLine::Json(ref v)] if v["a"] == 1));
+    }
+
+    #[test]
+    fn malformed_block_reports_once_without_poisoning_later_frames() {
+        let mut p = SseFrameParser::new();
+        assert_eq!(p.feed("data: {not json")[..], Vec::<SseLine>::new());
+        assert!(matches!(p.feed("")[..], [SseLine::Malformed(ref s)] if s.contains("{not json")));
+        // The next well-formed event still decodes cleanly.
+        assert_eq!(p.feed("data: {\"ok\": true}")[..], Vec::<SseLine>::new());
+        assert!(matches!(p.feed("")[..], [SseLine::Json(ref v)] if v["ok"] == true));
+    }
+
+    #[test]
+    fn done_flushes_buffered_block_first() {
+        let mut p = SseFrameParser::new();
+        assert_eq!(p.feed("data: {\"a\":1}")[..], Vec::<SseLine>::new());
         assert!(matches!(
-            parse_sse_line("data: {not json"),
-            SseLine::Malformed(_)
+            p.feed("data: [DONE]")[..],
+            [SseLine::Json(_), SseLine::Done]
         ));
+    }
+
+    #[test]
+    fn empty_data_line_joins_block_as_empty_line() {
+        let mut p = SseFrameParser::new();
+        assert_eq!(p.feed("data:")[..], Vec::<SseLine>::new());
+        // A blank `data:` line plus a payload line still yields valid JSON.
+        assert_eq!(p.feed("data: {}")[..], Vec::<SseLine>::new());
+        assert!(matches!(p.feed("")[..], [SseLine::Json(ref v)] if *v == serde_json::json!({})));
+    }
+
+    #[test]
+    fn stream_flush_dispatches_trailing_block() {
+        let mut p = SseFrameParser::new();
+        assert_eq!(p.feed("data: {\"a\":2}")[..], Vec::<SseLine>::new());
+        assert!(matches!(p.flush()[..], [SseLine::Json(ref v)] if v["a"] == 2));
+        assert!(p.flush()[..].is_empty());
     }
 }

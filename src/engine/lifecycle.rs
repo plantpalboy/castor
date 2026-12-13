@@ -14,21 +14,21 @@
 //! the loopback canary confirmed unresponsive after a port-owner kill) before
 //! the ownership record is cleared.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Mutex as SyncMutex, OnceLock};
-use std::time::Instant;
 #[cfg(test)]
 use std::sync::Arc;
+use std::sync::{Mutex as SyncMutex, OnceLock};
 use std::time::Duration;
+use std::time::Instant;
 
 use serde_json::Value;
 use thiserror::Error;
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
-use super::backend::{EngineProfile, api_url};
+use super::backend::EngineProfile;
 use crate::config::Config;
 use crate::state::{AcquireResult, Locks, StateDir, WedgeCounter};
 
@@ -97,10 +97,7 @@ fn health_memo_mark(key: (String, String)) {
 /// Drop one key's memo stamp: a failed or stopped probe for that endpoint/
 /// model pair must re-probe next time, while stamps for other pairs survive.
 fn health_memo_drop(key: &(String, String)) {
-    health_memo()
-        .lock()
-        .expect("health memo lock")
-        .remove(key);
+    health_memo().lock().expect("health memo lock").remove(key);
 }
 
 #[cfg(test)]
@@ -319,27 +316,13 @@ impl EngineLifecycle {
         false
     }
 
-    /// The models endpoint for the canary. Returns `None` when the
-    /// configured `base_url` is invalid or unset — the caller must treat that
-    /// as "no model confirmed" instead of silently probing the loopback port,
-    /// which would answer for a *different* engine than the configured one.
+    /// The models endpoint for the canary: the configured `base_url` when
+    /// set, else the loopback engine port. `None` when neither resolves —
+    /// the caller must treat that as "no model confirmed" instead of
+    /// silently probing the loopback port, which would answer for a
+    /// *different* engine than the configured one.
     fn canary_models_url(&self) -> Option<String> {
-        // Resolve exactly like `readiness`/`engine_serves_model`: an unset or
-        // invalid `base_url` falls back to the configured loopback engine
-        // port. Port 0 (unset) means there is no endpoint to probe at all.
-        match api_url(&self.config, "models") {
-            Ok(url) => Some(url),
-            Err(_) => {
-                if self.config.ports.engine == 0 {
-                    None
-                } else {
-                    Some(format!(
-                        "http://127.0.0.1:{}/v1/models",
-                        self.config.ports.engine
-                    ))
-                }
-            }
-        }
+        super::backend::models_url(&self.config)
     }
 
     /// The model id validated by the canary: the auto-bound model when
@@ -454,7 +437,10 @@ impl EngineLifecycle {
     /// this `(model, base_url)` key short-circuits the probe; otherwise the
     /// full probe runs and its outcome updates the stamp.
     async fn readiness_cached(&self) -> Result<(), LifecycleError> {
-        let key = health_memo_key(self.config.model.as_deref(), self.config.base_url.as_deref());
+        let key = health_memo_key(
+            self.config.model.as_deref(),
+            self.config.base_url.as_deref(),
+        );
         if health_memo_fresh(&key) {
             return Ok(());
         }
@@ -858,10 +844,10 @@ impl EngineLifecycle {
 
     /// When the recorded pid is already dead but the loopback canary still
     /// answers, terminate the process owning the engine port (Windows: the
-    /// `netstat`-discovered pid tree). Removes the pid record only once the
-    /// port stops answering. The `recorded_pid` argument guards against
-    /// recycled-pid squatters: the discovered owner must differ from both the
-    /// recorded pid and this process.
+    /// pid discovered via the TCP connection table). Removes the pid record
+    /// only once the port stops answering. The `recorded_pid` argument guards
+    /// against recycled-pid squatters: the discovered owner must differ from
+    /// both the recorded pid and this process.
     #[cfg(windows)]
     async fn kill_port_owner(&self, recorded_pid: u32) -> Result<(), LifecycleError> {
         let port = self.config.ports.engine;
@@ -871,49 +857,29 @@ impl EngineLifecycle {
                     .into(),
             ));
         }
-        let out = tokio::process::Command::new("netstat")
-            .args(["-ano", "-p", "TCP"])
-            .output()
-            .await
-            .map_err(|e| LifecycleError::Stop(format!("netstat failed: {e}")))?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        let suffix = format!(":{port}");
-        let mut owner_pid: Option<u32> = None;
-        for line in text.lines() {
-            let cols: Vec<&str> = line.split_whitespace().collect();
-            if cols.len() < 5 {
-                continue;
-            }
-            let local = cols[1];
-            let state = cols[cols.len() - 2];
-            let pid_col = cols[cols.len() - 1];
-            if !local.ends_with(&suffix) || !state.eq_ignore_ascii_case("LISTENING") {
-                continue;
-            }
-            if let Ok(p) = pid_col.parse::<u32>()
-                && p != std::process::id()
-                && p != recorded_pid
-            {
-                owner_pid = Some(p);
-                break;
-            }
-        }
-        let Some(pid) = owner_pid else {
+        let pids = windows::tcp_listener_pids(port);
+        let killable: Vec<u32> = pids
+            .into_iter()
+            .filter(|p| *p != std::process::id() && *p != recorded_pid)
+            .collect();
+        if killable.is_empty() {
             return Err(LifecycleError::Stop(format!(
-                "engine still healthy on port {port} but no owning pid was found"
+                "engine still healthy on port {port} but its owning pid(s) are this process or the recorded pid; refusing to signal them"
             )));
         };
         // Capture the child's stdout: when `stop` runs inside the MCP server,
         // this process's stdout is the JSON-RPC pipe and an inheriting child
         // (`taskkill` prints "SUCCESS: Sent termination signal…") would write
         // non-JSON bytes straight into it, breaking the client's parser.
-        let _ = tokio::process::Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
+        for pid in &killable {
+            let _ = tokio::process::Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
         let deadline = tokio::time::Instant::now() + STOP_VERIFY_TIMEOUT;
         while tokio::time::Instant::now() < deadline {
             if !self.canary().await {
@@ -923,7 +889,8 @@ impl EngineLifecycle {
             tokio::time::sleep(BOOT_POLL).await;
         }
         Err(LifecycleError::Stop(format!(
-            "port-owner pid {pid} still serving the engine on port {port} after kill"
+            "port-owner pid(s) {:?} still serving the engine on port {port} after kill",
+            killable
         )))
     }
 
@@ -1072,10 +1039,7 @@ pub fn foreign_command_hint(cmd: &str) -> Option<String> {
 /// unit-tested on Windows too (the only place the dialect check can run
 /// cross-platform).
 #[cfg(unix)]
-pub(crate) fn foreign_command_hint_with(
-    cmd: &str,
-    wsl_bridge: bool,
-) -> Option<String> {
+pub(crate) fn foreign_command_hint_with(cmd: &str, wsl_bridge: bool) -> Option<String> {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
         return None;
@@ -1086,14 +1050,25 @@ pub(crate) fn foreign_command_hint_with(
     if wsl_bridge {
         return None;
     }
-    let (first, rest) = match trimmed.split_once([' ', '\t']) {
-        Some(pair) => (pair.0, Some(pair.1)),
-        None => (trimmed, None),
+    let first = match trimmed.split_once([' ', '\t']) {
+        Some(pair) => pair.0,
+        None => trimmed,
     };
     let first_lower = first.to_ascii_lowercase();
-    let base = first_lower.rsplit(['/', '\\']).next().unwrap_or(&first_lower);
+    let base = first_lower
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(&first_lower);
     // Interpreter forms: `cmd`, `cmd.exe`, `powershell`, `pwsh`, ...
-    const WINDOWS_SHELLS: &[&str] = &["cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe", "windowspowershell"];
+    const WINDOWS_SHELLS: &[&str] = &[
+        "cmd",
+        "cmd.exe",
+        "powershell",
+        "powershell.exe",
+        "pwsh",
+        "pwsh.exe",
+        "windowspowershell",
+    ];
     if WINDOWS_SHELLS.contains(&base) {
         return Some(format!(
             "'{first}' is a Windows shell interpreter that does not exist on this host"
@@ -1123,7 +1098,6 @@ pub(crate) fn foreign_command_hint_with(
             "the command references a Windows UNC path that does not exist on this host".into(),
         );
     }
-    let _ = rest;
     None
 }
 
@@ -1134,18 +1108,126 @@ pub fn foreign_command_hint(_cmd: &str) -> Option<String> {
     None
 }
 
+/// Windows port-ownership lookup via `GetExtendedTcpTable`.
+#[cfg(windows)]
+mod windows {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCP_STATE_LISTEN, TCP_TABLE_OWNER_PID_ALL,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+    /// Pids owning a LISTEN socket of `port` (an engine can bind both the
+    /// IPv4 and the IPv6 wildcard simultaneously). Direct
+    /// `GetExtendedTcpTable` query: locale-proof and subprocess-free.
+    pub(super) fn tcp_listener_pids(port: u16) -> Vec<u32> {
+        let mut out = Vec::new();
+        for (family, stride) in [(AF_INET as u32, 64usize), (AF_INET6 as u32, 92usize)] {
+            // The first call reports the required buffer size; the second
+            // fills it.
+            let mut size: u32 = 0;
+            // SAFETY: a null table with a non-null size is the documented
+            // size-query form; the API only writes through the table pointer
+            // once it returns success, which a null pointer never does.
+            let required = unsafe {
+                GetExtendedTcpTable(
+                    std::ptr::null_mut(),
+                    &mut size,
+                    0,
+                    family,
+                    TCP_TABLE_OWNER_PID_ALL,
+                    0,
+                )
+            };
+            const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+            if required != ERROR_INSUFFICIENT_BUFFER || size == 0 {
+                continue;
+            }
+            let mut buf = vec![0u8; size as usize];
+            // SAFETY: `buf` has exactly the size the API just reported and
+            // is 4-byte aligned, matching the owner-pid table layout.
+            let rc = unsafe {
+                GetExtendedTcpTable(
+                    buf.as_mut_ptr().cast(),
+                    &mut size,
+                    0,
+                    family,
+                    TCP_TABLE_OWNER_PID_ALL,
+                    0,
+                )
+            };
+            if rc != 0 {
+                continue;
+            }
+            out.extend(listening_pids(&buf, stride, port));
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Parse one owner-pid table buffer: every row in state LISTEN whose
+    /// local port matches yields its owning pid. `stride` is the table's
+    /// row size in bytes; within a row the local address block comes first
+    /// (the port is its last two big-endian bytes), then the state byte.
+    fn listening_pids(buf: &[u8], stride: usize, port: u16) -> Vec<u32> {
+        let Some(num) = buf.first() else {
+            return Vec::new();
+        };
+        let rows = u32::from_ne_bytes([*num, 0, 0, 0]) as usize;
+        let header = 4usize;
+        // Layout constants shared by both owner-pid tables: the local
+        // address block ends at byte 16 (IPv4) / byte 20 (IPv6) of the row,
+        // the owning pid is the final 4 bytes, and the state byte follows
+        // the address block.
+        let (state_offset, addr_len) = if stride == 92 { (20, 20) } else { (12, 16) };
+        let pid_offset = stride - 4;
+        let mut pids = Vec::new();
+        for i in 0..rows {
+            let start = header + i * stride;
+            let Some(row) = buf.get(start..start + stride) else {
+                break;
+            };
+            if row[state_offset] != MIB_TCP_STATE_LISTEN as u8 {
+                continue;
+            }
+            let port_bytes: [u8; 2] = row[addr_len - 2..addr_len].try_into().unwrap_or([0; 2]);
+            let local_port = u16::from_be_bytes(port_bytes);
+            if local_port != port {
+                continue;
+            }
+            let pid_bytes: [u8; 4] = row[pid_offset..].try_into().unwrap_or([0; 4]);
+            let pid = u32::from_ne_bytes(pid_bytes);
+            if pid != 0 {
+                pids.push(pid);
+            }
+        }
+        pids
+    }
+}
+
 /// The last `n` lines of a file (for engine-log diagnostics).
+///
+/// Only the final 64 KiB is read: an engine log can grow to hundreds of
+/// megabytes, and the diagnostic tail never needs more than that.
 fn tail_of_log(path: &std::path::Path, n: usize) -> Option<String> {
-    let content = std::fs::read_to_string(path).ok()?;
-    let lines: VecDeque<&str> = content.lines().collect();
-    let tail: Vec<String> = lines
-        .iter()
-        .rev()
-        .take(n)
-        .rev()
-        .map(|s| s.to_string())
-        .collect();
-    Some(tail.join("\n"))
+    use std::io::{Read, Seek, SeekFrom};
+    const TAIL_WINDOW: u64 = 64 * 1024;
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(TAIL_WINDOW);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::with_capacity((len - start) as usize);
+    file.read_to_end(&mut bytes).ok()?;
+    // When the window starts mid-line, drop the partial first line.
+    if start > 0
+        && let Some(nl) = bytes.iter().position(|b| *b == b'\n')
+    {
+        bytes.drain(..=nl);
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let tail: Vec<&str> = text.lines().rev().take(n).collect();
+    Some(tail.into_iter().rev().collect::<Vec<_>>().join("\n"))
 }
 
 /// True when the served model list contains `model` as an id or alias
@@ -1172,9 +1254,8 @@ fn model_listed(models: &[Value], model: &str) -> bool {
 /// treated as "not confirmed" (`false`) — the health-evidence path uses this
 /// to decide whether a health-ok response can stand as readiness.
 async fn engine_serves_model(config: &Config, client: &reqwest::Client, model: &str) -> bool {
-    let models_url = match api_url(config, "models") {
-        Ok(url) => url,
-        Err(_) => format!("http://127.0.0.1:{}/v1/models", config.ports.engine),
+    let Some(models_url) = super::backend::models_url(config) else {
+        return false;
     };
     let mut request = client.get(&models_url);
     if let Some(key) = &config.api_key {
@@ -1217,16 +1298,33 @@ pub(crate) async fn readiness(config: &Config, client: &reqwest::Client) -> Resu
     let health_urls = super::backend::health_candidates(config);
     let mut health_evidence: Option<String> = None;
     let mut first_evidence: Option<String> = None;
-    for url in health_urls {
-        let mut request = client.get(&url);
-        if let Some(key) = &config.api_key {
-            request = request.bearer_auth(key);
+    // Every candidate is probed concurrently; evidence keeps candidate order
+    // so the error message stays deterministic regardless of probe completion.
+    let results = futures_util::future::join_all(health_urls.iter().map(|url| {
+        let client = client.clone();
+        let url = url.clone();
+        let config = config.clone();
+        async move {
+            let mut request = client.get(&url);
+            if let Some(key) = &config.api_key {
+                request = request.bearer_auth(key);
+            }
+            match request.send().await {
+                Ok(response) => {
+                    let status = response.status();
+                    let body = response.text().await.unwrap_or_default();
+                    (url, Some(status), body)
+                }
+                Err(e) => (url, None, format!("request failed: {e}")),
+            }
         }
-        match request.send().await {
-            Ok(response) => {
-                let status = response.status();
-                let body = response.text().await.unwrap_or_default();
-                let shown = body.trim();
+    }))
+    .await;
+
+    for (url, status, body) in results {
+        let shown = body.trim();
+        match status {
+            Some(status) => {
                 let detail = if shown.is_empty() {
                     format!("health {status} from {url}")
                 } else {
@@ -1262,24 +1360,25 @@ pub(crate) async fn readiness(config: &Config, client: &reqwest::Client) -> Resu
                     health_evidence = Some(detail);
                 }
             }
-            Err(e) => {
-                let detail = format!("health request to {url} failed: {e}");
+            None => {
+                let detail = format!("health request to {url} failed: {shown}");
                 if first_evidence.is_none() {
-                    first_evidence = Some(detail.clone());
+                    first_evidence = Some(detail);
                 }
             }
         }
     }
-    if health_evidence.is_none() {
-        health_evidence = first_evidence;
-    }
 
     // Models path: 200 with a model list that satisfies model binding.
-    // Resolve the models URL from the configured base URL, falling back to the
-    // loopback default engine port when no base URL is pinned.
-    let models_url = match api_url(config, "models") {
-        Ok(url) => url,
-        Err(_) => format!("http://127.0.0.1:{}/v1/models", config.ports.engine),
+    // Resolve the models URL from the configured base URL, falling back to
+    // the loopback default engine port only when no base URL is pinned.
+    let Some(models_url) = super::backend::models_url(config) else {
+        return Err(format!(
+            "no engine endpoint to probe: set base_url or ports.engine{}",
+            health_evidence
+                .map(|h| format!("; health: {h}"))
+                .unwrap_or_default()
+        ));
     };
     let url = &models_url;
     let mut request = client.get(url);
@@ -1445,11 +1544,11 @@ mod tests {
             launch_command: launch.map(String::from),
             stop_command: stop.map(String::from),
             launch_command_windows: None,
-                        launch_command_linux: None,
-                        launch_command_macos: None,
-                        stop_command_windows: None,
-                        stop_command_linux: None,
-                        stop_command_macos: None,
+            launch_command_linux: None,
+            launch_command_macos: None,
+            stop_command_windows: None,
+            stop_command_linux: None,
+            stop_command_macos: None,
             max_context: None,
             ports: Ports {
                 engine: 0,
@@ -1697,10 +1796,7 @@ mod tests {
         cfg.base_url = Some(format!("{base}/v1"));
         let lc = EngineLifecycle::new(&cfg, &state);
         assert!(lc.ensure_running().await.is_ok());
-        health_memo()
-            .lock()
-            .unwrap()
-            .retain(|_, _| false);
+        health_memo().lock().unwrap().retain(|_, _| false);
         // The stamp is gone but the memo key remains covered: a fresh mark
         // lets the second call succeed with zero probes.
         health_memo_mark((String::new(), format!("{base}/v1")));
@@ -1722,11 +1818,7 @@ mod tests {
         assert!(lc.canary().await);
         // `stop()` must drop the stamp even though it cannot kill the mock.
         assert!(lc.stop().await.is_err());
-        let stamped = health_memo()
-            .lock()
-            .unwrap()
-            .values()
-            .count();
+        let stamped = health_memo().lock().unwrap().values().count();
         assert_eq!(stamped, 0, "stop() must invalidate the health memo");
     }
 
@@ -1743,10 +1835,7 @@ mod tests {
         cfg.ports.engine = port;
         let lc = EngineLifecycle::new(&cfg, &state);
         assert!(!lc.canary().await);
-        health_memo()
-            .lock()
-            .unwrap()
-            .retain(|_, _| false);
+        health_memo().lock().unwrap().retain(|_, _| false);
         assert!(health_memo().lock().unwrap().is_empty());
     }
 
@@ -1801,7 +1890,10 @@ mod tests {
         let expired = Instant::now()
             .checked_sub(HEALTH_MEMO_TTL + Duration::from_secs(1))
             .expect("TTL offset must precede process start");
-        health_memo().lock().unwrap().insert(dead_key.clone(), expired);
+        health_memo()
+            .lock()
+            .unwrap()
+            .insert(dead_key.clone(), expired);
 
         let ok = EngineLifecycle::new(&dead_cfg, &state).canary().await;
         assert!(!ok);
@@ -2020,9 +2112,7 @@ mod tests {
         let (state, _guard) = tmp_state();
         let app = Router::new().route(
             "/v1/models",
-            get(|| async {
-                Json(json!({"data": [json!({"id": "test-model"})]})).into_response()
-            }),
+            get(|| async { Json(json!({"data": [json!({"id": "test-model"})]})).into_response() }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2032,7 +2122,11 @@ mod tests {
         let port = addr.port();
 
         // `true` exits immediately with status 0 — the wrapper shape.
-        let wrapper = if cfg!(windows) { "cmd /c exit 0" } else { "true" };
+        let wrapper = if cfg!(windows) {
+            "cmd /c exit 0"
+        } else {
+            "true"
+        };
         let mut cfg = test_config(&state, Some(wrapper), None);
         cfg.ports.engine = port;
         let lc = EngineLifecycle::new(&cfg, &state).with_boot_timeout(Duration::from_secs(10));
@@ -2323,11 +2417,7 @@ mod tests {
             record["own_group"] = json!(true);
             record
         };
-        std::fs::write(
-            state.root().join("engine.pid"),
-            record.to_string(),
-        )
-        .unwrap();
+        std::fs::write(state.root().join("engine.pid"), record.to_string()).unwrap();
 
         let cfg = test_config(&state, None, None);
         let lc = EngineLifecycle::new(&cfg, &state);
@@ -2600,9 +2690,7 @@ mod tests {
             crate::engine::lifecycle::foreign_command_hint_with("launcher.exe --serve", false)
                 .is_some()
         );
-        assert!(
-            crate::engine::lifecycle::foreign_command_hint_with("script.BAT", false).is_some()
-        );
+        assert!(crate::engine::lifecycle::foreign_command_hint_with("script.BAT", false).is_some());
         assert!(
             crate::engine::lifecycle::foreign_command_hint_with("\\\\server\\share\\x.exe", false)
                 .is_some()
@@ -2630,9 +2718,7 @@ mod tests {
             )
             .is_none()
         );
-        assert!(
-            crate::engine::lifecycle::foreign_command_hint_with("", false).is_none()
-        );
+        assert!(crate::engine::lifecycle::foreign_command_hint_with("", false).is_none());
         // With a reachable WSL bridge the same commands are NOT foreign: the
         // interop layer executes them, so the dialect check stays silent.
         assert!(
@@ -2735,7 +2821,10 @@ mod tests {
             .map(std::ffi::OsString::from)
             .collect();
         assert_eq!(exe.file_name().unwrap().to_str(), Some("cmd.exe"));
-        assert!(args.windows(2).any(|w| w[0] == "/c" && w[1] == normalized.as_str()));
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "/c" && w[1] == normalized.as_str())
+        );
     }
 
     #[cfg(unix)]
@@ -2837,6 +2926,36 @@ mod tests {
         launch: Option<&str>,
         stop: Option<&str>,
     ) -> Config {
-        test_config(&crate::state::StateDir::new(dir.to_path_buf()), launch, stop)
+        test_config(
+            &crate::state::StateDir::new(dir.to_path_buf()),
+            launch,
+            stop,
+        )
+    }
+
+    /// The diagnostic log tail reads only the last lines: a huge prefix must
+    /// never be materialized, and a partial first line inside the read window
+    /// is dropped so the tail never starts mid-line.
+    #[test]
+    fn tail_of_log_returns_only_the_last_lines() {
+        let (state, _guard) = tmp_state();
+        let path = state.root().join("engine.log");
+        let mut body = String::new();
+        // A bulky prefix far beyond the 64 KiB read window.
+        for i in 0..20_000 {
+            body.push_str(&format!("prefix line {i} with some filler padding\n"));
+        }
+        body.push_str("tail-a\ntail-b\ntail-c\n");
+        std::fs::write(&path, body).unwrap();
+        let tail = tail_of_log(&path, 3).expect("tail reads");
+        assert_eq!(tail, "tail-a\ntail-b\ntail-c");
+
+        // Fewer lines than requested: everything available is returned.
+        let small = state.root().join("small.log");
+        std::fs::write(&small, "one\ntwo\n").unwrap();
+        assert_eq!(tail_of_log(&small, 50).as_deref(), Some("one\ntwo"));
+
+        // A missing file yields `None`, never a panic.
+        assert!(tail_of_log(&state.root().join("missing.log"), 5).is_none());
     }
 }

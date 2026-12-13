@@ -1,7 +1,7 @@
 //! OpenAI-compatible chat client: streaming SSE and non-streaming.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
@@ -9,6 +9,21 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::config::Config;
+
+/// Per-request completion and reasoning-budget overrides passed to
+/// [`EngineClient::chat_with_options`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChatOptions {
+    /// Explicit `max_tokens` ceiling serialized on `/chat/completions` when `Some(n)` (`n > 0`).
+    pub max_tokens: Option<u32>,
+    /// Mid-stream reasoning-token cutoff (`Some(0)` disables; `None` uses the client's configured budget).
+    pub max_turn_reasoning_tokens: Option<u32>,
+    /// Per-chunk idle ceiling for the SSE stream: the turn fails when a
+    /// single chunk is slower than this. `None` uses
+    /// [`DEFAULT_STREAM_CHUNK_IDLE_TIMEOUT`]; `Some(zero)` disables the
+    /// ceiling entirely.
+    pub stream_chunk_idle_timeout: Option<Duration>,
+}
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -38,16 +53,9 @@ pub enum EngineError {
     TraceExhausted,
     #[error("turn reasoning budget exceeded ({tokens} > {limit} tokens)")]
     ReasoningBudgetExceeded { tokens: u64, limit: u32 },
-}
-
-/// Per-request completion and reasoning-budget overrides passed to
-/// [`EngineClient::chat_with_options`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ChatOptions {
-    /// Explicit `max_tokens` ceiling serialized on `/chat/completions` when `Some(n)` (`n > 0`).
-    pub max_tokens: Option<u32>,
-    /// Mid-stream reasoning-token cutoff (`Some(0)` disables; `None` uses the client's configured budget).
-    pub max_turn_reasoning_tokens: Option<u32>,
+    /// The SSE stream produced no chunk within the per-chunk idle ceiling.
+    #[error("stream stalled: no chunk within {}s", .timeout.as_secs())]
+    StreamStalled { timeout: Duration },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -125,34 +133,80 @@ pub struct ToolCall {
     pub arguments: String,
 }
 
-///// Base URLs whose engine answered 404/405/501 to the Anthropic-style
-/// `POST /messages/count_tokens` probe. Engines without the endpoint are
-/// memoized here (same pattern as `SEPPIA_UNSUPPORTED_BASE_URLS`) so each
-/// `base_url` pays exactly one wasted 404 round-trip per process, then
-/// straight to `/tokenize`.
-static STRATA_UNSUPPORTED_BASE_URLS: LazyLock<std::sync::Mutex<BTreeSet<String>>> =
-    LazyLock::new(|| std::sync::Mutex::new(BTreeSet::new()));
+/// Default ceiling for the gap between two chunks of one SSE stream: a
+/// stalled engine cannot hang a turn forever, while a slow-but-alive stream
+/// (each chunk inside the window) keeps running.
+pub const DEFAULT_STREAM_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
-fn strata_base_key(base_url: &str) -> String {
-    base_url.trim_end_matches('/').to_string()
+/// Explicit request timeout for the OpenAI-style `{server_root}/tokenize`
+/// probe: the whole request (connect + body) must finish inside this window.
+const TOKENIZE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Explicit request timeout for the Anthropic-style
+/// `{base_url}/messages/count_tokens` probe.
+const COUNT_TOKENS_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Generic memo of base URLs that answered a definitive negative to one
+/// optional probe (404/405/501), so the probe runs at most once per process
+/// per base URL instead of every turn. Poison-tolerant: a poisoned lock still
+/// serves its recorded memos instead of panicking the turn.
+#[derive(Default)]
+struct UnsupportedMemo(Mutex<BTreeSet<String>>);
+
+impl UnsupportedMemo {
+    fn contains(&self, base_url: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(base_url)
+    }
+
+    fn insert(&self, base_url: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(base_url.to_string());
+    }
 }
 
-fn strata_unsupported(base_url: &str) -> bool {
-    STRATA_UNSUPPORTED_BASE_URLS
+/// Memoized engines that answered 404/405/501 to the Anthropic-style
+/// `POST /messages/count_tokens` probe.
+static STRATA_UNSUPPORTED_BASE_URLS: LazyLock<UnsupportedMemo> =
+    LazyLock::new(UnsupportedMemo::default);
+
+/// Memoized engines that answered 404/405/501 to the Seppia `GET /stats`
+/// probe.
+static SEPPIA_UNSUPPORTED_BASE_URLS: LazyLock<UnsupportedMemo> =
+    LazyLock::new(UnsupportedMemo::default);
+
+/// Short-lived memo of Seppia enrichment probe *failures* (timeout, broken
+/// connection, bad JSON): non-Seppia engines pay one probe per TTL window
+/// instead of one per turn, while a recovered engine is retried again after
+/// the window expires.
+static SEPPIA_PROBE_FAILURE_MEMO: LazyLock<Mutex<BTreeMap<String, Instant>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// TTL of the Seppia probe-failure memo.
+const SEPPIA_FAILURE_TTL: Duration = Duration::from_secs(30);
+
+fn seppia_failure_fresh(base: &str) -> bool {
+    SEPPIA_PROBE_FAILURE_MEMO
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .contains(&strata_base_key(base_url))
+        .get(base)
+        .is_some_and(|marked| marked.elapsed() < SEPPIA_FAILURE_TTL)
 }
 
-fn mark_strata_unsupported(base_url: &str) {
-    STRATA_UNSUPPORTED_BASE_URLS
+fn seppia_failure_mark(base: &str) {
+    SEPPIA_PROBE_FAILURE_MEMO
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .insert(strata_base_key(base_url));
+        .insert(base.to_string(), Instant::now());
 }
 
 /// Outcome of the Strata `/messages/count_tokens` probe.
-enum StrataCount {   /// Exact engine token count from `{"input_tokens": N}`.
+enum StrataCount {
+    /// Exact engine token count from `{"input_tokens": N}`.
     Exact(usize),
     /// Endpoint answered 404/405 — the engine has no Strata tokenizer.
     Unsupported,
@@ -455,11 +509,6 @@ pub struct EngineClient {
     api_key: Option<String>,
     max_turn_reasoning_tokens: u32,
     extra_body: Option<serde_json::Map<String, serde_json::Value>>,
-    /// Connect-phase timeout applied to every request. Loopback engines
-    /// (`127.0.0.1`/`localhost`/`::1`) get a short timeout so a dead port
-    /// fails fast instead of stalling on Windows TCP SYN retries; remote
-    /// engines get a generous one so a slow-but-alive engine still connects.
-    connect_timeout: Duration,
 }
 
 /// Whether `base_url` points at a loopback host (`127.0.0.1`, `localhost`,
@@ -467,13 +516,16 @@ pub struct EngineClient {
 fn is_loopback_base_url(base_url: &str) -> bool {
     let Some(host) = reqwest::Url::parse(base_url).ok().and_then(|u| {
         // `host_str()` keeps IPv6 brackets (`[::1]`); strip them for parsing.
-        u.host_str().map(|h| h.trim_start_matches('[').trim_end_matches(']').to_owned())
+        u.host_str()
+            .map(|h| h.trim_start_matches('[').trim_end_matches(']').to_owned())
     }) else {
         return false;
     };
     match host.as_str() {
         "127.0.0.1" | "localhost" | "::1" => true,
-        _ => host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()),
+        _ => host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback()),
     }
 }
 
@@ -522,7 +574,6 @@ impl EngineClient {
             api_key: cfg.api_key.clone(),
             max_turn_reasoning_tokens: cfg.max_turn_reasoning_tokens,
             extra_body: cfg.extra_body.clone(),
-            connect_timeout,
         })
     }
 
@@ -585,6 +636,12 @@ impl EngineClient {
         if let Some(effort) = reasoning_effort.filter(|e| !e.trim().is_empty()) {
             body["reasoning_effort"] = json!(effort.trim());
         }
+        // Per-chunk idle ceiling for the SSE stream; `Some(zero)` disables it.
+        let chunk_idle_timeout = match options.stream_chunk_idle_timeout {
+            Some(d) if d.is_zero() => None,
+            Some(d) => Some(d),
+            None => Some(DEFAULT_STREAM_CHUNK_IDLE_TIMEOUT),
+        };
         let mut req = self.http.post(&url).json(&body);
         if let Some(key) = &self.api_key {
             req = req.bearer_auth(key);
@@ -594,13 +651,10 @@ impl EngineClient {
         // response lifecycle, so a slow multi-chunk stream would be killed
         // mid-body with a decode error. The client-level `connect_timeout`
         // bounds only the connect phase; streaming has no total deadline.
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| EngineError::Connect {
-                url: url.clone(),
-                source: e,
-            })?;
+        let resp = req.send().await.map_err(|e| EngineError::Connect {
+            url: url.clone(),
+            source: e,
+        })?;
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
             let body = resp.text().await.unwrap_or_default();
@@ -610,9 +664,10 @@ impl EngineClient {
             .max_turn_reasoning_tokens
             .unwrap_or(self.max_turn_reasoning_tokens);
         if stream {
-            self.consume_stream(resp, t0, reasoning_limit).await
+            self.consume_stream(resp, t0, reasoning_limit, chunk_idle_timeout)
+                .await
         } else {
-            self.parse_non_stream(resp, t0).await
+            self.parse_non_stream(resp, t0, reasoning_limit).await
         }
     }
 
@@ -658,7 +713,7 @@ impl EngineClient {
     /// A 404/405/501 answer is memoized per `base_url` so later turns skip
     /// the probe entirely and go straight to `/tokenize`.
     async fn count_tokens_strata(&self, messages: &[Message], tools: &[ToolSchema]) -> StrataCount {
-        if strata_unsupported(&self.base_url) {
+        if STRATA_UNSUPPORTED_BASE_URLS.contains(&self.base_url) {
             return StrataCount::Unsupported;
         }
         let url = format!(
@@ -670,15 +725,16 @@ impl EngineClient {
         if let Some(key) = &self.api_key {
             req = req.bearer_auth(key);
         }
-        let resp = match req.timeout(self.connect_timeout).send().await {
+        let resp = match req.timeout(COUNT_TOKENS_REQUEST_TIMEOUT).send().await {
             Ok(r) => r,
             Err(e) => return StrataCount::Failed(EngineError::Connect { url, source: e }),
         };
         if matches!(resp.status().as_u16(), 404 | 405 | 501) {
-            mark_strata_unsupported(&self.base_url);
+            STRATA_UNSUPPORTED_BASE_URLS.insert(&self.base_url);
             return StrataCount::Unsupported;
         }
-        if !resp.status().is_success() { let status = resp.status().as_u16();
+        if !resp.status().is_success() {
+            let status = resp.status().as_u16();
             let body = resp.text().await.unwrap_or_default();
             return StrataCount::Failed(EngineError::Http { status, body });
         }
@@ -717,7 +773,7 @@ impl EngineClient {
         if let Some(key) = &self.api_key {
             req = req.bearer_auth(key);
         }
-        let resp = req.send().await.ok()?;
+        let resp = req.timeout(TOKENIZE_REQUEST_TIMEOUT).send().await.ok()?;
         if !resp.status().is_success() {
             return None;
         }
@@ -730,6 +786,7 @@ impl EngineClient {
         resp: reqwest::Response,
         t0: Instant,
         max_turn_reasoning_tokens: u32,
+        chunk_idle_timeout: Option<Duration>,
     ) -> Result<Completion, EngineError> {
         let mut stream = resp.bytes_stream();
         let mut buf: Vec<u8> = Vec::new();
@@ -737,6 +794,9 @@ impl EngineClient {
         // cursor instead of `drain`-ing (an O(n) memmove per line otherwise),
         // and the buffer is compacted only when the unconsumed tail is large.
         let mut cursor = 0usize;
+        // Pending SSE `data:` lines of the event in progress.
+        let mut sse_pending: Vec<u8> = Vec::new();
+        let mut sse_done = false;
         let mut content = String::new();
         let mut reasoning_content = String::new();
         let mut finish_reason: Option<String> = None;
@@ -753,162 +813,124 @@ impl EngineClient {
         // The completion's SSE `id` (`chatcmpl-...`): the key Seppia's
         // `GET /v1/logs` uses to attribute an exact timing record.
         let mut response_id: Option<String> = None;
-        let mut detector = crate::engine::sanitize::RepetitionDetector::new();
+        // Separate repetition detectors per stream kind: reasoning, content,
+        // and tool-call arguments are distinct byte spaces, and one shared
+        // window could synthesize cross-stream false periodicity when their
+        // texts interleave.
+        let mut reasoning_detector = crate::engine::sanitize::RepetitionDetector::new();
+        let mut content_detector = crate::engine::sanitize::RepetitionDetector::new();
+        let mut tool_args_detector = crate::engine::sanitize::RepetitionDetector::new();
 
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| EngineError::Sse(e.to_string()))?;
+        // Per-chunk idle ceiling: a stalled stream cannot hang the turn, while
+        // a slow-but-alive stream (every chunk inside the window) runs cleanly.
+        let idle_timeout = chunk_idle_timeout;
+
+        loop {
+            let next = stream.next();
+            let chunk = match idle_timeout {
+                Some(timeout) => match tokio::time::timeout(timeout, next).await {
+                    Ok(res) => res,
+                    Err(_elapsed) => {
+                        return Err(EngineError::StreamStalled { timeout });
+                    }
+                },
+                None => next.await,
+            };
+            let chunk = match chunk {
+                Some(chunk) => chunk.map_err(|e| EngineError::Sse(e.to_string()))?,
+                None => break,
+            };
             buf.extend_from_slice(&chunk);
             while let Some(rel) = buf[cursor..].iter().position(|b| *b == b'\n') {
                 let pos = cursor + rel;
-                let line = String::from_utf8_lossy(&buf[cursor..=pos]).into_owned();
-                cursor = pos + 1;
-                let frame = match crate::engine::sanitize::parse_sse_line(&line) {
-                    crate::engine::sanitize::SseLine::Ignore => continue,
-                    crate::engine::sanitize::SseLine::Done => {
-                        let rc = if reasoning_content.trim().is_empty() {
-                            None
-                        } else {
-                            Some(reasoning_content)
-                        };
-                        enrich_engine_timing_seppia(
-                            self,
-                            &mut engine_timing,
-                            response_id.as_deref(),
-                            prompt_tokens,
-                            completion_tokens,
-                        )
-                        .await;
-                        return Ok(assemble(
-                            &content,
-                            rc,
-                            tool_calls,
-                            finish_reason,
-                            ttft,
-                            prompt_tokens,
-                            cached_tokens,
-                            completion_tokens,
-                            reasoning_tokens,
-                            engine_timing.clone(),
-                            t0,
-                        ));
-                    }
-                    crate::engine::sanitize::SseLine::Malformed(e) => {
-                        return Err(EngineError::Sse(e));
-                    }
-                    crate::engine::sanitize::SseLine::Json(frame) => frame,
-                };
-                if let Some(error) = frame.get("error") {
-                    return Err(EngineError::Sse(format!("upstream error: {error}")));
-                }
-                if response_id.is_none()
-                    && let Some(id) = frame.get("id").and_then(Value::as_str)
-                {
-                    response_id = Some(id.to_string());
-                }
-                if let Some(timing) = extract_engine_timing(&frame) {
-                    engine_timing = timing;
-                }
-                if let Some(usage) = frame.get("usage") {
-                    let parsed = parse_usage_tokens(usage);
-                    if let Some(c) = parsed.completion_tokens {
-                        completion_tokens = Some(c);
-                    }
-                    if let Some(p) = parsed.prompt_tokens {
-                        prompt_tokens = Some(p);
-                    }
-                    if let Some(r) = parsed.reasoning_tokens {
-                        reasoning_tokens = Some(r);
-                    }
-                    if let Some(k) = parsed.cached_tokens {
-                        cached_tokens = Some(k);
-                    }
-                    check_reasoning_budget(reasoning_tokens, max_turn_reasoning_tokens)?;
-                }
-                for choice in frame
-                    .get("choices")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                {
-                    if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
-                        finish_reason = Some(fr.to_string());
-                    }
-                    let Some(delta) = choice.get("delta").or_else(|| choice.get("message")) else {
-                        continue;
+                // Only the terminating newline is CRLF; interior `\r` bytes
+                // belong to the payload and must survive verbatim.
+                let end = pos
+                    + if buf.get(pos + 1) == Some(&b'\r') {
+                        1
+                    } else {
+                        0
                     };
-                    if let Some(r) = delta
-                        .get("reasoning_content")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| {
-                            delta
-                                .get("reasoning")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty())
-                        })
-                    {
-                        if ttft.is_none() {
-                            ttft = Some(t0.elapsed());
-                        }
-                        if let Some(rep) = detector.feed(r) {
-                            return Err(repetition_loop_err(rep));
-                        }
-                        reasoning_content.push_str(r);
-                        check_reasoning_budget(reasoning_tokens, max_turn_reasoning_tokens)?;
+                // UTF-8 decode directly instead of an unconditional
+                // lossy-conversion + owned allocation per line.
+                let line = match std::str::from_utf8(&buf[cursor..end]) {
+                    Ok(s) => s.to_string(),
+                    Err(_) => String::from_utf8_lossy(&buf[cursor..end]).into_owned(),
+                };
+                cursor = end + 1;
+                if line.is_empty() {
+                    // Blank line: the SSE event boundary.
+                    if !sse_pending.is_empty() {
+                        let payload = String::from_utf8_lossy(&sse_pending).into_owned();
+                        sse_pending.clear();
+                        self.dispatch_sse_payload(
+                            &payload,
+                            &mut engine_timing,
+                            &mut response_id,
+                            &mut prompt_tokens,
+                            &mut cached_tokens,
+                            &mut completion_tokens,
+                            &mut reasoning_tokens,
+                            &mut tool_calls,
+                            &mut last_tool_call_index,
+                            &mut finish_reason,
+                            &mut ttft,
+                            t0,
+                            max_turn_reasoning_tokens,
+                            &mut reasoning_content,
+                            &mut content,
+                            &mut reasoning_detector,
+                            &mut content_detector,
+                            &mut tool_args_detector,
+                        )
+                        .await?;
                     }
-                    if let Some(c) = delta
-                        .get("content")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        if ttft.is_none() {
-                            ttft = Some(t0.elapsed());
-                        }
-                        if let Some(rep) = detector.feed(c) {
-                            return Err(repetition_loop_err(rep));
-                        }
-                        content.push_str(c);
-                    }
-                    if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
-                        for tc in tcs {
-                            // Providers that omit `index` on streamed
-                            // tool-call deltas (Ollama, Magnitude, older
-                            // llama.cpp) fall back to the last-seen index (or
-                            // slot 0 before any index was seen) instead of
-                            // having the delta silently dropped.
-                            let idx = match tc.get("index").and_then(Value::as_u64) {
-                                Some(i) => {
-                                    last_tool_call_index = Some(i as usize);
-                                    i as usize
-                                }
-                                None => last_tool_call_index.unwrap_or(0),
-                            };
-                            if ttft.is_none() {
-                                ttft = Some(t0.elapsed());
-                            }
-                            let slot = tool_calls.entry(idx).or_default();
-                            if let Some(id) = tc.get("id").and_then(Value::as_str) {
-                                slot.id = id.to_string();
-                            }
-                            let fn_ = tc.get("function");
-                            if let Some(name) =
-                                fn_.and_then(|f| f.get("name")).and_then(Value::as_str)
-                            {
-                                slot.name = name.to_string();
-                            }
-                            if let Some(args) = fn_
-                                .and_then(|f| f.get("arguments"))
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty())
-                            {
-                                if let Some(rep) = detector.feed(args) {
-                                    return Err(repetition_loop_err(rep));
-                                }
-                                slot.arguments.push_str(args);
-                            }
-                        }
-                    }
+                    continue;
                 }
+                let Some(rest) = line.strip_prefix("data:") else {
+                    // A non-`data:` line (comment, event name) ends any
+                    // in-progress event without contributing a payload line.
+                    if !sse_pending.is_empty() {
+                        let payload = String::from_utf8_lossy(&sse_pending).into_owned();
+                        sse_pending.clear();
+                        self.dispatch_sse_payload(
+                            &payload,
+                            &mut engine_timing,
+                            &mut response_id,
+                            &mut prompt_tokens,
+                            &mut cached_tokens,
+                            &mut completion_tokens,
+                            &mut reasoning_tokens,
+                            &mut tool_calls,
+                            &mut last_tool_call_index,
+                            &mut finish_reason,
+                            &mut ttft,
+                            t0,
+                            max_turn_reasoning_tokens,
+                            &mut reasoning_content,
+                            &mut content,
+                            &mut reasoning_detector,
+                            &mut content_detector,
+                            &mut tool_args_detector,
+                        )
+                        .await?;
+                    }
+                    continue;
+                };
+                let payload = rest.trim_start();
+                if payload == "[DONE]" {
+                    sse_done = true;
+                    break;
+                }
+                if !payload.is_empty() {
+                    if !sse_pending.is_empty() {
+                        sse_pending.push(b'\n');
+                    }
+                    sse_pending.extend_from_slice(payload.as_bytes());
+                }
+            }
+            if sse_done {
+                break;
             }
             // Compact: drop the consumed prefix when the unconsumed partial
             // line has grown large or everything has been consumed, keeping
@@ -925,12 +947,44 @@ impl EngineClient {
                     "incomplete SSE line exceeds the {MAX_SSE_LINE_BYTES}-byte cap (no newline received)"
                 )));
             }
+            if sse_pending.len() > MAX_SSE_LINE_BYTES {
+                return Err(EngineError::Sse(format!(
+                    "incomplete SSE event exceeds the {MAX_SSE_LINE_BYTES}-byte cap (no event boundary received)"
+                )));
+            }
+        }
+        // A buffered multi-line event without a trailing boundary still
+        // carries its payload: dispatch it before terminating.
+        if !sse_pending.is_empty() {
+            let payload = String::from_utf8_lossy(&sse_pending).into_owned();
+            sse_pending.clear();
+            self.dispatch_sse_payload(
+                &payload,
+                &mut engine_timing,
+                &mut response_id,
+                &mut prompt_tokens,
+                &mut cached_tokens,
+                &mut completion_tokens,
+                &mut reasoning_tokens,
+                &mut tool_calls,
+                &mut last_tool_call_index,
+                &mut finish_reason,
+                &mut ttft,
+                t0,
+                max_turn_reasoning_tokens,
+                &mut reasoning_content,
+                &mut content,
+                &mut reasoning_detector,
+                &mut content_detector,
+                &mut tool_args_detector,
+            )
+            .await?;
         }
         // Clean HTTP EOF is the universal termination contract: accept it
         // once a chunk delivered `finish_reason`. A stream that EOFs before
         // emitting any finish signal is treated as a truncation error, the
         // same contract that engines honoring `data: [DONE]` rely on.
-        if finish_reason.is_none() {
+        if !sse_done && finish_reason.is_none() {
             return Err(EngineError::Sse(
                 "stream ended before any finish_reason".into(),
             ));
@@ -963,10 +1017,159 @@ impl EngineClient {
         ))
     }
 
+    /// Fold one decoded SSE event payload into the completion accumulators.
+    ///
+    /// A non-JSON payload is a protocol violation the engine can recover
+    /// from: it is logged and skipped, never fatal — collected content and
+    /// the rest of the stream survive. Hard failures (an explicit upstream
+    /// error frame, a runaway-repetition trip, a reasoning-budget breach)
+    /// still abort the completion.
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_sse_payload(
+        &self,
+        payload: &str,
+        engine_timing: &mut EngineTiming,
+        response_id: &mut Option<String>,
+        prompt_tokens: &mut Option<u64>,
+        cached_tokens: &mut Option<u64>,
+        completion_tokens: &mut Option<u64>,
+        reasoning_tokens: &mut Option<u64>,
+        tool_calls: &mut BTreeMap<usize, ToolCall>,
+        last_tool_call_index: &mut Option<usize>,
+        finish_reason: &mut Option<String>,
+        ttft: &mut Option<std::time::Duration>,
+        t0: Instant,
+        max_turn_reasoning_tokens: u32,
+        reasoning_content: &mut String,
+        content: &mut String,
+        reasoning_detector: &mut crate::engine::sanitize::RepetitionDetector,
+        content_detector: &mut crate::engine::sanitize::RepetitionDetector,
+        tool_args_detector: &mut crate::engine::sanitize::RepetitionDetector,
+    ) -> Result<(), EngineError> {
+        let frame: Value = match serde_json::from_str(payload) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(error = %e, "skipping malformed non-JSON SSE data frame");
+                return Ok(());
+            }
+        };
+        if let Some(error) = frame.get("error") {
+            return Err(EngineError::Sse(format!("upstream error: {error}")));
+        }
+        if response_id.is_none()
+            && let Some(id) = frame.get("id").and_then(Value::as_str)
+        {
+            *response_id = Some(id.to_string());
+        }
+        if let Some(timing) = extract_engine_timing(&frame) {
+            *engine_timing = timing;
+        }
+        if let Some(usage) = frame.get("usage") {
+            let parsed = parse_usage_tokens(usage);
+            if let Some(c) = parsed.completion_tokens {
+                *completion_tokens = Some(c);
+            }
+            if let Some(p) = parsed.prompt_tokens {
+                *prompt_tokens = Some(p);
+            }
+            if let Some(r) = parsed.reasoning_tokens {
+                *reasoning_tokens = Some(r);
+            }
+            if let Some(k) = parsed.cached_tokens {
+                *cached_tokens = Some(k);
+            }
+            check_reasoning_budget(*reasoning_tokens, max_turn_reasoning_tokens)?;
+        }
+        for choice in frame
+            .get("choices")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
+                *finish_reason = Some(fr.to_string());
+            }
+            let Some(delta) = choice.get("delta").or_else(|| choice.get("message")) else {
+                continue;
+            };
+            if let Some(r) = delta
+                .get("reasoning_content")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    delta
+                        .get("reasoning")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                })
+            {
+                if ttft.is_none() {
+                    *ttft = Some(t0.elapsed());
+                }
+                if let Some(rep) = reasoning_detector.feed(r) {
+                    return Err(repetition_loop_err(rep));
+                }
+                reasoning_content.push_str(r);
+                check_reasoning_budget(*reasoning_tokens, max_turn_reasoning_tokens)?;
+            }
+            if let Some(c) = delta
+                .get("content")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                if ttft.is_none() {
+                    *ttft = Some(t0.elapsed());
+                }
+                if let Some(rep) = content_detector.feed(c) {
+                    return Err(repetition_loop_err(rep));
+                }
+                content.push_str(c);
+            }
+            if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+                for tc in tcs {
+                    // Providers that omit `index` on streamed tool-call
+                    // deltas (Ollama, Magnitude, older llama.cpp) fall back
+                    // to the last-seen index (or slot 0 before any index was
+                    // seen) instead of having the delta silently dropped.
+                    let idx = match tc.get("index").and_then(Value::as_u64) {
+                        Some(i) => {
+                            *last_tool_call_index = Some(i as usize);
+                            i as usize
+                        }
+                        None => last_tool_call_index.unwrap_or(0),
+                    };
+                    if ttft.is_none() {
+                        *ttft = Some(t0.elapsed());
+                    }
+                    let slot = tool_calls.entry(idx).or_default();
+                    if let Some(id) = tc.get("id").and_then(Value::as_str) {
+                        slot.id = id.to_string();
+                    }
+                    let fn_ = tc.get("function");
+                    if let Some(name) = fn_.and_then(|f| f.get("name")).and_then(Value::as_str) {
+                        slot.name = name.to_string();
+                    }
+                    if let Some(args) = fn_
+                        .and_then(|f| f.get("arguments"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if let Some(rep) = tool_args_detector.feed(args) {
+                            return Err(repetition_loop_err(rep));
+                        }
+                        slot.arguments.push_str(args);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn parse_non_stream(
         &self,
         resp: reqwest::Response,
         t0: Instant,
+        max_turn_reasoning_tokens: u32,
     ) -> Result<Completion, EngineError> {
         let body: Value = resp
             .json()
@@ -1015,11 +1218,13 @@ impl EngineClient {
         let cached_tokens = parsed.cached_tokens;
         let completion_tokens = parsed.completion_tokens;
         let reasoning_tokens = parsed.reasoning_tokens;
-        let ttft = if content.is_empty() && tool_calls.is_empty() {
-            None
-        } else {
-            Some(t0.elapsed())
-        };
+        // The reasoning-budget gate applies to both paths: a non-streaming
+        // response over the budget fails exactly like a streamed one.
+        check_reasoning_budget(reasoning_tokens, max_turn_reasoning_tokens)?;
+        // No first-token observation exists on the non-streaming path: the
+        // whole body arrives at once, so `ttft` stays absent rather than
+        // being filled with wall clock that never measured a first token.
+        let ttft = None;
         let reasoning_content = msg
             .get("reasoning_content")
             .and_then(Value::as_str)
@@ -1084,10 +1289,7 @@ pub fn extract_engine_timing(v: &Value) -> Option<EngineTiming> {
         // cache reads, so a prefill rate stays computable instead of dropping
         // to "no engine timing".
         let usage_fresh = v.get("usage").and_then(Value::as_object).map(|u| {
-            let prompt = u
-                .get("prompt_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
+            let prompt = u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
             let cached_read = u
                 .get("prompt_tokens_details")
                 .and_then(|d| d.get("cached_tokens"))
@@ -1168,10 +1370,7 @@ pub fn extract_engine_timing(v: &Value) -> Option<EngineTiming> {
                 // prefill window; usage prompt tokens minus cache reads
                 // recover the evaluated count.
                 let usage_fresh = v.get("usage").and_then(Value::as_object).map(|u| {
-                    let prompt = u
-                        .get("prompt_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
+                    let prompt = u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
                     let cached_read = u
                         .get("prompt_tokens_details")
                         .and_then(|d| d.get("cached_tokens"))
@@ -1238,14 +1437,6 @@ pub fn parse_usage_tokens(usage: &Value) -> ParsedUsageTokens {
     }
 }
 
-/// Base URLs whose engine has answered 404/405/501 to the Seppia
-/// `GET /v1/stats` probe. Engines without the endpoint are memoized here so
-/// the probe runs at most once per process per `base_url`; every other
-/// engine keeps paying one probe per completion whose inline timing block is
-/// absent.
-static SEPPIA_UNSUPPORTED_BASE_URLS: LazyLock<std::sync::Mutex<BTreeSet<String>>> =
-    LazyLock::new(|| std::sync::Mutex::new(BTreeSet::new()));
-
 /// Timeout for the Seppia `/v1/stats` and `/v1/logs` enrichment probes.
 const SEPPIA_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
@@ -1287,14 +1478,8 @@ fn seppia_timing_from_value(v: &Value) -> Option<SeppiaTiming> {
 
 /// Probe `GET {base_url}/stats` for this completion's exact engine timing.
 async fn seppia_probe_stats(client: &EngineClient, response_id: Option<&str>) -> SeppiaEnrich {
-    let url = format!(
-        "{}/stats",
-        client.base_url.trim_end_matches('/')
-    );
-    let mut req = client
-        .http
-        .get(&url)
-        .timeout(SEPPIA_PROBE_TIMEOUT);
+    let url = format!("{}/stats", client.base_url.trim_end_matches('/'));
+    let mut req = client.http.get(&url).timeout(SEPPIA_PROBE_TIMEOUT);
     if let Some(key) = &client.api_key {
         req = req.bearer_auth(key);
     }
@@ -1331,14 +1516,8 @@ async fn seppia_probe_stats(client: &EngineClient, response_id: Option<&str>) ->
 /// unwrapped before the reverse scan. A plain-text surface is tolerated: a
 /// body that is not JSON is scanned line by line.
 async fn seppia_probe_logs(client: &EngineClient, response_id: &str) -> Option<SeppiaTiming> {
-    let url = format!(
-        "{}/logs",
-        client.base_url.trim_end_matches('/')
-    );
-    let mut req = client
-        .http
-        .get(&url)
-        .timeout(SEPPIA_PROBE_TIMEOUT);
+    let url = format!("{}/logs", client.base_url.trim_end_matches('/'));
+    let mut req = client.http.get(&url).timeout(SEPPIA_PROBE_TIMEOUT);
     if let Some(key) = &client.api_key {
         req = req.bearer_auth(key);
     }
@@ -1380,9 +1559,7 @@ fn seppia_timing_from_log_msg(msg: &str) -> Option<SeppiaTiming> {
     let field = |key: &str| -> Option<f64> {
         let start = msg.find(&format!("{key}="))? + key.len() + 1;
         let rest = &msg[start..];
-        let end = rest
-            .find([' ', ',', '\n', '\r'])
-            .unwrap_or(rest.len());
+        let end = rest.find([' ', ',', '\n', '\r']).unwrap_or(rest.len());
         rest[..end].trim().parse::<f64>().ok()
     };
     let uint_field = |key: &str| -> Option<u64> { field(key).map(|v| v.max(0.0) as u64) };
@@ -1452,7 +1629,7 @@ async fn enrich_engine_timing_seppia(
         return;
     }
     let base = client.base_url.trim_end_matches('/').to_string();
-    if SEPPIA_UNSUPPORTED_BASE_URLS.lock().unwrap().contains(&base) {
+    if SEPPIA_UNSUPPORTED_BASE_URLS.contains(&base) || seppia_failure_fresh(&base) {
         return;
     }
     // The fallback is a single fast probe: one attempt, no retry loop. When
@@ -1473,9 +1650,12 @@ async fn enrich_engine_timing_seppia(
             }
         }
         SeppiaEnrich::Unsupported => {
-            SEPPIA_UNSUPPORTED_BASE_URLS.lock().unwrap().insert(base);
+            SEPPIA_UNSUPPORTED_BASE_URLS.insert(&base);
         }
-        SeppiaEnrich::Failed => {}
+        // A failed probe is memoized for a short TTL so a non-Seppia engine
+        // never pays the probe timeout on every single turn, while an engine
+        // that recovers is retried again once the window expires.
+        SeppiaEnrich::Failed => seppia_failure_mark(&base),
     }
 }
 
@@ -1488,10 +1668,7 @@ fn repetition_loop_err(rep: crate::engine::sanitize::Repetition) -> EngineError 
     }
 }
 
-fn check_reasoning_budget(
-    reasoning_tokens: Option<u64>,
-    limit: u32,
-) -> Result<(), EngineError> {
+fn check_reasoning_budget(reasoning_tokens: Option<u64>, limit: u32) -> Result<(), EngineError> {
     if limit == 0 {
         return Ok(());
     }
@@ -1714,9 +1891,13 @@ fn assemble(
     // token count over the engine's decode window. Client wall clock never
     // becomes a rate figure; without engine decode timing the rate stays
     // unavailable rather than being approximated.
+    // Effective throughput is engine-measured only: the engine's decoded
+    // token count over the engine's decode window. `completion_tokens`
+    // includes reasoning tokens and is never a decode-rate numerator; a
+    // client wall-clock fallback would fabricate a rate the engine never
+    // measured.
     let tokens_per_sec = engine_timing
         .decode_tokens
-        .or(completion_tokens)
         .zip(engine_timing.decode_ms)
         .filter(|(_, ms)| *ms > 0.0)
         .map(|(n, ms)| n as f64 / (ms / 1000.0));
@@ -1759,11 +1940,11 @@ mod tests {
             launch_command: None,
             stop_command: None,
             launch_command_windows: None,
-                        launch_command_linux: None,
-                        launch_command_macos: None,
-                        stop_command_windows: None,
-                        stop_command_linux: None,
-                        stop_command_macos: None,
+            launch_command_linux: None,
+            launch_command_macos: None,
+            stop_command_windows: None,
+            stop_command_linux: None,
+            stop_command_macos: None,
             max_context: None,
             ports: Ports::default(),
             max_concurrent_tasks: 1,
@@ -1864,8 +2045,8 @@ mod tests {
     async fn endless_line_handler() -> axum::response::Response {
         let first = axum::body::Bytes::from("x".repeat(MAX_SSE_LINE_BYTES));
         let tail = stream::repeat(axum::body::Bytes::from_static(b"x")).map(Ok);
-        let body = futures_util::stream::once(async move { Ok::<_, std::io::Error>(first) })
-            .chain(tail);
+        let body =
+            futures_util::stream::once(async move { Ok::<_, std::io::Error>(first) }).chain(tail);
         Body::from_stream(body).into_response()
     }
 
@@ -2268,14 +2449,15 @@ mod tests {
                 r#"{"choices":[{"delta":{"content":"chunk-8"},"finish_reason":"stop"}]}"#,
                 "[DONE]",
             ];
-            let body = stream::iter(frames)
-                .then(|f| async move {
-                    let bytes = axum::body::Bytes::from(format!("data: {f}
+            let body = stream::iter(frames).then(|f| async move {
+                let bytes = axum::body::Bytes::from(format!(
+                    "data: {f}
 
-"));
-                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-                    Ok::<_, std::io::Error>(bytes)
-                });
+"
+                ));
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                Ok::<_, std::io::Error>(bytes)
+            });
             Body::from_stream(body).into_response()
         }
 
@@ -2283,7 +2465,10 @@ mod tests {
         let base = start(app).await;
         let client = EngineClient::from_config(&test_config(&base)).unwrap();
         let out = client.chat(&[msg()], &[], true, None).await.unwrap();
-        assert_eq!(out.content, "chunk-1 chunk-2 chunk-3 chunk-4 chunk-5 chunk-6 chunk-7 chunk-8");
+        assert_eq!(
+            out.content,
+            "chunk-1 chunk-2 chunk-3 chunk-4 chunk-5 chunk-6 chunk-7 chunk-8"
+        );
         assert_eq!(out.finish_reason.as_deref(), Some("stop"));
     }
 
@@ -2295,13 +2480,14 @@ mod tests {
             let words: Vec<String> = (0..40).map(|i| format!("w{i} ")).collect();
             let body = stream::iter(words)
                 .then(|w| async move {
-                    let frame = format!(
-                        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{w}\"}}}}]}}"
-                    );
+                    let frame =
+                        format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{w}\"}}}}]}}");
                     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-                    Ok::<_, std::io::Error>(axum::body::Bytes::from(format!("{frame}
+                    Ok::<_, std::io::Error>(axum::body::Bytes::from(format!(
+                        "{frame}
 
-")))
+"
+                    )))
                 })
                 .chain(stream::iter(vec![Ok::<_, std::io::Error>(
                     axum::body::Bytes::from_static(
@@ -2608,23 +2794,26 @@ data: [DONE]
     #[test]
     fn test_extract_fallback_numeric_and_boolean_string_params_not_coerced() {
         let raw = String::from_utf8(vec![
-    0x3C, 0x74, 0x6F, 0x6F, 0x6C, 0x5F, 0x63, 0x61, 0x6C, 0x6C, 0x3E, 0x0A, 0x3C, 0x66, 0x75, 0x6E,
-    0x63, 0x74, 0x69, 0x6F, 0x6E, 0x3D, 0x65, 0x64, 0x69, 0x74, 0x5F, 0x66, 0x69, 0x6C, 0x65, 0x3E,
-    0x0A, 0x3C, 0x70, 0x61, 0x72, 0x61, 0x6D, 0x65, 0x74, 0x65, 0x72, 0x3D, 0x70, 0x61, 0x74, 0x68,
-    0x3E, 0x34, 0x30, 0x34, 0x2E, 0x68, 0x74, 0x6D, 0x6C, 0x3C, 0x2F, 0x70, 0x61, 0x72, 0x61, 0x6D,
-    0x65, 0x74, 0x65, 0x72, 0x3E, 0x0A, 0x3C, 0x70, 0x61, 0x72, 0x61, 0x6D, 0x65, 0x74, 0x65, 0x72,
-    0x3D, 0x6F, 0x6C, 0x64, 0x5F, 0x73, 0x74, 0x72, 0x69, 0x6E, 0x67, 0x3E, 0x74, 0x72, 0x75, 0x65,
-    0x3C, 0x2F, 0x70, 0x61, 0x72, 0x61, 0x6D, 0x65, 0x74, 0x65, 0x72, 0x3E, 0x0A, 0x3C, 0x70, 0x61,
-    0x72, 0x61, 0x6D, 0x65, 0x74, 0x65, 0x72, 0x3D, 0x6E, 0x65, 0x77, 0x5F, 0x73, 0x74, 0x72, 0x69,
-    0x6E, 0x67, 0x3E, 0x31, 0x32, 0x33, 0x3C, 0x2F, 0x70, 0x61, 0x72, 0x61, 0x6D, 0x65, 0x74, 0x65,
-    0x72, 0x3E, 0x0A, 0x3C, 0x70, 0x61, 0x72, 0x61, 0x6D, 0x65, 0x74, 0x65, 0x72, 0x3D, 0x6F, 0x76,
-    0x65, 0x72, 0x77, 0x72, 0x69, 0x74, 0x65, 0x3E, 0x66, 0x61, 0x6C, 0x73, 0x65, 0x3C, 0x2F, 0x70,
-    0x61, 0x72, 0x61, 0x6D, 0x65, 0x74, 0x65, 0x72, 0x3E, 0x0A, 0x3C, 0x70, 0x61, 0x72, 0x61, 0x6D,
-    0x65, 0x74, 0x65, 0x72, 0x3D, 0x73, 0x74, 0x61, 0x72, 0x74, 0x5F, 0x6C, 0x69, 0x6E, 0x65, 0x3E,
-    0x34, 0x32, 0x3C, 0x2F, 0x70, 0x61, 0x72, 0x61, 0x6D, 0x65, 0x74, 0x65, 0x72, 0x3E, 0x0A, 0x3C,
-    0x2F, 0x66, 0x75, 0x6E, 0x63, 0x74, 0x69, 0x6F, 0x6E, 0x3E, 0x0A, 0x3C, 0x2F, 0x74, 0x6F, 0x6F,
-    0x6C, 0x5F, 0x63, 0x61, 0x6C, 0x6C, 0x3E,
-]).unwrap();
+            0x3C, 0x74, 0x6F, 0x6F, 0x6C, 0x5F, 0x63, 0x61, 0x6C, 0x6C, 0x3E, 0x0A, 0x3C, 0x66,
+            0x75, 0x6E, 0x63, 0x74, 0x69, 0x6F, 0x6E, 0x3D, 0x65, 0x64, 0x69, 0x74, 0x5F, 0x66,
+            0x69, 0x6C, 0x65, 0x3E, 0x0A, 0x3C, 0x70, 0x61, 0x72, 0x61, 0x6D, 0x65, 0x74, 0x65,
+            0x72, 0x3D, 0x70, 0x61, 0x74, 0x68, 0x3E, 0x34, 0x30, 0x34, 0x2E, 0x68, 0x74, 0x6D,
+            0x6C, 0x3C, 0x2F, 0x70, 0x61, 0x72, 0x61, 0x6D, 0x65, 0x74, 0x65, 0x72, 0x3E, 0x0A,
+            0x3C, 0x70, 0x61, 0x72, 0x61, 0x6D, 0x65, 0x74, 0x65, 0x72, 0x3D, 0x6F, 0x6C, 0x64,
+            0x5F, 0x73, 0x74, 0x72, 0x69, 0x6E, 0x67, 0x3E, 0x74, 0x72, 0x75, 0x65, 0x3C, 0x2F,
+            0x70, 0x61, 0x72, 0x61, 0x6D, 0x65, 0x74, 0x65, 0x72, 0x3E, 0x0A, 0x3C, 0x70, 0x61,
+            0x72, 0x61, 0x6D, 0x65, 0x74, 0x65, 0x72, 0x3D, 0x6E, 0x65, 0x77, 0x5F, 0x73, 0x74,
+            0x72, 0x69, 0x6E, 0x67, 0x3E, 0x31, 0x32, 0x33, 0x3C, 0x2F, 0x70, 0x61, 0x72, 0x61,
+            0x6D, 0x65, 0x74, 0x65, 0x72, 0x3E, 0x0A, 0x3C, 0x70, 0x61, 0x72, 0x61, 0x6D, 0x65,
+            0x74, 0x65, 0x72, 0x3D, 0x6F, 0x76, 0x65, 0x72, 0x77, 0x72, 0x69, 0x74, 0x65, 0x3E,
+            0x66, 0x61, 0x6C, 0x73, 0x65, 0x3C, 0x2F, 0x70, 0x61, 0x72, 0x61, 0x6D, 0x65, 0x74,
+            0x65, 0x72, 0x3E, 0x0A, 0x3C, 0x70, 0x61, 0x72, 0x61, 0x6D, 0x65, 0x74, 0x65, 0x72,
+            0x3D, 0x73, 0x74, 0x61, 0x72, 0x74, 0x5F, 0x6C, 0x69, 0x6E, 0x65, 0x3E, 0x34, 0x32,
+            0x3C, 0x2F, 0x70, 0x61, 0x72, 0x61, 0x6D, 0x65, 0x74, 0x65, 0x72, 0x3E, 0x0A, 0x3C,
+            0x2F, 0x66, 0x75, 0x6E, 0x63, 0x74, 0x69, 0x6F, 0x6E, 0x3E, 0x0A, 0x3C, 0x2F, 0x74,
+            0x6F, 0x6F, 0x6C, 0x5F, 0x63, 0x61, 0x6C, 0x6C, 0x3E,
+        ])
+        .unwrap();
         let (stripped, tcs) = extract_fallback_tool_calls(&raw);
         assert_eq!(stripped, "");
         assert_eq!(tcs.len(), 1);
@@ -2643,24 +2832,28 @@ data: [DONE]
     #[test]
     fn test_extract_fallback_ignores_hypothetical_tool_call_inside_think() {
         let raw = String::from_utf8(vec![
-    0x3C, 0x74, 0x68, 0x69, 0x6E, 0x6B, 0x3E, 0x0A, 0x53, 0x68, 0x6F, 0x75, 0x6C, 0x64, 0x20, 0x49,
-    0x20, 0x72, 0x75, 0x6E, 0x20, 0x3C, 0x74, 0x6F, 0x6F, 0x6C, 0x5F, 0x63, 0x61, 0x6C, 0x6C, 0x3E,
-    0x3C, 0x66, 0x75, 0x6E, 0x63, 0x74, 0x69, 0x6F, 0x6E, 0x3D, 0x62, 0x61, 0x73, 0x68, 0x3E, 0x3C,
-    0x70, 0x61, 0x72, 0x61, 0x6D, 0x65, 0x74, 0x65, 0x72, 0x3D, 0x63, 0x6F, 0x6D, 0x6D, 0x61, 0x6E,
-    0x64, 0x3E, 0x72, 0x6D, 0x20, 0x2D, 0x72, 0x66, 0x20, 0x2F, 0x3C, 0x2F, 0x70, 0x61, 0x72, 0x61,
-    0x6D, 0x65, 0x74, 0x65, 0x72, 0x3E, 0x3C, 0x2F, 0x66, 0x75, 0x6E, 0x63, 0x74, 0x69, 0x6F, 0x6E,
-    0x3E, 0x3C, 0x2F, 0x74, 0x6F, 0x6F, 0x6C, 0x5F, 0x63, 0x61, 0x6C, 0x6C, 0x3E, 0x3F, 0x20, 0x4E,
-    0x6F, 0x2C, 0x20, 0x74, 0x68, 0x61, 0x74, 0x20, 0x77, 0x6F, 0x75, 0x6C, 0x64, 0x20, 0x64, 0x65,
-    0x73, 0x74, 0x72, 0x6F, 0x79, 0x20, 0x65, 0x76, 0x65, 0x72, 0x79, 0x74, 0x68, 0x69, 0x6E, 0x67,
-    0x2E, 0x0A, 0x3C, 0x2F, 0x74, 0x68, 0x69, 0x6E, 0x6B, 0x3E, 0x0A, 0x49, 0x20, 0x77, 0x69, 0x6C,
-    0x6C, 0x20, 0x6C, 0x69, 0x73, 0x74, 0x20, 0x74, 0x68, 0x65, 0x20, 0x64, 0x69, 0x72, 0x65, 0x63,
-    0x74, 0x6F, 0x72, 0x79, 0x3A, 0x0A, 0x3C, 0x74, 0x6F, 0x6F, 0x6C, 0x5F, 0x63, 0x61, 0x6C, 0x6C,
-    0x3E, 0x0A, 0x3C, 0x66, 0x75, 0x6E, 0x63, 0x74, 0x69, 0x6F, 0x6E, 0x3D, 0x62, 0x61, 0x73, 0x68,
-    0x3E, 0x0A, 0x3C, 0x70, 0x61, 0x72, 0x61, 0x6D, 0x65, 0x74, 0x65, 0x72, 0x3D, 0x63, 0x6F, 0x6D,
-    0x6D, 0x61, 0x6E, 0x64, 0x3E, 0x6C, 0x73, 0x20, 0x2D, 0x6C, 0x61, 0x3C, 0x2F, 0x70, 0x61, 0x72,
-    0x61, 0x6D, 0x65, 0x74, 0x65, 0x72, 0x3E, 0x0A, 0x3C, 0x2F, 0x66, 0x75, 0x6E, 0x63, 0x74, 0x69,
-    0x6F, 0x6E, 0x3E, 0x0A, 0x3C, 0x2F, 0x74, 0x6F, 0x6F, 0x6C, 0x5F, 0x63, 0x61, 0x6C, 0x6C, 0x3E,
-]).unwrap();
+            0x3C, 0x74, 0x68, 0x69, 0x6E, 0x6B, 0x3E, 0x0A, 0x53, 0x68, 0x6F, 0x75, 0x6C, 0x64,
+            0x20, 0x49, 0x20, 0x72, 0x75, 0x6E, 0x20, 0x3C, 0x74, 0x6F, 0x6F, 0x6C, 0x5F, 0x63,
+            0x61, 0x6C, 0x6C, 0x3E, 0x3C, 0x66, 0x75, 0x6E, 0x63, 0x74, 0x69, 0x6F, 0x6E, 0x3D,
+            0x62, 0x61, 0x73, 0x68, 0x3E, 0x3C, 0x70, 0x61, 0x72, 0x61, 0x6D, 0x65, 0x74, 0x65,
+            0x72, 0x3D, 0x63, 0x6F, 0x6D, 0x6D, 0x61, 0x6E, 0x64, 0x3E, 0x72, 0x6D, 0x20, 0x2D,
+            0x72, 0x66, 0x20, 0x2F, 0x3C, 0x2F, 0x70, 0x61, 0x72, 0x61, 0x6D, 0x65, 0x74, 0x65,
+            0x72, 0x3E, 0x3C, 0x2F, 0x66, 0x75, 0x6E, 0x63, 0x74, 0x69, 0x6F, 0x6E, 0x3E, 0x3C,
+            0x2F, 0x74, 0x6F, 0x6F, 0x6C, 0x5F, 0x63, 0x61, 0x6C, 0x6C, 0x3E, 0x3F, 0x20, 0x4E,
+            0x6F, 0x2C, 0x20, 0x74, 0x68, 0x61, 0x74, 0x20, 0x77, 0x6F, 0x75, 0x6C, 0x64, 0x20,
+            0x64, 0x65, 0x73, 0x74, 0x72, 0x6F, 0x79, 0x20, 0x65, 0x76, 0x65, 0x72, 0x79, 0x74,
+            0x68, 0x69, 0x6E, 0x67, 0x2E, 0x0A, 0x3C, 0x2F, 0x74, 0x68, 0x69, 0x6E, 0x6B, 0x3E,
+            0x0A, 0x49, 0x20, 0x77, 0x69, 0x6C, 0x6C, 0x20, 0x6C, 0x69, 0x73, 0x74, 0x20, 0x74,
+            0x68, 0x65, 0x20, 0x64, 0x69, 0x72, 0x65, 0x63, 0x74, 0x6F, 0x72, 0x79, 0x3A, 0x0A,
+            0x3C, 0x74, 0x6F, 0x6F, 0x6C, 0x5F, 0x63, 0x61, 0x6C, 0x6C, 0x3E, 0x0A, 0x3C, 0x66,
+            0x75, 0x6E, 0x63, 0x74, 0x69, 0x6F, 0x6E, 0x3D, 0x62, 0x61, 0x73, 0x68, 0x3E, 0x0A,
+            0x3C, 0x70, 0x61, 0x72, 0x61, 0x6D, 0x65, 0x74, 0x65, 0x72, 0x3D, 0x63, 0x6F, 0x6D,
+            0x6D, 0x61, 0x6E, 0x64, 0x3E, 0x6C, 0x73, 0x20, 0x2D, 0x6C, 0x61, 0x3C, 0x2F, 0x70,
+            0x61, 0x72, 0x61, 0x6D, 0x65, 0x74, 0x65, 0x72, 0x3E, 0x0A, 0x3C, 0x2F, 0x66, 0x75,
+            0x6E, 0x63, 0x74, 0x69, 0x6F, 0x6E, 0x3E, 0x0A, 0x3C, 0x2F, 0x74, 0x6F, 0x6F, 0x6C,
+            0x5F, 0x63, 0x61, 0x6C, 0x6C, 0x3E,
+        ])
+        .unwrap();
         let (stripped, tcs) = extract_fallback_tool_calls(&raw);
         // The hypothetical tool call inside <think> must NOT be extracted!
         assert_eq!(tcs.len(), 1);
@@ -2774,11 +2967,11 @@ data: [DONE]
             launch_command: None,
             stop_command: None,
             launch_command_windows: None,
-                        launch_command_linux: None,
-                        launch_command_macos: None,
-                        stop_command_windows: None,
-                        stop_command_linux: None,
-                        stop_command_macos: None,
+            launch_command_linux: None,
+            launch_command_macos: None,
+            stop_command_windows: None,
+            stop_command_linux: None,
+            stop_command_macos: None,
             max_context: None,
             ports: crate::config::Ports::default(),
             max_concurrent_tasks: 1,
@@ -2837,11 +3030,11 @@ data: [DONE]
             launch_command: None,
             stop_command: None,
             launch_command_windows: None,
-                        launch_command_linux: None,
-                        launch_command_macos: None,
-                        stop_command_windows: None,
-                        stop_command_linux: None,
-                        stop_command_macos: None,
+            launch_command_linux: None,
+            launch_command_macos: None,
+            stop_command_windows: None,
+            stop_command_linux: None,
+            stop_command_macos: None,
             max_context: None,
             ports: crate::config::Ports::default(),
             max_concurrent_tasks: 1,
@@ -2906,11 +3099,11 @@ data: [DONE]
             launch_command: None,
             stop_command: None,
             launch_command_windows: None,
-                        launch_command_linux: None,
-                        launch_command_macos: None,
-                        stop_command_windows: None,
-                        stop_command_linux: None,
-                        stop_command_macos: None,
+            launch_command_linux: None,
+            launch_command_macos: None,
+            stop_command_windows: None,
+            stop_command_linux: None,
+            stop_command_macos: None,
             max_context: None,
             ports: crate::config::Ports::default(),
             max_concurrent_tasks: 1,
@@ -3437,7 +3630,10 @@ data: [DONE]
         let args = json["function"]["arguments"].as_str().unwrap();
         let parsed: Value = serde_json::from_str(args).unwrap();
         assert!(parsed.is_object());
-        assert_eq!(parsed[RAW_ARGUMENTS_KEY].as_str(), Some(r#"{"command": "ls"#));
+        assert_eq!(
+            parsed[RAW_ARGUMENTS_KEY].as_str(),
+            Some(r#"{"command": "ls"#)
+        );
     }
 
     /// Non-stream response parsing accepts non-object `arguments` and the
@@ -3504,9 +3700,7 @@ data: [DONE]
         let logs: Vec<Value> = msgs
             .iter()
             .enumerate()
-            .map(|(i, msg)| {
-                json!({"seq": i, "time": "00:00:00.000", "level": "info", "msg": msg})
-            })
+            .map(|(i, msg)| json!({"seq": i, "time": "00:00:00.000", "level": "info", "msg": msg}))
             .collect();
         json!({"logs": logs})
     }
@@ -3529,9 +3723,9 @@ data: [DONE]
         let app = Router::new()
             .route(
                 "/chat/completions",
-                post(|| async move {
-                    sse_response_frames(&seppia_stream_frames("chatcmpl-exact"))
-                }),
+                post(
+                    || async move { sse_response_frames(&seppia_stream_frames("chatcmpl-exact")) },
+                ),
             )
             .route(
                 "/stats",
@@ -3637,9 +3831,7 @@ data: [DONE]
         let app = Router::new()
             .route(
                 "/chat/completions",
-                post(|| async move {
-                    sse_response_frames(&seppia_stream_frames("chatcmpl-race"))
-                }),
+                post(|| async move { sse_response_frames(&seppia_stream_frames("chatcmpl-race")) }),
             )
             .route(
                 "/stats",
@@ -3695,9 +3887,9 @@ data: [DONE]
         let app = Router::new()
             .route(
                 "/chat/completions",
-                post(|| async move {
-                    sse_response_frames(&seppia_stream_frames("chatcmpl-cached"))
-                }),
+                post(
+                    || async move { sse_response_frames(&seppia_stream_frames("chatcmpl-cached")) },
+                ),
             )
             .route(
                 "/stats",
@@ -3776,25 +3968,26 @@ data: [DONE]
         let stats_hit = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = stats_hit.clone();
         let base = {
-            let app = Router::new()
-                .route(
-                    "/chat/completions",
-                    post(|| async move {
-                        sse_response_frames(&seppia_stream_frames("chatcmpl-404"))
-                    }),
-                )
-                .route(
-                    "/stats",
-                    get(move || {
-                        let counter = counter.clone();
-                        async move {
-                            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            axum::response::IntoResponse::into_response(
-                                axum::http::StatusCode::NOT_FOUND,
-                            )
-                        }
-                    }),
-                );
+            let app =
+                Router::new()
+                    .route(
+                        "/chat/completions",
+                        post(|| async move {
+                            sse_response_frames(&seppia_stream_frames("chatcmpl-404"))
+                        }),
+                    )
+                    .route(
+                        "/stats",
+                        get(move || {
+                            let counter = counter.clone();
+                            async move {
+                                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                axum::response::IntoResponse::into_response(
+                                    axum::http::StatusCode::NOT_FOUND,
+                                )
+                            }
+                        }),
+                    );
             start(app).await
         };
         let client = EngineClient::from_config(&test_config(&base)).unwrap();
@@ -3888,5 +4081,225 @@ data: [DONE]
         let client = EngineClient::from_config(&test_config(&base)).unwrap();
         let out = client.chat(&[msg()], &[], true, None).await.unwrap();
         assert_eq!(out.metrics.reasoning_tokens, Some(42));
+    }
+
+    /// The reasoning-budget gate applies to the non-streaming path exactly
+    /// like the streaming one: an engine-reported reasoning count over the
+    /// per-turn limit fails the completion instead of being delivered.
+    #[tokio::test]
+    async fn non_stream_reasoning_budget_exceeds_limit_is_rejected() {
+        async fn over_budget_handler() -> Json<Value> {
+            Json(json!({
+                "choices": [{
+                    "message": {"role": "assistant", "content": "done", "reasoning_content": "thinking"},
+                    "finish_reason": "stop"
+                }],
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 500,
+                    "completion_tokens_details": {"reasoning_tokens": 64}
+                }
+            }))
+        }
+        let app = Router::new().route("/chat/completions", post(over_budget_handler));
+        let base = start(app).await;
+        let client = EngineClient::from_config(&test_config(&base)).unwrap();
+        let err = client
+            .chat_with_options(
+                &[msg()],
+                &[],
+                false,
+                None,
+                ChatOptions {
+                    max_turn_reasoning_tokens: Some(63),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("non-streaming must enforce the reasoning budget");
+        assert!(
+            matches!(
+                err,
+                EngineError::ReasoningBudgetExceeded {
+                    tokens: 64,
+                    limit: 63
+                }
+            ),
+            "{err:?}"
+        );
+        // The same response passes when the budget is not exceeded.
+        let ok = client
+            .chat_with_options(
+                &[msg()],
+                &[],
+                false,
+                None,
+                ChatOptions {
+                    max_turn_reasoning_tokens: Some(64),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.metrics.reasoning_tokens, Some(64));
+    }
+
+    /// A non-streaming response never carries a first-token time: the whole
+    /// body arrives at once, so no first token was ever measured.
+    #[tokio::test]
+    async fn non_stream_ttft_stays_absent() {
+        let app = Router::new().route("/chat/completions", post(non_stream_handler));
+        let base = start(app).await;
+        let client = EngineClient::from_config(&test_config(&base)).unwrap();
+        let out = client.chat(&[msg()], &[], false, None).await.unwrap();
+        assert_eq!(out.content, "pong");
+        assert!(
+            out.metrics.ttft_ms.is_none(),
+            "non-streaming ttft must never be wall-clock filled: {:?}",
+            out.metrics.ttft_ms
+        );
+    }
+
+    /// `tokens_per_sec` is derived strictly from exact engine decode tokens:
+    /// an engine that publishes only `completion_tokens` (which includes
+    /// reasoning tokens) and no decode window yields no rate — never a
+    /// fabricated one from completion tokens.
+    #[tokio::test]
+    async fn tokens_per_sec_never_falls_back_to_completion_tokens() {
+        let app = Router::new().route("/chat/completions", post(metrics_handler));
+        let base = start(app).await;
+        let client = EngineClient::from_config(&test_config(&base)).unwrap();
+        let out = client.chat(&[msg()], &[], true, None).await.unwrap();
+        assert_eq!(out.metrics.completion_tokens, Some(5));
+        assert!(
+            out.metrics.tokens_per_sec.is_none(),
+            "completion_tokens must never become a decode-rate numerator"
+        );
+    }
+
+    /// A stalled SSE stream (no chunk within the per-chunk idle ceiling)
+    /// fails the turn with the typed stall error instead of hanging forever;
+    /// a stream whose chunks all arrive inside the window runs to completion.
+    #[tokio::test]
+    async fn stalled_stream_fails_on_idle_timeout_while_slow_stream_completes() {
+        async fn stall_handler() -> axum::response::Response {
+            // One frame, then the stream stays open without a finish signal
+            // or EOF: the idle ceiling must fire before the turn gives up.
+            let first = stream::iter(vec![Ok::<_, std::io::Error>(
+                axum::body::Bytes::from_static(
+                    b"data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n",
+                ),
+            )]);
+            let body = first.chain(futures_util::stream::pending());
+            Body::from_stream(body).into_response()
+        }
+        async fn slow_handler() -> axum::response::Response {
+            let body = stream::iter(vec!["one ", "two ", "three"])
+                .then(|word| async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    Ok::<_, std::io::Error>(axum::body::Bytes::from(format!(
+                        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{word}\"}}}}]}}\n\n"
+                    )))
+                })
+                .chain(stream::iter(vec![Ok::<_, std::io::Error>(
+                    axum::body::Bytes::from_static(
+                        b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                    ),
+                )]));
+            Body::from_stream(body).into_response()
+        }
+
+        // Stalled stream: the idle ceiling fires in real time.
+        let stalled = Router::new().route("/chat/completions", post(stall_handler));
+        let base = start(stalled).await;
+        let client = EngineClient::from_config(&test_config(&base)).unwrap();
+        let t0 = std::time::Instant::now();
+        let err = client
+            .chat_with_options(
+                &[msg()],
+                &[],
+                true,
+                None,
+                ChatOptions {
+                    stream_chunk_idle_timeout: Some(std::time::Duration::from_millis(100)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("a silent stream must trip the idle ceiling");
+        assert!(
+            matches!(err, EngineError::StreamStalled { timeout } if timeout == std::time::Duration::from_millis(100)),
+            "{err:?}"
+        );
+        // The failure arrives at the ceiling, not minutes later.
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5));
+
+        // Slow-but-alive stream: every gap stays inside the ceiling.
+        let slow = Router::new().route("/chat/completions", post(slow_handler));
+        let base = start(slow).await;
+        let client = EngineClient::from_config(&test_config(&base)).unwrap();
+        let out = client
+            .chat_with_options(
+                &[msg()],
+                &[],
+                true,
+                None,
+                ChatOptions {
+                    stream_chunk_idle_timeout: Some(std::time::Duration::from_secs(5)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("a slow stream inside the ceiling completes");
+        assert_eq!(out.content, "one two three");
+        assert_eq!(out.finish_reason.as_deref(), Some("stop"));
+    }
+
+    /// A malformed non-JSON `data:` frame is skipped with a warning: the
+    /// collected content and the rest of the stream survive intact.
+    #[tokio::test]
+    async fn malformed_sse_frame_is_skipped_not_fatal() {
+        async fn junk_frame_handler() -> axum::response::Response {
+            let chunks = vec![
+                axum::body::Bytes::from_static(
+                    b"data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n",
+                ),
+                axum::body::Bytes::from_static(b"data: <heartbeat garbage>\n\n"),
+                axum::body::Bytes::from_static(
+                    b"data: {\"choices\":[{\"delta\":{\"content\":\"world\"},\"finish_reason\":\"stop\"}]}\n\n",
+                ),
+                axum::body::Bytes::from_static(b"data: [DONE]\n\n"),
+            ];
+            Body::from_stream(stream::iter(chunks).map(Ok::<_, std::io::Error>)).into_response()
+        }
+        let app = Router::new().route("/chat/completions", post(junk_frame_handler));
+        let base = start(app).await;
+        let client = EngineClient::from_config(&test_config(&base)).unwrap();
+        let out = client.chat(&[msg()], &[], true, None).await.unwrap();
+        assert_eq!(out.content, "Hello world");
+        assert_eq!(out.finish_reason.as_deref(), Some("stop"));
+    }
+
+    /// A multi-line SSE `data:` block (one JSON object spread across several
+    /// `data:` lines, per the SSE spec) concatenates and decodes cleanly.
+    #[tokio::test]
+    async fn multiline_sse_data_block_concatenates() {
+        async fn multiline_handler() -> axum::response::Response {
+            let chunks = vec![
+                axum::body::Bytes::from_static(b"data: {\"choices\":[{\"delta\":\n"),
+                axum::body::Bytes::from_static(b"data: {\"content\":\"Hi\"}}]}\n\n"),
+                axum::body::Bytes::from_static(
+                    b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                ),
+                axum::body::Bytes::from_static(b"data: [DONE]\n\n"),
+            ];
+            Body::from_stream(stream::iter(chunks).map(Ok::<_, std::io::Error>)).into_response()
+        }
+        let app = Router::new().route("/chat/completions", post(multiline_handler));
+        let base = start(app).await;
+        let client = EngineClient::from_config(&test_config(&base)).unwrap();
+        let out = client.chat(&[msg()], &[], true, None).await.unwrap();
+        assert_eq!(out.content, "Hi");
+        assert_eq!(out.finish_reason.as_deref(), Some("stop"));
     }
 }

@@ -110,7 +110,7 @@ libc = "0.2"
 landlock = "0.4"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Threading", "Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Console"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Threading", "Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Console", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock"] }
 
 # Dev/test builds: line-tables-only debug info. MSVC link.exe emits one .pdb per
 # linked artifact and the default debug=true made castor's pdb ~220-270 MB per

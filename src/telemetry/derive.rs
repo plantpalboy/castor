@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -211,11 +212,15 @@ pub(super) struct FastTask<'a> {
 /// [`super::V2_ENGINE_CUTOFF`] parsed once into epoch milliseconds for the
 /// per-turn cohort test. The constant is a literal RFC-3339 stamp, so the
 /// parse cannot fail; a defensive fallback keeps the cohort empty rather
-/// than promoting pre-cutoff turns.
+/// than promoting pre-cutoff turns. The parse is memoized so dispatch
+/// folding never re-parses the stamp per event.
 fn v2_cutoff_ms() -> i128 {
-    chrono::DateTime::parse_from_rfc3339(V2_ENGINE_CUTOFF)
-        .map(|dt| dt.timestamp_millis() as i128)
-        .unwrap_or(i128::MAX)
+    static CUTOFF_MS: OnceLock<i128> = OnceLock::new();
+    *CUTOFF_MS.get_or_init(|| {
+        chrono::DateTime::parse_from_rfc3339(V2_ENGINE_CUTOFF)
+            .map(|dt| dt.timestamp_millis() as i128)
+            .unwrap_or(i128::MAX)
+    })
 }
 
 /// Format an epoch-millisecond instant as a UTC civil date string
@@ -368,93 +373,96 @@ fn fold_dispatch(
 ) {
     let cutoff_ms = v2_cutoff_ms();
     agg.turns += 1;
-        if let Some(t) = ev.turn_ms {
-            agg.turn_ms_sum = agg.turn_ms_sum.saturating_add(t);
+    if let Some(t) = ev.turn_ms {
+        agg.turn_ms_sum = agg.turn_ms_sum.saturating_add(t);
+    }
+    let ms = parse_timestamp_ms_from_raw(ev.timestamp.as_ref());
+    let day = day.or_else(|| ms.map(utc_day));
+    // The cloud-cache TTL decision reads the PREVIOUS dispatch stamp: the
+    // running max is only advanced after the split is computed, so a read
+    // within the TTL window is never compared against its own stamp.
+    let prev = *last_dispatch_ms;
+    if let Some(now) = ms {
+        *last_dispatch_ms = Some(match *last_dispatch_ms {
+            Some(cur) => cur.max(now),
+            None => now,
+        });
+    }
+    let (prompt, cached, completion, reasoning) = ev.tokens();
+    let p = prompt.unwrap_or(0);
+    let comp = completion.unwrap_or(0);
+    agg.prompt_tokens += p;
+    // Cache counts are evidence, not inference: only tokens the
+    // engine explicitly reported as reused are counted.
+    if let Some(c) = cached {
+        agg.cached_tokens += c;
+        agg.cache_eligible_prompt_tokens += p;
+        // Cloud prompt caches expire after five minutes. Only reads whose
+        // previous turn lands inside that window can be billed at the
+        // cache-read rate; the rest would need a fresh write at 1.25x.
+        let within_ttl = prev
+            .zip(ms)
+            .is_some_and(|(prev, now)| now.saturating_sub(prev) <= 300_000);
+        if within_ttl {
+            agg.cloud_cache_read_tokens += c;
+        } else {
+            agg.cloud_cache_write_tokens += c;
         }
-        let ms = parse_timestamp_ms_from_raw(ev.timestamp.as_ref());
-        let day = day.or_else(|| ms.map(utc_day));
-        if let Some(now) = ms {
-            *last_dispatch_ms = Some(match *last_dispatch_ms {
-                Some(cur) => cur.max(now),
-                None => now,
-            });
+    }
+    agg.completion_tokens += comp;
+    let r = reasoning.unwrap_or(0);
+    agg.reasoning_tokens += r;
+    agg.max_prompt_tokens = agg.max_prompt_tokens.max(p);
+    agg.max_reasoning_tokens = agg.max_reasoning_tokens.max(r);
+
+    let (ep, ep_ms, ed, ed_ms, ttft_ms) = ev.engine();
+    // Tokens and time must arrive together: a duration without a
+    // token count would poison the token-weighted rate.
+    if let (Some(n), Some(ms)) = (ep, ep_ms.filter(|x| x.is_finite() && *x > 0.0)) {
+        agg.engine_prompt_tokens += n;
+        agg.engine_prompt_ms += ms;
+        agg.engine_prompt_turns += 1;
+    }
+    if let (Some(n), Some(ms)) = (ed, ed_ms.filter(|x| x.is_finite() && *x > 0.0)) {
+        agg.engine_decode_tokens += n;
+        agg.engine_decode_ms += ms;
+    }
+
+    // Certified v2 cohort capture: only dispatch turns stamped at
+    // or after the cutoff count (an untimestamped turn cannot be
+    // proven inside the cohort window).
+    if ms.is_some_and(|t| t >= cutoff_ms) {
+        agg.v2_turns += 1;
+        agg.v2_prompt_tokens += p;
+        agg.v2_cached_tokens += cached.unwrap_or(0);
+        agg.v2_completion_tokens += comp;
+        if let (Some(n), Some(t)) = (ep, ep_ms.filter(|x| x.is_finite() && *x > 0.0)) {
+            agg.v2_engine_prompt_tokens += n;
+            agg.v2_engine_prompt_ms += t;
         }
-        let (prompt, cached, completion, reasoning) = ev.tokens();
-        let p = prompt.unwrap_or(0);
-                let comp = completion.unwrap_or(0);
-                agg.prompt_tokens += p;
-                // Cache counts are evidence, not inference: only tokens the
-                // engine explicitly reported as reused are counted.
-                if let Some(c) = cached {
-                    agg.cached_tokens += c;
-                    agg.cache_eligible_prompt_tokens += p;
-                    // Cloud prompt caches expire after five minutes. Only
-                    // reads whose previous turn lands inside that window can
-                    // be billed at the cache-read rate; the rest would need a
-                    // fresh write at 1.25x.
-                    let within_ttl = last_dispatch_ms
-                        .zip(ms)
-                        .is_some_and(|(prev, now)| now.saturating_sub(prev) <= 300_000);
-                    if within_ttl {
-                        agg.cloud_cache_read_tokens += c;
-                    } else {
-                        agg.cloud_cache_write_tokens += c;
-                    }
-                }
-                agg.completion_tokens += comp;
-                let r = reasoning.unwrap_or(0);
-                agg.reasoning_tokens += r;
-                agg.max_prompt_tokens = agg.max_prompt_tokens.max(p);
-                agg.max_reasoning_tokens = agg.max_reasoning_tokens.max(r);
+        if let (Some(n), Some(t)) = (ed, ed_ms.filter(|x| x.is_finite() && *x > 0.0)) {
+            agg.v2_engine_decode_tokens += n;
+            agg.v2_engine_decode_ms += t;
+            if n >= V2_DECODE_P95_MIN_TOKENS {
+                agg.v2_decode_rates.push(n as f64 / (t / 1000.0));
+            }
+        }
+        if let Some(t) = ttft_ms.filter(|x| x.is_finite() && *x > 0.0) {
+            agg.v2_ttfts.push(t);
+        }
+    }
 
-                let (ep, ep_ms, ed, ed_ms, ttft_ms) = ev.engine();
-                // Tokens and time must arrive together: a duration without a
-                // token count would poison the token-weighted rate.
-                if let (Some(n), Some(ms)) = (ep, ep_ms.filter(|x| x.is_finite() && *x > 0.0)) {
-                    agg.engine_prompt_tokens += n;
-                    agg.engine_prompt_ms += ms;
-                    agg.engine_prompt_turns += 1;
-                }
-                if let (Some(n), Some(ms)) = (ed, ed_ms.filter(|x| x.is_finite() && *x > 0.0)) {
-                    agg.engine_decode_tokens += n;
-                    agg.engine_decode_ms += ms;
-                }
-
-                // Certified v2 cohort capture: only dispatch turns stamped at
-                // or after the cutoff count (an untimestamped turn cannot be
-                // proven inside the cohort window).
-                if ms.is_some_and(|t| t >= cutoff_ms) {
-                    agg.v2_turns += 1;
-                    agg.v2_prompt_tokens += p;
-                    agg.v2_cached_tokens += cached.unwrap_or(0);
-                    agg.v2_completion_tokens += comp;
-                    if let (Some(n), Some(t)) = (ep, ep_ms.filter(|x| x.is_finite() && *x > 0.0)) {
-                        agg.v2_engine_prompt_tokens += n;
-                        agg.v2_engine_prompt_ms += t;
-                    }
-                    if let (Some(n), Some(t)) = (ed, ed_ms.filter(|x| x.is_finite() && *x > 0.0)) {
-                        agg.v2_engine_decode_tokens += n;
-                        agg.v2_engine_decode_ms += t;
-                        if n >= V2_DECODE_P95_MIN_TOKENS {
-                            agg.v2_decode_rates.push(n as f64 / (t / 1000.0));
-                        }
-                    }
-                    if let Some(t) = ttft_ms.filter(|x| x.is_finite() && *x > 0.0) {
-                        agg.v2_ttfts.push(t);
-                    }
-                }
-
-                if let Some(day) = day {
-                    let ev_day = agg.events_by_day.entry(day).or_default();
-                    ev_day.turns += 1;
-                    ev_day.prompt_tokens += p;
-                    if let Some(c) = cached {
-                        ev_day.cached_tokens += c;
-                        ev_day.cache_eligible_prompt_tokens += p;
-                    }
-                    ev_day.completion_tokens += comp;
-                    ev_day.reasoning_tokens += reasoning.unwrap_or(0);
-                }
+    if let Some(day) = day {
+        let ev_day = agg.events_by_day.entry(day).or_default();
+        ev_day.turns += 1;
+        ev_day.prompt_tokens += p;
+        if let Some(c) = cached {
+            ev_day.cached_tokens += c;
+            ev_day.cache_eligible_prompt_tokens += p;
+        }
+        ev_day.completion_tokens += comp;
+        ev_day.reasoning_tokens += reasoning.unwrap_or(0);
+    }
 }
 
 /// Normalize a ledger `timestamp` into integer epoch milliseconds (UTC).
@@ -784,5 +792,36 @@ mod tests {
         assert_eq!(utc_day(d2), "2026-09-06");
         // Epoch 0 → 1970-01-01.
         assert_eq!(utc_day(0), "1970-01-01");
+    }
+
+    /// The cloud-cache TTL split compares each turn against the PREVIOUS
+    /// dispatch stamp: a read within five minutes of its predecessor is a
+    /// cache read, a read after a >300 s gap is a cache write. Both buckets
+    /// stay disjoint and their sum equals the cached tokens.
+    #[test]
+    fn cloud_cache_ttl_split_distinguishes_reads_from_writes() {
+        let ledger = concat!(
+            // Turn 1: first cached turn — no predecessor, billed as a write.
+            "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-10-01T12:00:00.000Z\",\"metrics\":{\"prompt_tokens\":1000,\"cached_tokens\":400}}\n",
+            // Turn 2: 60 s later — inside the TTL, a cache read.
+            "{\"type\":\"dispatch\",\"turn\":2,\"timestamp\":\"2026-10-01T12:01:00.000Z\",\"metrics\":{\"prompt_tokens\":1000,\"cached_tokens\":300}}\n",
+            // Turn 3: 10 minutes later — past the TTL, a cache write.
+            "{\"type\":\"dispatch\",\"turn\":3,\"timestamp\":\"2026-10-01T12:11:00.000Z\",\"metrics\":{\"prompt_tokens\":1000,\"cached_tokens\":200}}\n",
+            // Turn 4: 30 s later — inside the TTL again, a cache read.
+            "{\"type\":\"dispatch\",\"turn\":4,\"timestamp\":\"2026-10-01T12:11:30.000Z\",\"metrics\":{\"prompt_tokens\":1000,\"cached_tokens\":100}}\n",
+        );
+        let agg = parse_session_events(ledger, None).expect("ledger parses");
+        // 400 (write) + 200 (write) = 600 written; 300 + 100 = 400 read.
+        assert_eq!(agg.cloud_cache_write_tokens, 600);
+        assert_eq!(agg.cloud_cache_read_tokens, 400);
+        // The buckets are disjoint and cover every cached token exactly.
+        assert_eq!(
+            agg.cloud_cache_read_tokens + agg.cloud_cache_write_tokens,
+            agg.cached_tokens
+        );
+        assert!(
+            agg.cloud_cache_write_tokens > 0,
+            "the write bucket must never be permanently zero"
+        );
     }
 }
