@@ -1012,9 +1012,9 @@ mod tests {
         );
     }
 
-    /// Reasoning-token copy must be grammatically singular/plural, and a
-    /// `<= 1` reasoning token with no substantive rationale renders a concise
-    /// direct tool call notice instead of the verbose sentence.
+    /// Reasoning-token copy is exact-or-honest: a missing count renders
+    /// `n/a`, never a fabricated zero, and the singular/plural grammar holds
+    /// for real counts. The verbose sentence survives only on the >1 branch.
     #[test]
     fn test_reasoning_token_copy_contract() {
         assert!(
@@ -1034,6 +1034,14 @@ mod tests {
             "plural form must be present"
         );
         assert!(
+            window.contains("'reasoning tokens: n/a'"),
+            "missing reasoning counts must render n/a instead of a fake zero"
+        );
+        assert!(
+            window.contains("Number.isInteger(n)"),
+            "reasoning label must gate on an exact integer count"
+        );
+        assert!(
             TRACE_HTML.contains("Direct tool call"),
             "single-token rationale must render the concise direct-call notice"
         );
@@ -1046,6 +1054,104 @@ mod tests {
         assert!(
             TRACE_HTML.contains("} else if (reasoningTokens === 1) {"),
             "single-token branch must short-circuit the verbose sentence"
+        );
+    }
+
+    /// Multi-edit diffs, failed-call error banners, single-pass escaping,
+    /// safe markdown, and per-panel Wrap/Expand controls all ship in the
+    /// embedded frontend.
+    #[test]
+    fn test_phase5_frontend_fix_markers() {
+        // P0 #1: multi-edit `edits[]` hunks with per-edit headers.
+        assert!(
+            TRACE_HTML.contains("buildMultiEditDiff"),
+            "multi-edit diff builder missing"
+        );
+        assert!(
+            TRACE_HTML.contains("(edit ${e + 1}/${edits.length})"),
+            "multi-edit hunks must carry an edit index header"
+        );
+
+        // P0 #2: failed write/edit calls render an error banner, never a diff.
+        assert!(
+            TRACE_HTML.contains("errorBannerHtml"),
+            "tool error banner helper missing"
+        );
+        assert!(
+            TRACE_HTML.contains("tool-error-banner"),
+            "tool error banner styling missing"
+        );
+
+        // P0 #3: single-pass escaping; the chained-replace `&#039;` pipeline
+        // that double-escaped quotes must not exist anywhere.
+        assert!(
+            !TRACE_HTML.contains("&#039;'),"),
+            "chained quote replacement pipeline must be gone"
+        );
+        assert!(
+            TRACE_HTML.contains("HTML_ESCAPE_MAP"),
+            "escaping must be a single-pass map replacement"
+        );
+
+        // P1 #9: safe markdown subset for prompt/outcome drawers.
+        assert!(
+            TRACE_HTML.contains("renderMarkdownSafe"),
+            "markdown renderer missing"
+        );
+
+        // P1 #8: Wrap/Expand controls on Arguments and Raw Log panels.
+        for id in [
+            "btnToggleArgsWrap",
+            "btnToggleArgsExpand",
+            "btnToggleRawWrap",
+            "btnToggleRawExpand",
+        ] {
+            assert!(
+                TRACE_HTML.contains(id),
+                "missing wrap/expand control {id}"
+            );
+        }
+
+        // P2 #12: manual turn selection always disengages Follow.
+        assert!(
+            TRACE_HTML.contains("setFollowLive(false);\n          selectTurn(idx, 0);"),
+            "manual timeline clicks must switch Follow off"
+        );
+    }
+
+    /// Sidebar rows carry durations for terminal failure states too, and the
+    /// fleet outcome list reconciles every status bucket without truncation.
+    #[test]
+    fn test_session_duration_and_fleet_reconcile_markers() {
+        // P2 #11: failed / cancelled / orphaned badges include the duration.
+        let idx = TRACE_HTML
+            .find("task.status === 'failed'")
+            .expect("failed-status badge branch missing");
+        let window = &TRACE_HTML[idx..idx + 400];
+        assert!(
+            window.contains("fmtDuration"),
+            "terminal failure badges must show the measured duration"
+        );
+
+        // P2 #13: no silent truncation of the outcome buckets; totals label
+        // the reconciliation explicitly.
+        assert!(
+            !TRACE_HTML.contains("entries.slice(0, 8)"),
+            "fleet outcome buckets must not be silently truncated"
+        );
+        assert!(
+            TRACE_HTML.contains("tasks (all statuses)"),
+            "fleet task total must state that all statuses are counted"
+        );
+
+        // P2 #14: trend charts carry numeric axis ticks and units.
+        assert!(
+            TRACE_HTML.contains("yTicks"),
+            "trend charts must render numeric Y-axis ticks"
+        );
+        assert!(
+            TRACE_HTML.contains("xTicks"),
+            "trend charts must render X-axis turn ticks"
         );
     }
 

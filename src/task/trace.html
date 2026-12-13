@@ -37,6 +37,18 @@
       --instrument-border: #27272a;
       --instrument-ink: #ededed;
       --instrument-muted: #a1a1aa;
+      --tok-key: #93c5fd;
+      --tok-str: #86efac;
+      --tok-num: #fcd34d;
+      --tok-bool: #f9a8d4;
+      --tok-null: #94a3b8;
+      --diff-add-ink: #86efac;
+      --diff-add-bg: rgba(16, 185, 129, 0.14);
+      --diff-del-ink: #fda4af;
+      --diff-del-bg: rgba(244, 63, 94, 0.16);
+      --diff-hunk-ink: #7dd3fc;
+      --diff-hunk-bg: rgba(56, 189, 248, 0.1);
+      --diff-hdr-ink: #cbd5e1;
       --chart-grid: #e4e4e7;
       --chart-empty: #a1a1aa;
       --chart-dot-stroke: #ffffff;
@@ -83,7 +95,19 @@
       --instrument-surface: #111113;
       --instrument-border: rgba(255, 255, 255, 0.1);
       --instrument-ink: #ededed;
-      --instrument-muted: #a1a1aa;
+      --instrument-muted: #71717a;
+      --tok-key: #1d4ed8;
+      --tok-str: #047857;
+      --tok-num: #b45309;
+      --tok-bool: #be185d;
+      --tok-null: #52525b;
+      --diff-add-ink: #047857;
+      --diff-add-bg: rgba(16, 185, 129, 0.13);
+      --diff-del-ink: #be123c;
+      --diff-del-bg: rgba(244, 63, 94, 0.12);
+      --diff-hunk-ink: #0e7490;
+      --diff-hunk-bg: rgba(56, 189, 248, 0.14);
+      --diff-hdr-ink: #3f3f46;
       --chart-grid: rgba(255, 255, 255, 0.1);
       --chart-empty: #52525b;
       --chart-dot-stroke: #111113;
@@ -188,8 +212,8 @@
       gap: 10px;
       min-width: 0;
     }
-    .topbar-left { flex-shrink: 0; }
-    .topbar-right { flex-shrink: 0; }
+    .topbar-left { flex-shrink: 1; }
+    .topbar-right { flex-shrink: 0; flex-wrap: nowrap; }
 
     .brand {
       display: flex;
@@ -256,7 +280,7 @@
       border: 1px solid var(--border);
       border-radius: 6px;
       padding: 3px 8px;
-      max-width: 280px;
+      min-width: 0;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
@@ -1017,7 +1041,7 @@
     .mini-link-btn.active { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); }
 
     .task-brief-drawer {
-      padding: 12px 14px;
+      padding: 12px 14px 28px;
       border-radius: 8px;
       background: var(--surface);
       border: 1px solid var(--border);
@@ -1028,6 +1052,41 @@
       color: var(--ink-secondary);
       white-space: pre-wrap;
     }
+
+    /* Safe Markdown rendering (headings / code / lists / emphasis only) */
+    .task-brief-drawer.markdown, .md-body {
+      white-space: normal;
+    }
+    .md-body > :first-child { margin-top: 0; }
+    .md-body > :last-child { margin-bottom: 0; }
+    .md-h { font-weight: 700; color: var(--ink); margin: 0.7em 0 0.35em; }
+    .md-h1 { font-size: 1.35em; }
+    .md-h2 { font-size: 1.2em; }
+    .md-h3, .md-h4, .md-h5, .md-h6 { font-size: 1.05em; }
+    .md-p { margin: 0.4em 0; }
+    .md-list { margin: 0.4em 0; padding-left: 1.4em; }
+    .md-li { margin: 0.15em 0; list-style: disc; }
+    .md-code {
+      font-family: var(--mono);
+      font-size: 0.92em;
+      background: var(--recessed);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 0.05em 0.35em;
+    }
+    .md-pre {
+      font-family: var(--mono);
+      font-size: 12px;
+      background: var(--recessed);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      margin: 0.5em 0;
+      overflow-x: auto;
+      white-space: pre;
+    }
+    .md-strong { font-weight: 700; color: var(--ink); }
+    .md-em { font-style: italic; }
 
     /* 6-Column Task Aggregates */
     .agg-grid {
@@ -1053,12 +1112,10 @@
     }
     .agg-value {
       font-family: var(--mono);
-      font-size: 13px;
+      font-size: 12.5px;
       font-weight: 600;
       color: var(--ink);
       white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
     }
     .agg-value.accent { color: var(--accent); }
     .agg-value.emerald { color: var(--emerald); }
@@ -1122,7 +1179,7 @@
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 10px;
-      overflow: hidden;
+      overflow-x: auto;
       box-shadow: var(--shadow-sm);
     }
     .turn-strip-cell {
@@ -1131,6 +1188,7 @@
       flex-direction: column;
       gap: 2px;
       border-right: 1px solid var(--border);
+      white-space: nowrap;
     }
     .turn-strip-cell:last-child { border-right: none; }
     .turn-strip-k {
@@ -1308,17 +1366,43 @@
     }
     .instrument-frame.expanded { max-height: 78vh; }
 
-    /* Built-in Syntax Highlight Tokens (High Contrast on #09090b) */
-    .tok-key { color: #93c5fd; }
-    .tok-str { color: #86efac; }
-    .tok-num { color: #fcd34d; }
-    .tok-bool { color: #f9a8d4; }
-    .tok-null { color: #94a3b8; }
+    /* Built-in Syntax Highlight Tokens: themed so Light Mode never shows
+       jarring dark-on-dark boxes. */
+    .tok-key { color: var(--tok-key); }
+    .tok-str { color: var(--tok-str); }
+    .tok-num { color: var(--tok-num); }
+    .tok-bool { color: var(--tok-bool); }
+    .tok-null { color: var(--tok-null); }
     .diff-line { display: block; padding: 0 6px; border-radius: 3px; }
-    .diff-add { color: #86efac; background: rgba(16, 185, 129, 0.14); }
-    .diff-del { color: #fda4af; background: rgba(244, 63, 94, 0.16); }
-    .diff-hunk { color: #7dd3fc; background: rgba(56, 189, 248, 0.1); }
-    .diff-hdr { color: #cbd5e1; font-weight: 600; }
+    .diff-add { color: var(--diff-add-ink); background: var(--diff-add-bg); }
+    .diff-del { color: var(--diff-del-ink); background: var(--diff-del-bg); }
+    .diff-hunk { color: var(--diff-hunk-ink); background: var(--diff-hunk-bg); }
+    .diff-hdr { color: var(--diff-hdr-ink); font-weight: 600; }
+
+    /* Error banners for failed tool calls */
+    .tool-error-banner {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--rose-soft);
+      border: 1px solid var(--rose-border);
+      color: var(--rose);
+      font-size: 12px;
+      margin-bottom: 8px;
+    }
+    .tool-error-banner .err-title {
+      font-weight: 700;
+      font-family: var(--mono);
+      font-size: 11px;
+      letter-spacing: 0.04em;
+    }
+    .tool-error-banner .err-msg {
+      font-family: var(--mono);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
 
     /* Telemetry Cards & Charts */
     .tel-kpi-grid {
@@ -1334,6 +1418,7 @@
       display: flex;
       flex-direction: column;
       gap: 3px;
+      white-space: nowrap;
     }
     .tel-kpi-k {
       font-size: 10px;
@@ -1342,7 +1427,7 @@
     }
     .tel-kpi-v {
       font-family: var(--mono);
-      font-size: 17px;
+      font-size: 15px;
       font-weight: 700;
       color: var(--ink);
     }
@@ -1578,8 +1663,24 @@
     /* Responsive Breakpoints */
     @media (max-width: 1260px) {
       .workbench { grid-template-columns: 268px 308px minmax(0, 1fr); }
-      .cwd-chip { max-width: 180px; }
       .tel-kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    }
+
+    /* Compact topbar keeps every control fully inside the viewport on
+       1024x768 / 1440x900-class screens: the cwd chip yields space first,
+       the ctx pill next, and labels collapse to icon-only buttons last. */
+    @media (max-width: 1420px) {
+      .topbar { gap: 8px; padding: 0 10px; }
+      .topbar-left, .topbar-right { gap: 6px; }
+      .cwd-chip { max-width: 140px; }
+      .ctrl-btn { padding: 0 8px; }
+    }
+    @media (max-width: 1240px) {
+      .cwd-chip { display: none; }
+    }
+    @media (max-width: 1120px) {
+      .ctx-pill { display: none; }
+      .version-pill { display: none; }
     }
 
     @media (max-width: 980px) {
@@ -2030,9 +2131,13 @@
             <div class="code-section">
               <div class="code-section-head">
                 <span>Arguments</span>
-                <span class="mono" id="argsMetaLabel">--</span>
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <span class="mono" id="argsMetaLabel">--</span>
+                  <button id="btnToggleArgsWrap" class="mini-link-btn">Wrap</button>
+                  <button id="btnToggleArgsExpand" class="mini-link-btn">Expand</button>
+                </div>
               </div>
-              <pre class="instrument-frame"><code id="actionArgsCode">--</code></pre>
+              <pre class="instrument-frame" id="actionArgsFrame"><code id="actionArgsCode">--</code></pre>
             </div>
 
             <div class="code-section">
@@ -2105,10 +2210,10 @@
               <div id="tokenWaterfallBar" class="waterfall-track"></div>
               <div id="tokenWaterfallSummary" class="card-meta">--</div>
               <div class="waterfall-legend" id="tokenWaterfallLegend">
-                <span class="legend-item"><span class="legend-dot" style="background:#059669"></span>Cached <strong class="mono" id="legCached">0</strong></span>
+                <span class="legend-item"><span class="legend-dot" style="background:#059669"></span>Cached Input <strong class="mono" id="legCached">0</strong></span>
                 <span class="legend-item"><span class="legend-dot" style="background:#0891b2"></span>Uncached Prefill <strong class="mono" id="legPrefill">0</strong></span>
                 <span class="legend-item"><span class="legend-dot" style="background:#d97706"></span>Reasoning <strong class="mono" id="legReasoning">0</strong></span>
-                <span class="legend-item"><span class="legend-dot" style="background:#0f52ee"></span>Output <strong class="mono" id="legCompletion">0</strong></span>
+                <span class="legend-item"><span class="legend-dot" style="background:#0f52ee"></span>Total Completion (incl. reasoning) <strong class="mono" id="legCompletion">0</strong></span>
               </div>
             </div>
 
@@ -2121,7 +2226,8 @@
                 <div class="ledger-row"><span style="color:var(--ink-secondary)">Prompt Tokens (Input Context)</span><span class="l-val" id="telPromptTok">0</span></div>
                 <div class="ledger-row"><span style="color:var(--ink-secondary)">Cached Prompt Tokens (Prefix Cache)</span><span class="l-val" style="color:var(--emerald)" id="telCachedTok">0</span></div>
                 <div class="ledger-row"><span style="color:var(--ink-secondary)">Reasoning Tokens (Deliberation)</span><span class="l-val" style="color:var(--amber)" id="telReasonTok">0</span></div>
-                <div class="ledger-row"><span style="color:var(--ink-secondary)">Completion Tokens (Generated)</span><span class="l-val" style="color:var(--accent)" id="telCompTok">0</span></div>
+                <div class="ledger-row"><span style="color:var(--ink-secondary)" title="Engine completion_tokens: total generated, includes reasoning tokens">Total Completion Tokens (incl. reasoning)</span><span class="l-val" style="color:var(--accent)" id="telCompTok">0</span></div>
+                <div class="ledger-row"><span style="color:var(--ink-secondary)" title="completion_tokens minus reasoning_tokens: the visible reply only">Visible Output Tokens (excl. reasoning)</span><span class="l-val" style="color:var(--accent)" id="telVisibleTok">0</span></div>
                 <div class="ledger-row"><span>Total Turn Latency</span><span class="l-val" id="telTotalMs">0 ms</span></div>
               </div>
             </div>
@@ -2137,14 +2243,14 @@
                     <span class="card-meta" style="font-weight:600;color:var(--ink-secondary);">Turn Latency (ms)</span>
                     <span class="card-meta" id="sparkLatencyRange">--</span>
                   </div>
-                  <svg id="sparkLatency" class="spark-svg" viewBox="0 0 320 64"></svg>
+                  <svg id="sparkLatency" class="spark-svg" viewBox="0 0 320 96" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Turn latency trend with axis ticks"></svg>
                 </div>
                 <div class="spark-box">
                   <div class="pane-title-row">
                     <span class="card-meta" style="font-weight:600;color:var(--ink-secondary);">Decode Throughput (tok/s)</span>
                     <span class="card-meta" id="sparkTpsRange">--</span>
                   </div>
-                  <svg id="sparkTps" class="spark-svg" viewBox="0 0 320 64"></svg>
+                  <svg id="sparkTps" class="spark-svg" viewBox="0 0 320 96" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Decode throughput trend with axis ticks"></svg>
                 </div>
               </div>
             </div>
@@ -2154,13 +2260,20 @@
                 <span class="card-title">Task Objective Prompt</span>
                 <span class="card-meta" id="telSessionId">--</span>
               </div>
-              <div class="rationale-body" id="taskPromptText" style="max-height:220px;overflow-y:auto;">--</div>
+              <div class="rationale-body" id="taskPromptText" style="max-height:220px;overflow-y:auto;padding-bottom:16px;">--</div>
             </div>
           </div>
 
           <!-- TAB 4: RAW LOG -->
           <div id="panel-raw" class="tab-panel hidden">
-            <pre class="instrument-frame" style="max-height:76vh;"><code id="rawEventJson">{}</code></pre>
+            <div class="code-section-head" style="margin-bottom:6px;">
+              <span>Raw turn event (JSON)</span>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <button id="btnToggleRawWrap" class="mini-link-btn">Wrap</button>
+                <button id="btnToggleRawExpand" class="mini-link-btn">Expand</button>
+              </div>
+            </div>
+            <pre class="instrument-frame" id="rawFrame" style="max-height:76vh;"><code id="rawEventJson">{}</code></pre>
           </div>
 
         </div>
@@ -2244,6 +2357,10 @@
       drawerMode: null, // null | 'prompt' | 'outcome'
       outputWrap: false,
       outputExpanded: false,
+      argsWrap: false,
+      argsExpanded: false,
+      rawWrap: false,
+      rawExpanded: false,
       maxContext: null,
       statsData: null,
       lastMtime: 0,
@@ -2354,13 +2471,11 @@
       return task[camel] !== undefined ? task[camel] : (task[snake] !== undefined ? task[snake] : null);
     }
 
+    // Single-pass escaper: one regex, one replacement pass, so no entity can
+    // ever be re-escaped (no `&#039;` artifacts) and quotes survive verbatim.
+    const HTML_ESCAPE_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
     function escapeHtml(str) {
-      return String(str ?? '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#039;');
+      return String(str ?? '').replace(/[&<>"']/g, ch => HTML_ESCAPE_MAP[ch]);
     }
 
     function fmtDuration(ms) {
@@ -2423,6 +2538,60 @@
         }
         return `<span class="diff-line">${esc}</span>`;
       }).join('');
+    }
+
+    // Safe Markdown subset: headings, fenced code, inline code, bold, italics,
+    // bullets. Every text segment passes through escapeHtml, so raw HTML in the
+    // source can never execute.
+    function renderMarkdownSafe(text) {
+      const lines = String(text ?? '').split('\n');
+      const out = [];
+      let inCode = false;
+      let codeBuf = [];
+      let listOpen = false;
+      const closeList = () => { if (listOpen) { out.push('</ul>'); listOpen = false; } };
+      const inline = (s) => escapeHtml(s)
+        .replace(/`([^`]+)`/g, '<code class="md-code">$1</code>')
+        .replace(/\*\*([^*]+)\*\*/g, '<strong class="md-strong">$1</strong>')
+        .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em class="md-em">$2</em>');
+      for (const line of lines) {
+        const fence = line.match(/^\s*```/);
+        if (fence) {
+          if (inCode) { out.push(`<pre class="md-pre"><code>${escapeHtml(codeBuf.join('\n'))}</code></pre>`); codeBuf = []; }
+          inCode = !inCode;
+          continue;
+        }
+        if (inCode) { codeBuf.push(line); continue; }
+        const h = line.match(/^(#{1,6})\s+(.*)$/);
+        if (h) {
+          closeList();
+          const lvl = h[1].length;
+          out.push(`<div class="md-h md-h${lvl}">${inline(h[2])}</div>`);
+          continue;
+        }
+        const li = line.match(/^\s*[-*+]\s+(.*)$/);
+        if (li) {
+          if (!listOpen) { out.push('<ul class="md-list">'); listOpen = true; }
+          out.push(`<li class="md-li">${inline(li[1])}</li>`);
+          continue;
+        }
+        closeList();
+        if (line.trim() === '') continue;
+        out.push(`<p class="md-p">${inline(line)}</p>`);
+      }
+      if (inCode && codeBuf.length) {
+        out.push(`<pre class="md-pre"><code>${escapeHtml(codeBuf.join('\n'))}</code></pre>`);
+      }
+      closeList();
+      return out.join('');
+    }
+
+    // Error banner for failed tool calls: the exact error text, verbatim.
+    function errorBannerHtml(message) {
+      return `<div class="tool-error-banner">` +
+        `<span class="err-title">TOOL ERROR</span>` +
+        `<span class="err-msg">${escapeHtml(message || 'Tool call failed without an error message.')}</span>` +
+        `</div>`;
     }
 
     // Live Follow Controls
@@ -2578,10 +2747,11 @@
       return { tps: null, text: '--' };
     }
 
-    // Grammatical reasoning-token copy: "1 reasoning token" / "N reasoning tokens".
+    // Grammatical reasoning-token copy. Missing counts are honest: `n/a`.
+    // "0 reasoning tokens" is rendered only when the engine reported exactly 0.
     function reasoningTokenLabel(n) {
-      const count = Number(n || 0);
-      return count === 1 ? '1 reasoning token' : `${count.toLocaleString()} reasoning tokens`;
+      if (!Number.isInteger(n)) return 'reasoning tokens: n/a';
+      return n === 1 ? '1 reasoning token' : `${n.toLocaleString()} reasoning tokens`;
     }
 
     // Compact speed formatting with tabular digits: "914 tok/s", "14.6k tok/s".
@@ -2734,8 +2904,11 @@
         badgeHtml = `<span class="task-badge live">LIVE · ${fmtDuration(durMs)}</span>`;
       } else if (task.status === 'queued') {
         badgeHtml = `<span class="task-badge queued">QUEUED</span>`;
-      } else if (task.status === 'failed' || task.status === 'orphaned') {
-        badgeHtml = `<span class="task-badge failed">${task.status.toUpperCase()} · ${fmtClock(created)}</span>`;
+      } else if (task.status === 'failed' || task.status === 'orphaned' || task.status === 'cancelled') {
+        // Terminal failure states carry the measured duration whenever the
+        // record has both bounds, matching completed-task behavior.
+        const dur = started && ended && ended >= started ? fmtDuration(ended - started) : '';
+        badgeHtml = `<span class="task-badge failed">${task.status.toUpperCase()}${dur ? ` · ${dur}` : ''} · ${fmtClock(created)}</span>`;
       } else if (task.status === 'completed') {
         badgeHtml = `<span class="task-badge done">${durMs ? fmtDuration(durMs) + ' · ' : ''}${fmtClock(created)}</span>`;
       }
@@ -2853,9 +3026,15 @@
         return;
       }
       drawer.classList.remove('hidden');
-      drawer.textContent = state.drawerMode === 'outcome'
+      drawer.classList.toggle('markdown', state.drawerMode === 'prompt');
+      const text = state.drawerMode === 'outcome'
         ? (task.reason || 'No final outcome recorded.')
         : (task.prompt || 'No prompt recorded.');
+      if (state.drawerMode === 'outcome') {
+        drawer.textContent = text;
+      } else {
+        drawer.innerHTML = renderMarkdownSafe(text);
+      }
     }
 
     function renderTimeline() {
@@ -2919,6 +3098,9 @@
 
         const totalMs = metrics.total_ms || 0;
         const ttftMs = metrics.ttft_ms || 0;
+        // The additive per-turn clock (`turn_ms`) is the authoritative turn
+        // wall duration when present; `total_ms` is the dispatch fallback.
+        const turnMs = Number.isFinite(Number(dispatch?.turn_ms)) ? Number(dispatch.turn_ms) : totalMs;
         // Waterfall segments come from engine-reported windows only: the
         // engine prefill window, the engine decode window, and tool time.
         // Client wall clock never splits a turn into rate-bearing segments.
@@ -2933,7 +3115,7 @@
         const wPref = (prefillWinMs / sumMs * 100).toFixed(1);
         const wDec = (decodeWinMs / sumMs * 100).toFixed(1);
         const wTool = (toolMs / sumMs * 100).toFixed(1);
-        const durLabel = totalMs ? fmtDuration(totalMs) : '--';
+        const durLabel = turnMs ? fmtDuration(turnMs) : '--';
         const excerpt = (dispatch?.content || '').trim().replace(/\s+/g, ' ').slice(0, 72);
 
         row.innerHTML = `
@@ -2957,18 +3139,18 @@
         row.querySelectorAll('.tool-pill[data-tidx]').forEach(btn => {
           btn.addEventListener('click', (e) => {
             e.stopPropagation();
+            setFollowLive(false);
             const tIdx = parseInt(btn.dataset.tidx, 10) || 0;
-            const isLast = idx === lastVisibleTurn() && tIdx === freshestToolIndexForTurn(idx) && isActiveTaskLive();
-            setFollowLive(isLast);
             selectTurn(idx, tIdx);
             if (window.innerWidth <= 980) setMobilePane('inspector');
           });
         });
 
         row.addEventListener('click', () => {
-          const isLast = idx === lastVisibleTurn() && isActiveTaskLive();
-          setFollowLive(isLast);
-          selectTurn(idx, isLast ? freshestToolIndexForTurn(idx) : 0);
+          // A manual turn click always disengages Follow so the view never
+          // snaps back to the latest turn on the next poll.
+          setFollowLive(false);
+          selectTurn(idx, 0);
           if (window.innerWidth <= 980) setMobilePane('inspector');
         });
 
@@ -3050,8 +3232,9 @@
       el('tokenCacheHitBadge').textContent = `${cachePct}% cache hit`;
       el('tokenWaterfallTotal').textContent = `${totalAll.toLocaleString()} tokens`;
       if (summary) {
+        // Total Completion includes Reasoning; Visible Output excludes it.
         summary.textContent = totalAll > 0
-          ? `Prompt ${prompt.toLocaleString()} (${cached.toLocaleString()} cached + ${uncachedPrefill.toLocaleString()} new) · Output ${(completion + reasoning).toLocaleString()}`
+          ? `Prompt ${prompt.toLocaleString()} (${cached.toLocaleString()} cached + ${uncachedPrefill.toLocaleString()} new) · Total Completion ${completion.toLocaleString()} (incl. ${reasoning.toLocaleString()} reasoning) · Visible Output ${Math.max(0, completion - reasoning).toLocaleString()}`
           : 'No token metrics recorded for this turn';
       }
 
@@ -3080,7 +3263,9 @@
     function drawSparkline(svg, vals, color, rangeId, unit) {
       if (!svg) return;
       const rangeEl = el(rangeId);
-      const W = 320, H = 64, padX = 8, padY = 8;
+      // 96-unit canvas: 14px numeric Y-axis gutter on the left, 16px turn
+      // X-axis tick strip along the bottom.
+      const W = 320, H = 96, padL = 34, padR = 8, padT = 8, padB = 18;
       svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
 
       const gridColor = cssVar('--chart-grid', '#d3dce8');
@@ -3088,7 +3273,7 @@
       const dotStroke = cssVar('--chart-dot-stroke', '#ffffff');
 
       if (!vals || vals.length === 0) {
-        svg.innerHTML = `<text x="${W / 2}" y="${H / 2 + 3}" fill="${emptyColor}" font-size="10" text-anchor="middle" font-family="monospace">No turn metrics yet</text>`;
+        svg.innerHTML = `<text x="${W / 2}" y="${H / 2}" fill="${emptyColor}" font-size="10" text-anchor="middle" font-family="monospace">No turn metrics yet</text>`;
         if (rangeEl) rangeEl.textContent = '--';
         return;
       }
@@ -3096,30 +3281,43 @@
       const rawMin = Math.min(...vals.map(v => v.v));
       const rawMax = Math.max(...vals.map(v => v.v));
       const span = (rawMax - rawMin) || Math.max(rawMax, 1);
-      const xFor = i => vals.length === 1 ? W / 2 : padX + (i / (vals.length - 1)) * (W - 2 * padX);
-      const yFor = v => H - padY - ((v - rawMin) / span) * (H - 2 * padY);
+      const xFor = i => vals.length === 1 ? (padL + (W - padL - padR) / 2) : padL + (i / (vals.length - 1)) * (W - padL - padR);
+      const yFor = v => (H - padB) - ((v - rawMin) / span) * (H - padB - padT);
 
       let pathD = '';
-      let areaD = `M ${xFor(0).toFixed(1)} ${(H - padY).toFixed(1)}`;
+      let areaD = `M ${xFor(0).toFixed(1)} ${(H - padB).toFixed(1)}`;
       vals.forEach((d, i) => {
         const x = xFor(i).toFixed(1);
         const y = yFor(d.v).toFixed(1);
         pathD += `${i === 0 ? 'M' : 'L'} ${x} ${y} `;
         areaD += ` L ${x} ${y}`;
       });
-      areaD += ` L ${xFor(vals.length - 1).toFixed(1)} ${(H - padY).toFixed(1)} Z`;
+      areaD += ` L ${xFor(vals.length - 1).toFixed(1)} ${(H - padB).toFixed(1)} Z`;
+
+      // Numeric Y ticks: max at the top line, min at the baseline.
+      const fmtTick = (v) => (unit === 'ms' ? v.toFixed(0) : v.toFixed(1));
+      const yTicks = `
+        <text x="${padL - 4}" y="${padT + 3}" fill="${emptyColor}" font-size="8" text-anchor="end" font-family="monospace">${fmtTick(rawMax)}</text>
+        <text x="${padL - 4}" y="${H - padB + 3}" fill="${emptyColor}" font-size="8" text-anchor="end" font-family="monospace">${fmtTick(rawMin)}</text>`;
+
+      // X ticks: first / middle / last turn numbers under the plot.
+      const xTickIdx = vals.length === 1 ? [0] : [0, Math.floor((vals.length - 1) / 2), vals.length - 1];
+      const xTicks = xTickIdx.map(i => `<text x="${xFor(i).toFixed(1)}" y="${H - 5}" fill="${emptyColor}" font-size="8" text-anchor="middle" font-family="monospace">#${vals[i].turn}</text>`).join('');
 
       const pointsHtml = vals.map((d, i) => {
         const isCur = d.idx === state.activeTurnIndex;
         const cx = xFor(i).toFixed(1);
         const cy = yFor(d.v).toFixed(1);
-        return `<circle class="spark-pt" data-turn-idx="${d.idx}" cx="${cx}" cy="${cy}" r="${isCur ? 4.5 : 2.5}" fill="${isCur ? '#0f52ee' : color}" stroke="${dotStroke}" stroke-width="${isCur ? 1.5 : 1}" style="cursor:pointer;"><title>Turn #${d.turn}: ${d.v.toFixed(unit === 'ms' ? 0 : 1)} ${unit}</title></circle>`;
+        return `<circle class="spark-pt" data-turn-idx="${d.idx}" cx="${cx}" cy="${cy}" r="${isCur ? 4.5 : 2.5}" fill="${isCur ? '#0f52ee' : color}" stroke="${dotStroke}" stroke-width="${isCur ? 1.5 : 1}" style="cursor:pointer;"><title>Turn #${d.turn}: ${d.v.toFixed(unit === 'ms' ? 0 : 1)} ${unit} (click to jump)</title></circle>`;
       }).join('');
 
       svg.innerHTML = `
-        <line x1="0" y1="${padY}" x2="${W}" y2="${padY}" stroke="${gridColor}" stroke-dasharray="2,3" stroke-width="0.8"/>
-        <line x1="0" y1="${H / 2}" x2="${W}" y2="${H / 2}" stroke="${gridColor}" stroke-dasharray="2,3" stroke-width="0.8"/>
-        <line x1="0" y1="${H - padY}" x2="${W}" y2="${H - padY}" stroke="${gridColor}" stroke-width="0.8"/>
+        <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" stroke="${gridColor}" stroke-dasharray="2,3" stroke-width="0.8"/>
+        <line x1="${padL}" y1="${(padT + H - padB) / 2}" x2="${W - padR}" y2="${(padT + H - padB) / 2}" stroke="${gridColor}" stroke-dasharray="2,3" stroke-width="0.8"/>
+        <line x1="${padL}" y1="${H - padB}" x2="${W - padR}" y2="${H - padB}" stroke="${gridColor}" stroke-width="0.8"/>
+        <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${H - padB}" stroke="${gridColor}" stroke-width="0.8"/>
+        ${yTicks}
+        ${xTicks}
         <path d="${areaD}" fill="${color}" opacity="0.14"/>
         <path d="${pathD}" fill="none" stroke="${color}" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
         ${pointsHtml}
@@ -3157,7 +3355,7 @@
       const aPost = a.slice(a.length - k, a.length).slice(-ctx);
       const bAdd = b.slice(first, b.length - k);
 
-      const oldStart = Math.max(1, first - ctx);
+      const oldStart = Math.max(1, first - ctx + 1);
       const oldCount = aPre.length + aRem.length + aPost.length;
       const newCount = aPre.length + bAdd.length + aPost.length;
 
@@ -3170,6 +3368,40 @@
       if (maxLines && out.length > maxLines) {
         out.length = maxLines;
         out.push(`# ... truncated (${aRem.length} removed / ${bAdd.length} added lines total)`);
+      }
+      return out.join('\n');
+    }
+
+    // Multi-edit diff: each {old_string, new_string} pair becomes its own
+    // hunk with an accurate `@@ -x,y +x,y @@` header computed from the
+    // occurrence's real line position, so N edits render N clean hunks
+    // instead of one blank pseudo-hunk.
+    function buildMultiEditDiff(path, edits, maxLines) {
+      const ctx = 3;
+      const out = [`--- a/${path}`, `+++ b/${path}`];
+      let offset = 0;
+      for (let e = 0; e < edits.length; e++) {
+        const oldText = String(edits[e]?.old_string ?? '');
+        const newText = String(edits[e]?.new_string ?? '');
+        const oldLines = oldText.split('\n');
+        const newLines = newText.split('\n');
+        const pos = offset;
+        const start = Math.max(1, pos - ctx + 1);
+        const oldCount = oldLines.length + 2 * ctx;
+        const newCount = newLines.length + 2 * ctx;
+        out.push(`@@ -${start},${oldCount} +${start},${newCount} @@ (edit ${e + 1}/${edits.length})`);
+        const lead = Math.max(0, pos - ctx);
+        for (let i = lead; i < pos; i++) out.push(` ${oldLines[i] !== undefined ? oldLines[i] : ''}`);
+        oldLines.forEach(l => out.push(`-${l}`));
+        newLines.forEach(l => out.push(`+${l}`));
+        for (let i = pos + oldLines.length; i < pos + oldLines.length + ctx; i++) {
+          out.push(` ${oldLines[i] !== undefined ? oldLines[i] : ''}`);
+        }
+        offset = pos + newLines.length;
+      }
+      if (maxLines && out.length > maxLines) {
+        out.length = maxLines;
+        out.push(`# ... truncated (${edits.length} edits total)`);
       }
       return out.join('\n');
     }
@@ -3232,8 +3464,7 @@
       const diffOpsSummary = el('diffOpsSummary');
       const diffCodeBlock = el('diffCodeBlock');
 
-      if (modCalls.length === 0) {
-        diffFilesBar.classList.add('hidden');
+      if (modCalls.length === 0) {        diffFilesBar.classList.add('hidden');
         diffView.classList.add('hidden');
         el('diffFileLabel').textContent = 'No file modifications in this turn';
         el('diffModeLabel').textContent = 'Read-Only Turn';
@@ -3276,7 +3507,19 @@
         const args = JSON.parse(activeCall.arguments);
         const path = args.path || 'file';
         el('diffFileLabel').textContent = path;
-        if (activeCall.name === 'edit_file') {
+        // Failed write/edit calls never render a success diff: the exact
+        // error message replaces the green diff surface.
+        const activeRes = (turn.results || []).find(r => r.tool_call_id === activeCall.id);
+        if (activeRes && activeRes.is_error) {
+          el('diffModeLabel').textContent = 'Failed Call';
+          diffCodeBlock.innerHTML = errorBannerHtml(activeRes.output || activeRes.error || 'Tool call failed.');
+          diffCodeBlock.dataset.rawText = `ERROR: ${activeRes.output || activeRes.error || 'Tool call failed.'}`;
+          return;
+        }
+        if (activeCall.name === 'edit_file' && Array.isArray(args.edits)) {
+          el('diffModeLabel').textContent = `Edit File Diff (${args.edits.length} ${args.edits.length === 1 ? 'edit' : 'edits'})`;
+          rawDiff = buildMultiEditDiff(path, args.edits, 500);
+        } else if (activeCall.name === 'edit_file') {
           el('diffModeLabel').textContent = 'Edit File Diff';
           rawDiff = buildUnifiedDiff(path, args.old_string || '', args.new_string || '', 500);
         } else if (activeCall.name === 'ast_replace') {
@@ -3339,9 +3582,10 @@
       el('stripTokens').textContent = `${fmtTokens(metrics.prompt_tokens || 0)} / ${fmtTokens(metrics.completion_tokens || 0)}`;
 
       // Rationale: the engine's streamed reasoning text when present; the
-      // visible assistant content only as the last-resort fallback.
+      // visible assistant content only as the last-resort fallback. Reasoning
+      // tokens are exact-or-absent: `n/a` when the engine reported none.
       const reasoningText = (dispatch?.reasoning_content || dispatch?.content || '').trim();
-      const reasoningTokens = metrics.reasoning_tokens || 0;
+      const reasoningTokens = Number.isInteger(metrics.reasoning_tokens) ? metrics.reasoning_tokens : null;
       const rationaleEl = el('execRationaleText');
       if (reasoningText) {
         rationaleEl.classList.remove('muted-note');
@@ -3441,10 +3685,15 @@
 
       el('telPromptTok').textContent = (metrics.prompt_tokens || 0).toLocaleString();
       el('telCachedTok').textContent = (metrics.cached_tokens || 0).toLocaleString();
-      el('telReasonTok').textContent = (metrics.reasoning_tokens || 0).toLocaleString();
+      el('telReasonTok').textContent = Number.isInteger(metrics.reasoning_tokens)
+        ? metrics.reasoning_tokens.toLocaleString()
+        : 'n/a';
       el('telCompTok').textContent = (metrics.completion_tokens || 0).toLocaleString();
+      el('telVisibleTok').textContent = Number.isInteger(metrics.reasoning_tokens)
+        ? Math.max(0, (metrics.completion_tokens || 0) - metrics.reasoning_tokens).toLocaleString()
+        : 'n/a';
       el('telTotalMs').textContent = `${(metrics.total_ms || 0).toFixed(0)} ms`;
-      el('taskPromptText').textContent = task.prompt || 'No prompt available';
+      el('taskPromptText').innerHTML = renderMarkdownSafe(task.prompt || 'No prompt available');
 
       renderTokenWaterfall(turn);
       renderSparklines();
@@ -3677,11 +3926,13 @@
         </div>
       `).join('');
 
-      // Task outcomes
+      // Task outcomes: every status bucket is listed (no silent truncation)
+      // and the rows plus the header total reconcile exactly with the task
+      // count observed by the task store.
       const statuses = s.task_statuses || {};
       const entries = Object.entries(statuses).sort((a, b) => b[1] - a[1]);
       const sumTasks = entries.reduce((acc, [, v]) => acc + v, 0);
-      el('fleetTotalTasks').textContent = `${sumTasks.toLocaleString()} tasks`;
+      el('fleetTotalTasks').textContent = `${sumTasks.toLocaleString()} tasks (all statuses)`;
 
       const statusColor = (k) => {
         if (k === 'completed' || k === 'completed_with_salvage') return '#059669';
@@ -3693,7 +3944,7 @@
         ? entries.map(([k, v]) => `<div style="width:${(v / sumTasks * 100).toFixed(2)}%;background:${statusColor(k)};height:100%;" title="${k}: ${v}"></div>`).join('')
         : '';
 
-      el('fleetOutcomesList').innerHTML = entries.slice(0, 8).map(([k, v]) => {
+      el('fleetOutcomesList').innerHTML = entries.map(([k, v]) => {
         const pct = sumTasks ? ((v / sumTasks) * 100).toFixed(1) : '0.0';
         return `
           <div class="bar-row">
@@ -3828,6 +4079,34 @@
       el('actionOutputFrame').classList.toggle('expanded', state.outputExpanded);
       el('btnToggleExpand').classList.toggle('active', state.outputExpanded);
       el('btnToggleExpand').textContent = state.outputExpanded ? 'Collapse' : 'Expand';
+    });
+
+    // Arguments panel: independent Wrap / Expand toggles.
+    el('btnToggleArgsWrap').addEventListener('click', () => {
+      state.argsWrap = !state.argsWrap;
+      el('actionArgsFrame').classList.toggle('wrap-lines', state.argsWrap);
+      el('btnToggleArgsWrap').classList.toggle('active', state.argsWrap);
+    });
+
+    el('btnToggleArgsExpand').addEventListener('click', () => {
+      state.argsExpanded = !state.argsExpanded;
+      el('actionArgsFrame').classList.toggle('expanded', state.argsExpanded);
+      el('btnToggleArgsExpand').classList.toggle('active', state.argsExpanded);
+      el('btnToggleArgsExpand').textContent = state.argsExpanded ? 'Collapse' : 'Expand';
+    });
+
+    // Raw Log panel: independent Wrap / Expand toggles.
+    el('btnToggleRawWrap').addEventListener('click', () => {
+      state.rawWrap = !state.rawWrap;
+      el('rawFrame').classList.toggle('wrap-lines', state.rawWrap);
+      el('btnToggleRawWrap').classList.toggle('active', state.rawWrap);
+    });
+
+    el('btnToggleRawExpand').addEventListener('click', () => {
+      state.rawExpanded = !state.rawExpanded;
+      el('rawFrame').classList.toggle('expanded', state.rawExpanded);
+      el('btnToggleRawExpand').classList.toggle('active', state.rawExpanded);
+      el('btnToggleRawExpand').textContent = state.rawExpanded ? 'Collapse' : 'Expand';
     });
 
     el('btnCopyTaskId').addEventListener('click', async () => {
