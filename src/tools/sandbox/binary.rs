@@ -16,8 +16,17 @@ use super::SandboxError;
 pub fn check_binary(path: &Path) -> Result<PathBuf, SandboxError> {
     let mut f = fs::File::open(path)?;
     let mut buf = vec![0u8; 4096];
-    let n = f.read(&mut buf)?;
-    buf.truncate(n);
+    // Loop the read until the buffer fills or EOF: a pipe/FIFO source can
+    // return short reads, and truncating on the first one would misclassify
+    // a binary file whose header arrived split across reads.
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match f.read(&mut buf[filled..])? {
+            0 => break,
+            n => filled += n,
+        }
+    }
+    buf.truncate(filled);
     if content_inspector::inspect(&buf).is_binary() {
         let (detected_type, reason) = match infer::get(&buf) {
             Some(kind) => (

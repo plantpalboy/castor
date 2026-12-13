@@ -49,9 +49,6 @@ pub enum ExtError {
     /// A `tools/call` request failed (transport, protocol, or server error).
     #[error("call failed: {0}")]
     CallFailed(String),
-    /// A tool result exceeded the size cap and could not be represented.
-    #[error("result too large: {0} bytes (cap {1})")]
-    ResultTooLarge(usize, usize),
 }
 
 /// A frozen tool: the raw server-side name plus its schema, captured once at
@@ -189,17 +186,34 @@ impl ExtensionBridge {
         // Capture the PID before `serve` consumes the transport.
         let pid = transport.id();
 
-        // Handshake: `initialize` + `notifications/initialized`.
-        let service = tokio::time::timeout(HANDSHAKE_TIMEOUT, ().serve(transport))
+        // Handshake: `initialize` + `notifications/initialized`. Every
+        // post-spawn failure (handshake timeout/error, `tools/list`
+        // timeout/error) kills the captured child tree before returning: a
+        // half-initialized MCP server must never linger.
+        let service = match tokio::time::timeout(HANDSHAKE_TIMEOUT, ().serve(transport))
             .await
-            .map_err(|_| ExtError::HandshakeFailed("initialize timed out".to_string()))?
-            .map_err(|e| ExtError::HandshakeFailed(e.to_string()))?;
+            .map_err(|_| ExtError::HandshakeFailed("initialize timed out".to_string()))
+            .and_then(|r| r.map_err(|e| ExtError::HandshakeFailed(e.to_string())))
+        {
+            Ok(service) => service,
+            Err(e) => {
+                kill_group(pid);
+                return Err(e);
+            }
+        };
 
         // List tools once; the set is frozen for the dispatch.
-        let list = tokio::time::timeout(CALL_TIMEOUT, service.peer().list_tools(None))
+        let list = match tokio::time::timeout(CALL_TIMEOUT, service.peer().list_tools(None))
             .await
-            .map_err(|_| ExtError::HandshakeFailed("tools/list timed out".to_string()))?
-            .map_err(|e| ExtError::HandshakeFailed(e.to_string()))?;
+            .map_err(|_| ExtError::HandshakeFailed("tools/list timed out".to_string()))
+            .and_then(|r| r.map_err(|e| ExtError::HandshakeFailed(e.to_string())))
+        {
+            Ok(list) => list,
+            Err(e) => {
+                kill_group(pid);
+                return Err(e);
+            }
+        };
 
         let name = derive_server_name(command, args);
         let mut tools = HashMap::new();
@@ -277,15 +291,29 @@ impl ExtensionBridge {
             .map_err(|_| ExtError::CallFailed("call timed out".to_string()))?
             .map_err(|e| ExtError::CallFailed(e.to_string()))?;
 
-        let text = result
+        // Join the text blocks without per-block cloning: the total length
+        // is known up front, so one allocation carries the whole result.
+        let total: usize = result
             .content
             .iter()
             .filter_map(|b| match b {
-                ContentBlock::Text(t) => Some(t.text.clone()),
+                ContentBlock::Text(t) => Some(t.text.len()),
                 _ => None,
             })
-            .collect::<Vec<_>>()
-            .join("\n");
+            .sum();
+        let mut text = String::with_capacity(total.saturating_add(
+            result.content.len().saturating_sub(1),
+        ));
+        let mut first = true;
+        for b in &result.content {
+            if let ContentBlock::Text(t) = b {
+                if !first {
+                    text.push('\n');
+                }
+                first = false;
+                text.push_str(&t.text);
+            }
+        }
 
         // MCP servers signal a failed tool execution via the structured
         // `isError` flag, not by returning a protocol-level error. The runner
@@ -1147,10 +1175,6 @@ for line in sys.stdin:
         assert_eq!(
             ExtError::CallFailed("nope".into()).to_string(),
             "call failed: nope"
-        );
-        assert_eq!(
-            ExtError::ResultTooLarge(100, 50).to_string(),
-            "result too large: 100 bytes (cap 50)"
         );
     }
 }

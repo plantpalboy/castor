@@ -7,6 +7,8 @@
 //! appear. Anything the classifier is not certain about stays on the
 //! serialized Phase-3 barrier.
 
+use super::scanner;
+
 /// Programs whose every invocation is a pure read.
 const UNCONDITIONAL: &[&str] = &["ls", "cat", "head", "tail", "wc", "pwd", "echo", "rg", "grep"];
 
@@ -28,8 +30,8 @@ const FLAGS: &[(&str, &[&str])] = &[
     ("wc", &["-l", "-c", "-w", "-m", "--lines", "--bytes", "--words", "--chars"]),
     ("rg", &["-n", "-F", "-w", "-v", "-e", "-A", "-B", "-C", "--line-number", "--fixed-strings", "--word-regexp", "--invert-match", "--regexp", "--after-context", "--before-context", "--context"]),
     ("grep", &["-n", "-r", "-R", "-F", "-w", "-v", "-c", "-l", "-e", "-A", "-B", "-C", "--line-number", "--recursive", "--fixed-strings", "--word-regexp", "--invert-match", "--count", "--files-with-matches", "--regexp", "--after-context", "--before-context", "--context"]),
-    ("gh", &["--repo", "--limit", "--json", "--state", "--author", "--base", "--head", "--web"]),
-    ("cargo", &["--quiet", "--offline", "--manifest-path", "--all-features", "--no-default-features"]),
+    ("gh", &["--repo", "--limit", "--json", "--state", "--author", "--base", "--head"]),
+    ("cargo", &["--quiet", "--offline", "--manifest-path", "--all-features", "--no-default-features", "--no-deps"]),
 ];
 
 fn flag_allowlist(program: &str) -> Option<&'static [&'static str]> {
@@ -49,10 +51,17 @@ fn subcommand_allowlist(program: &str) -> Option<(&'static [&'static str], &'sta
 /// Strip the path (and `.exe`) from a program token, matching how the
 /// scanner resolves command names.
 fn program_name(token: &str) -> String {
-    let last = token.rsplit(['/', '\\']).next().unwrap_or(token);
-    last.strip_suffix(".exe")
-        .unwrap_or(last)
-        .to_ascii_lowercase()
+    scanner::command_name(token)
+}
+
+/// Flags that turn a read-only `git` subcommand into a mutating or
+/// arbitrary-code-execution invocation (`git log --output=/etc/passwd`,
+/// `git diff --ext-diff`): never qualify for the read lane.
+const GIT_DISQUALIFYING_FLAGS: &[&str] = &["--output", "--ext-diff"];
+
+fn git_flag_disqualifies(tok: &str) -> bool {
+    let name = tok.split('=').next().unwrap_or(tok);
+    GIT_DISQUALIFYING_FLAGS.contains(&name)
 }
 
 /// The first positional (non-flag, non-flag-value) tokens of a segment, so
@@ -91,8 +100,13 @@ fn segment_is_read_only(segment: &str) -> bool {
 
     if program == "git" {
         // `git` itself spans read and write subcommands; only an explicit
-        // read-only subcommand (the first positional token) qualifies.
-        let sub = positional_tokens(&tokens[1..])
+        // read-only subcommand (the first positional token) qualifies, and
+        // output-writing / external-diff flags disqualify the segment.
+        let rest = &tokens[1..];
+        if rest.iter().any(|t| git_flag_disqualifies(t)) {
+            return false;
+        }
+        let sub = positional_tokens(rest)
             .first()
             .map(|s| s.to_ascii_lowercase());
         return matches!(
@@ -104,6 +118,30 @@ fn segment_is_read_only(segment: &str) -> bool {
     if let Some((subs, actions)) = subcommand_allowlist(&program) {
         // Only the subcommand and the action tokens are positionally
         // meaningful; trailing operands (issue numbers, paths) are inert.
+        // Flags, however, must be allowlisted for the program: an unlisted
+        // flag (e.g. `gh … --web`) disqualifies the segment.
+        let allowed_flags = flag_allowlist(&program).unwrap_or(&[]);
+        let mut expect_value = false;
+        for tok in &tokens[1..] {
+            if expect_value {
+                expect_value = false;
+                continue;
+            }
+            if !tok.starts_with('-') {
+                continue;
+            }
+            let name = tok.split('=').next().unwrap_or(tok);
+            if !allowed_flags.contains(&name) {
+                return false;
+            }
+            expect_value = matches!(
+                name,
+                "--repo" | "--limit" | "--manifest-path" | "--after-context"
+                    | "--before-context" | "--context" | "--regexp"
+            );
+        }
+        // Plain operands (issue numbers, paths, `--no-deps`-style longs
+        // already checked above) are inert for the subcommand decision.
         let positionals = positional_tokens(&tokens[1..]);
         return match positionals.first() {
             Some(sub) => {
@@ -269,6 +307,13 @@ mod tests {
             "echo $HOME",
             "echo {a..b}",
             "git status > out.txt",
+            // Output-writing / external-diff flags turn a read-only git
+            // subcommand into a write or arbitrary-code-execution path.
+            "git log --output=/etc/passwd",
+            "git diff --ext-diff",
+            "git show --output=x",
+            // `--web` is no longer an allowlisted gh flag.
+            "gh pr view --web",
         ] {
             assert!(!ok(cmd), "must be rejected: {cmd}");
         }

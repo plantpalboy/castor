@@ -82,7 +82,6 @@ const SYSTEM_DIRS: &[&str] = &[
     "/c/program files",
     "/c/program files (x86)",
 ];
-const MAX_UNWRAP_DEPTH: usize = 4;
 /// Upper bound for group recursion (`(...)`, `{...}`). Group nesting is
 /// *provably* acyclic — each recursive level strictly shortens the string —
 /// so this cap is a **stack-usage** bound, not a coverage one.
@@ -604,7 +603,8 @@ fn split_segments(cmd: &str) -> Vec<String> {
 // Path normalization
 // ---------------------------------------------------------------------------
 
-fn command_name(token: &str) -> String {
+pub(crate) fn command_name(token: &str) -> String {
+    let token = token.trim_start_matches('\\');
     let parts: Vec<&str> = token.split(['/', '\\']).collect();
     let last = parts.last().unwrap_or(&"").to_ascii_lowercase();
     // Strip the Windows executable extension so path-qualified spellings
@@ -968,16 +968,176 @@ fn is_win_user_account(p: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Shell wrapper recursion
+// Shell wrapper unwrapping
 // ---------------------------------------------------------------------------
 
-fn shell_wrapper(name: &str) -> Option<(&'static [&'static str], &'static str)> {
-    match name {
-        "bash" | "sh" | "dash" | "zsh" => Some((&["-c"], "single")),
-        "cmd" | "cmd.exe" => Some((&["/c"], "rest")),
-        "powershell" | "pwsh" => Some((&["-command"], "single")),
-        _ => None,
+/// Recognize a shell wrapper interpreter by its command name.
+fn shell_wrapper(name: &str) -> bool {
+    matches!(
+        name,
+        "bash" | "sh" | "dash" | "zsh" | "cmd" | "cmd.exe" | "powershell" | "pwsh"
+    )
+}
+
+/// PowerShell/PwSH flags that carry an undecodable base64 payload: the real
+/// command cannot be scanned, so the segment fails closed.
+const POWERSHELL_ENCODED_FLAGS: &[&str] = &["-encodedcommand", "-enc", "-e"];
+
+/// POSIX-shell flags whose value is a separate token: the flag and its
+/// value carry no inspectable command, so the scan steps over both.
+const WRAPPER_VALUE_FLAGS: &[&str] = &["-e", "-O", "-s", "-u", "-o"];
+
+/// The payload token of a single-token wrapper flag: `cmd /c:"dir"`,
+/// `bash -c'rm -rf /'`.
+fn attached_flag_payload(token: &str) -> Option<&str> {
+    let lower = token.to_ascii_lowercase();
+    for prefix in ["-c", "-lc", "-command", "/c", "/k"] {
+        if let Some(rest) = lower.strip_prefix(prefix)
+            && !rest.is_empty()
+        {
+            return Some(&token[prefix.len()..]);
+        }
     }
+    None
+}
+
+/// Outcome of locating the wrapped command inside a wrapper invocation.
+enum WrapperUnwrap {
+    /// `(start, end)`: tokens in `[start, end)` form the wrapped command
+    /// string to scan recursively.
+    Inner(usize, usize),
+    /// The wrapper could not be unwrapped safely (encoded payload, unknown
+    /// flag, missing command): fail closed on the remaining tokens.
+    FailClosed,
+}
+
+/// Fail-closed scan for a wrapper segment that could not be unwrapped:
+/// the token stream is re-walked as command positions — flags are stepped
+/// over, and every non-flag token is a candidate command — so a destructive
+/// invocation hidden behind unrecognized wrapper flags or quoting
+/// (`bash --rcfile x -c 'rm -rf /'`) is still refused.
+fn scan_tokens_fail_closed(
+    tokens: &[String],
+    from: usize,
+    cwd: &str,
+    home: &str,
+) -> Result<(), ShellPolicyError> {
+    // Re-tokenize the tail so a quoted payload (`bash --rcfile x -c 'rm -rf /'`)
+    // is split into words again, then check every non-flag token as a
+    // candidate command: flags are stepped over, and any destructive verb
+    // whose operand resolves to a protected root is refused.
+    let tail = tokens[from..].join(" ");
+    let mut saw_verb = false;
+    for tok in tokenize(&tail) {
+        if is_flag(&tok) {
+            continue;
+        }
+        let name = command_name(&tok);
+        if DETACHED.contains(&name.as_str()) {
+            return Err(ShellPolicyError::DetachedProcess(name));
+        }
+        if DESTRUCTIVE.contains(&name.as_str()) {
+            saw_verb = true;
+            continue;
+        }
+        if saw_verb {
+            let is_win = is_windows_context(&name, cwd, home);
+            let normalized = normalize_operand(&tok, cwd, home, is_win);
+            if is_protected_root(&normalized) {
+                return Err(ShellPolicyError::ProtectedRoot(tok.clone(), normalized));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Scan `tokens[start..]` past a shell wrapper's own flags for the flag that
+/// carries the wrapped command: `-c` / `-lc` / `-command` for POSIX shells
+/// and PowerShell (the command string is the next token), `/c` / `/k` for
+/// `cmd` (every remaining token is the command).
+///
+/// `-EncodedCommand` / `-enc` / `-e` on PowerShell are refused outright:
+/// their base64 payload cannot be scanned. Any flag outside the recognized
+/// wrapper set, or a missing command token, yields
+/// [`WrapperUnwrap::FailClosed`] — the caller scans the remaining tokens as
+/// command positions instead of letting the wrapper pass un-inspected.
+fn unwrap_shell(tokens: &[String], start: usize, name: &str) -> WrapperUnwrap {
+    let rest_style = matches!(name, "cmd" | "cmd.exe");
+    let mut j = start + 1;
+    while j < tokens.len() {
+        let tok = &tokens[j];
+        let lower = tok.to_ascii_lowercase();
+        if rest_style {
+            // `cmd /c <command>`: the first `/c` or `/k` switch introduces
+            // the command; every remaining token is its text.
+            if matches!(lower.strip_prefix('/'), Some("c") | Some("k"))
+                && !lower.contains(':')
+            {
+                return if j + 1 < tokens.len() {
+                    WrapperUnwrap::Inner(j + 1, tokens.len())
+                } else {
+                    WrapperUnwrap::FailClosed
+                };
+            }
+            // `cmd /d`, `cmd /v:off`, …: switchy but not the command switch;
+            // keep scanning for `/c` / `/k`.
+            if tok.starts_with('/') {
+                j += 1;
+                continue;
+            }
+            // A non-switch token ends the switch run without a command.
+            return WrapperUnwrap::FailClosed;
+        }
+        // POSIX shells and PowerShell: scan the flag run for the command
+        // flag. `-c` / `-lc` / `-command` carry the payload; `-e` / `-O` /
+        // `-s` / `-u` / `-o` consume a separate value token; any other flag
+        // is stepped over (its value is not inspectable, so the payload is
+        // looked for further along the run).
+        if is_flag(tok) {
+            if matches!(lower.as_str(), "-c" | "-lc") {
+                return if j + 1 < tokens.len() {
+                    WrapperUnwrap::Inner(j + 1, j + 2)
+                } else {
+                    WrapperUnwrap::FailClosed
+                };
+            }
+            // PowerShell `-Command` consumes every remaining token: the
+            // command string may span multiple arguments.
+            if matches!(name, "powershell" | "pwsh") && matches!(lower.as_str(), "-command") {
+                return if j + 1 < tokens.len() {
+                    WrapperUnwrap::Inner(j + 1, tokens.len())
+                } else {
+                    WrapperUnwrap::FailClosed
+                };
+            }
+            if matches!(name, "powershell" | "pwsh")
+                && POWERSHELL_ENCODED_FLAGS.contains(&lower.as_str())
+            {
+                return WrapperUnwrap::FailClosed;
+            }
+            // Single-token attached payload (`-c'rm -rf /'`).
+            if let Some(payload) = attached_flag_payload(tok) {
+                return if payload.trim().is_empty() {
+                    WrapperUnwrap::FailClosed
+                } else {
+                    WrapperUnwrap::Inner(j, j + 1)
+                };
+            }
+            if WRAPPER_VALUE_FLAGS.contains(&lower.as_str()) {
+                // `-o pipefail`-style flag with a separate value token: the
+                // value belongs to the flag, not to a wrapped command.
+                j += 2;
+                continue;
+            }
+            // Unrecognized flag: step over it and keep looking for the
+            // payload flag; a run that never yields one fails closed.
+            j += 1;
+            continue;
+        }
+        // A non-flag token ends the flag run without a command payload.
+        return WrapperUnwrap::FailClosed;
+    }
+    WrapperUnwrap::FailClosed
 }
 
 // ---------------------------------------------------------------------------
@@ -986,7 +1146,9 @@ fn shell_wrapper(name: &str) -> Option<(&'static [&'static str], &'static str)> 
 
 fn analyze_group(cmd: &str, cwd: &str, home: &str, depth: usize) -> Result<(), ShellPolicyError> {
     if depth >= MAX_GROUP_DEPTH {
-        return Ok(());
+        return Err(ShellPolicyError::ProhibitedPattern(
+            "group nesting exceeds the analysis depth limit".to_string(),
+        ));
     }
 
     // Literal spans (single-quoted strings, quoted-heredoc bodies) and
@@ -1057,7 +1219,9 @@ fn analyze_group(cmd: &str, cwd: &str, home: &str, depth: usize) -> Result<(), S
 
 fn analyze_case(cmd: &str, cwd: &str, home: &str, depth: usize) -> Result<(), ShellPolicyError> {
     if depth >= MAX_GROUP_DEPTH {
-        return Ok(());
+        return Err(ShellPolicyError::ProhibitedPattern(
+            "group nesting exceeds the analysis depth limit".to_string(),
+        ));
     }
     if !cmd.trim_start().to_ascii_lowercase().starts_with("case ") {
         return Ok(());
@@ -1157,7 +1321,9 @@ fn analyze_substitutions(
     depth: usize,
 ) -> Result<(), ShellPolicyError> {
     if depth >= MAX_GROUP_DEPTH {
-        return Ok(());
+        return Err(ShellPolicyError::ProhibitedPattern(
+            "group nesting exceeds the analysis depth limit".to_string(),
+        ));
     }
     // Literal spans (single-quoted strings and quoted-heredoc bodies) never
     // contain a live `$(...)` or backtick substitution. Double-quoted spans
@@ -1325,21 +1491,30 @@ fn analyze_segment(cmd: &str, cwd: &str, home: &str, depth: usize) -> Result<(),
 
     let name = command_name(&tokens[i]);
 
-    if let Some((flags, inner)) = shell_wrapper(&name) {
-        if depth < MAX_UNWRAP_DEPTH
-            && i + 1 < tokens.len()
-            && flags.contains(&tokens[i + 1].to_ascii_lowercase().as_str())
-        {
-            let inner_cmd = if inner == "single" {
-                tokens.get(i + 2).cloned()
-            } else {
-                (i + 2 < tokens.len()).then(|| tokens[i + 2..].join(" "))
-            };
-            if let Some(inner_cmd) = inner_cmd {
+    if shell_wrapper(&name) {
+        // Unwrap the shell wrapper's `-c` / `/c` payload and scan it, but do
+        // NOT return early: the surrounding segment's own redirections and
+        // trailing tokens (`bash -c 'echo x' > /etc/passwd`) stay subject to
+        // the checks below. A wrapper that cannot be unwrapped safely re-scans
+        // the remaining tokens as fresh command text (fail closed).
+        match unwrap_shell(&tokens, i, &name) {
+            WrapperUnwrap::Inner(start, end) => {
+                let inner_cmd = tokens[start..end].join(" ");
                 analyze_command(&inner_cmd, cwd, home, depth + 1)?;
             }
+            WrapperUnwrap::FailClosed => {
+                // Re-scan every token as a command position: quoting and
+                // flag-shaped tokens cannot hide a destructive invocation.
+                scan_tokens_fail_closed(&tokens, i, cwd, home)?;
+                // The wrapper's payload could not be inspected (no `-c`
+                // token, encoded payload, unrecognizable flags): refuse the
+                // segment outright rather than letting an un-inspectable
+                // shell invocation through.
+                return Err(ShellPolicyError::ProhibitedPattern(
+                    "shell wrapper invocation could not be inspected".to_string(),
+                ));
+            }
         }
-        return Ok(());
     }
 
     if DESTRUCTIVE.contains(&name.as_str()) {
@@ -1378,6 +1553,25 @@ fn analyze_segment(cmd: &str, cwd: &str, home: &str, depth: usize) -> Result<(),
         return Err(ShellPolicyError::ProhibitedPattern(
             "find -delete (recursive file deletion)".to_string(),
         ));
+    }
+
+    // `find ... -exec <cmd> {} \;`: the payload after the exec predicate is a
+    // full command, so it is scanned recursively like any other segment
+    // (`find . -exec rm -rf {} \;` must be refused).
+    if name == "find" {
+        for (k, tok) in tokens.iter().enumerate().skip(i + 1) {
+            if matches!(tok.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+                let payload_end = tokens[k + 1..]
+                    .iter()
+                    .position(|t| t == ";" || t == "+")
+                    .map(|p| k + 1 + p)
+                    .unwrap_or(tokens.len());
+                let payload = tokens[k + 1..payload_end].join(" ");
+                if !payload.trim().is_empty() {
+                    analyze_command(&payload, cwd, home, depth + 1)?;
+                }
+            }
+        }
     }
 
     // `git clean` with destructive force / directory / ignored-file flags

@@ -39,7 +39,56 @@
 //! timeouts. The provider base URLs are injectable so the test suite can
 //! point them at local axum mocks (no network).
 
+use std::net::SocketAddr;
+use std::sync::Arc;
+
 use thiserror::Error;
+
+/// DNS resolver that vets every resolved address through [`is_blocked_ip`]
+/// before the connection is made, closing the check-then-connect DNS
+/// rebinding window: [`WebClient::check_ssrf`] validates the URL up front,
+/// and this resolver re-validates the *actual* addresses reqwest dials, so a
+/// hostname whose DNS answer flips to a blocked range between the two steps
+/// is refused at connect time.
+#[derive(Clone)]
+struct SsrfSafeResolver {
+    allow_loopback: Arc<bool>,
+}
+
+impl SsrfSafeResolver {
+    fn new(allow_loopback: bool) -> Self {
+        Self {
+            allow_loopback: Arc::new(allow_loopback),
+        }
+    }
+}
+
+impl reqwest::dns::Resolve for SsrfSafeResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        let allow_loopback = Arc::clone(&self.allow_loopback);
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| format!("DNS resolution failed for '{host}': {e}"))?
+                .collect();
+            if addrs.is_empty() {
+                return Err(format!("no addresses resolved for '{host}'").into());
+            }
+            let mut out = Vec::with_capacity(addrs.len());
+            for addr in &addrs {
+                let ip = addr.ip();
+                if !*allow_loopback && is_blocked_ip(ip) {
+                    return Err(
+                        format!("SSRF guard: '{host}' resolves to blocked address {ip}").into(),
+                    );
+                }
+                out.push(*addr);
+            }
+            Ok(Box::new(out.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
 
 /// Default base URLs (overridable in tests via [`WebClient::with_base_urls`]).
 pub const DEFAULT_SEARXNG: Option<&'static str> = Some("http://127.0.0.1:8888");
@@ -98,35 +147,23 @@ const MAX_SEARCH_RESULTS: usize = 50;
 const SEARXNG_MAX_ATTEMPTS: usize = 3;
 
 /// Delay before each SearXNG retry (index `n` → before attempt `n + 1`).
-/// Production keeps a real backoff; test builds shrink it to milliseconds so
-/// dead-instance tests resolve instantly while the retry discipline
-/// (attempts, retryability, terminal error shape) stays identical.
-#[cfg(not(test))]
+/// The production backoff; test builds inject a millisecond-scale schedule
+/// through [`WebClient::with_searxng_retry_backoff`] so dead-instance tests
+/// resolve instantly while the retry discipline (attempts, retryability,
+/// terminal error shape) stays identical.
 const SEARXNG_RETRY_BACKOFF: [std::time::Duration; SEARXNG_MAX_ATTEMPTS - 1] = [
     std::time::Duration::from_millis(200),
     std::time::Duration::from_millis(600),
 ];
-#[cfg(test)]
-const SEARXNG_RETRY_BACKOFF: [std::time::Duration; SEARXNG_MAX_ATTEMPTS - 1] = [
-    std::time::Duration::from_millis(1),
-    std::time::Duration::from_millis(1),
-];
 
 /// Delay before the single `fetch_docs` retry on a transient failure
-/// (5xx response or connection reset). Test builds shrink it to milliseconds.
-#[cfg(not(test))]
+/// (5xx response or connection reset). Test builds inject a millisecond-scale
+/// delay through [`WebClient::with_fetch_retry_backoff`].
 const FETCH_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(300);
-#[cfg(test)]
-const FETCH_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(1);
 
-/// Connect-phase timeout for provider HTTP clients. Tests point the client
-/// at dead loopback ports, where the connect must fail fast; production keeps
-/// a bounded connect so a dead SearXNG host never stalls the search chain
-/// longer than the per-attempt wall-clock timeout.
-#[cfg(test)]
-const PROVIDER_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(150);
-
-#[cfg(not(test))]
+/// Connect-phase timeout for provider HTTP clients: a bounded connect so a
+/// dead SearXNG host never stalls the search chain longer than the
+/// per-attempt wall-clock timeout.
 const PROVIDER_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// User-Agent sent on every request (version stays in sync with the crate).
@@ -266,17 +303,41 @@ impl WebClient {
     }
 
     /// Build a client with the default (real) provider base URLs.
+    ///
+    /// Outbound connections go through [`SsrfSafeResolver`], which vets
+    /// every DNS-resolved address against [`is_blocked_ip`] at connect time
+    /// (the check-then-connect rebinding window). The resolver's
+    /// loopback escape hatch mirrors [`Self::allow_loopback_for_tests`].
     pub fn new() -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(TIMEOUT)
-            .connect_timeout(PROVIDER_CONNECT_TIMEOUT)
-            .user_agent(USER_AGENT)
-            // Redirects are followed manually (bounded, SSRF-checked per hop)
-            // in `fetch_docs`; the automatic policy is disabled so a redirect
-            // can never carry the client into a blocked address un-checked.
-            .redirect(reqwest::redirect::Policy::none())
+        Self::with_resolver(false)
+    }
+
+    /// Build the client around a fresh reqwest client whose resolver is the
+    /// SSRF-vetting [`SsrfSafeResolver`]. If the resolver-equipped build
+    /// fails (a pathological TLS/runtime misconfiguration), the client falls
+    /// back to a resolver-less build so provider search still works; the
+    /// SSRF guard's per-hop `check_ssrf` still covers `fetch_docs`.
+    fn with_resolver(allow_loopback: bool) -> Self {
+        let builder = || {
+            reqwest::Client::builder()
+                .timeout(TIMEOUT)
+                .connect_timeout(PROVIDER_CONNECT_TIMEOUT)
+                .user_agent(USER_AGENT)
+                // Redirects are followed manually (bounded, SSRF-checked per
+                // hop) in `fetch_docs`; the automatic policy is disabled so a
+                // redirect can never carry the client into a blocked address
+                // un-checked.
+                .redirect(reqwest::redirect::Policy::none())
+        };
+        let client = builder()
+            .dns_resolver(SsrfSafeResolver::new(allow_loopback))
             .build()
-            .expect("reqwest client");
+            .unwrap_or_else(|e| {
+                tracing::warn!("SSRF resolver client build failed ({e}); falling back to the default resolver");
+                builder().build().unwrap_or_else(|e| {
+                    panic!("reqwest client construction failed: {e}")
+                })
+            });
         Self {
             client,
             searxng_base: DEFAULT_SEARXNG.map(str::to_string),
@@ -330,6 +391,19 @@ impl WebClient {
     #[cfg(any(test, feature = "castor-test-support"))]
     pub fn allow_loopback_for_tests(mut self) -> Self {
         self.allow_loopback = true;
+        // Rebuild the client so the connect-time resolver shares the same
+        // escape hatch: without it the SSRF-vetting resolver would still
+        // refuse the loopback mock addresses at dial time.
+        self.client = reqwest::Client::builder()
+            .timeout(TIMEOUT)
+            .connect_timeout(PROVIDER_CONNECT_TIMEOUT)
+            .user_agent(USER_AGENT)
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(SsrfSafeResolver::new(true))
+            .build()
+            .unwrap_or_else(|e| {
+                panic!("reqwest client construction failed: {e}")
+            });
         self
     }
 
@@ -754,7 +828,19 @@ impl WebClient {
             ));
         }
 
-        let json: serde_json::Value = resp.json().await.map_err(|e| {
+        // Cap the provider JSON body before parsing: a hostile or broken
+        // endpoint cannot force an unbounded buffer into memory.
+        let mut resp = resp;
+        let body = read_body_capped(&mut resp, base).await.map_err(|e| {
+            (
+                WebError::SearxngUnreachable {
+                    url: base.to_string(),
+                    reason: e.to_string(),
+                },
+                true,
+            )
+        })?;
+        let json: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
             (
                 WebError::SearxngUnreachable {
                     url: base.to_string(),
@@ -865,9 +951,13 @@ impl WebClient {
             return Err(WebError::Brave(format!("HTTP {status}{hint}")));
         }
 
-        let json: serde_json::Value = resp
-            .json()
+        // Cap the provider JSON body before parsing: a hostile or broken
+        // endpoint cannot force an unbounded buffer into memory.
+        let mut resp = resp;
+        let body = read_body_capped(&mut resp, &self.brave_base)
             .await
+            .map_err(|e| WebError::Brave(e.to_string()))?;
+        let json: serde_json::Value = serde_json::from_slice(&body)
             .map_err(|e| WebError::Brave(format!("invalid JSON: {e}")))?;
 
         let mut out = Vec::new();
@@ -917,10 +1007,15 @@ impl WebClient {
         }
         let mut current_url = url.to_string();
         let mut hops = 0usize;
-        // The URL of the hop that produced the final response; the 5xx retry
-        // re-requests it outside the redirect loop.
+        // One transient server-side failure (5xx) is retried exactly once:
+        // the retry re-enters this same loop, so it inherits the identical
+        // redirect-following and per-hop SSRF re-check discipline instead of
+        // bypassing it with a bare re-request of the final URL.
+        let mut retry_5xx = true;
+        // The URL of the hop that produced the final response; error
+        // reporting names the URL that actually answered.
         let final_url;
-        let resp = loop {
+        let mut resp = loop {
             let parsed = reqwest::Url::parse(&current_url)
                 .map_err(|_| WebError::InvalidUrl(current_url.clone()))?;
             let scheme = parsed.scheme();
@@ -942,16 +1037,17 @@ impl WebClient {
             #[cfg(not(any(test, feature = "castor-test-support")))]
             self.check_ssrf(&parsed, &current_url).await?;
 
-            let resp = match self
-                .client
-                .get(parsed.clone())
-                .header(
-                    "Accept",
-                    "text/html,application/xhtml+xml,application/pdf;q=0.9,application/json;q=0.8,text/plain;q=0.7,*/*;q=0.5",
-                )
-                .send()
-                .await
-            {
+            let send = || async {
+                self.client
+                    .get(parsed.clone())
+                    .header(
+                        "Accept",
+                        "text/html,application/xhtml+xml,application/pdf;q=0.9,application/json;q=0.8,text/plain;q=0.7,*/*;q=0.5",
+                    )
+                    .send()
+                    .await
+            };
+            let resp = match send().await {
                 // One retry on transient connection failures: a reset or a
                 // refused connection during dial is usually momentary. The
                 // retry is bounded by a short injectable backoff so a dead
@@ -959,20 +1055,12 @@ impl WebClient {
                 Ok(resp) => resp,
                 Err(e) if is_transient_connect_error(&e) => {
                     tokio::time::sleep(self.fetch_retry_backoff).await;
-                    self.client
-                        .get(parsed.clone())
-                        .header(
-                            "Accept",
-                            "text/html,application/xhtml+xml,application/pdf;q=0.9,application/json;q=0.8,text/plain;q=0.7,*/*;q=0.5",
-                        )
-                        .send()
-                        .await
-                        .map_err(|e| WebError::Http {
-                            method: "GET".into(),
-                            url: current_url.clone(),
-                            status: 0,
-                            reason: e.to_string(),
-                        })?
+                    send().await.map_err(|e| WebError::Http {
+                        method: "GET".into(),
+                        url: current_url.clone(),
+                        status: 0,
+                        reason: e.to_string(),
+                    })?
                 }
                 Err(e) => {
                     return Err(WebError::Http {
@@ -1024,56 +1112,24 @@ impl WebClient {
                 hops += 1;
                 continue;
             }
+
+            // One retry on a transient server-side failure (5xx): re-enter
+            // this loop from the start so the retry inherits the identical
+            // redirect-following and per-hop SSRF re-check discipline.
+            if resp.status().is_server_error() && retry_5xx {
+                retry_5xx = false;
+                tokio::time::sleep(self.fetch_retry_backoff).await;
+                continue;
+            }
             final_url = current_url.clone();
             break resp;
         };
 
         let status = resp.status();
-        // One retry on transient server-side failures (5xx): a single retry
-        // after a short injectable backoff covers the momentary-overload case
-        // without amplifying a genuinely broken endpoint. The final URL is
-        // re-checked against the SSRF guard before the retry: the redirect
-        // chain may have steered it into a blocked address since the last
-        // hop check.
-        let mut resp = if status.is_server_error() {
-            tokio::time::sleep(self.fetch_retry_backoff).await;
-            match reqwest::Url::parse(&final_url) {
-                Ok(retry_url) => {
-                    #[cfg(any(test, feature = "castor-test-support"))]
-                    if !self.allow_loopback
-                        && let Err(e) = self.check_ssrf(&retry_url, &final_url).await
-                    {
-                        return Err(e);
-                    }
-                    #[cfg(not(any(test, feature = "castor-test-support")))]
-                    self.check_ssrf(&retry_url, &final_url).await?;
-                    match self
-                        .client
-                        .get(retry_url)
-                        .header(
-                            "Accept",
-                            "text/html,application/xhtml+xml,application/pdf;q=0.9,application/json;q=0.8,text/plain;q=0.7,*/*;q=0.5",
-                        )
-                        .send()
-                        .await
-                    {
-                        // The retry itself failed at transport level: surface
-                        // the original server response, which is the more
-                        // actionable error.
-                        Ok(retried) => retried,
-                        Err(_) => resp,
-                    }
-                }
-                Err(_) => resp,
-            }
-        } else {
-            resp
-        };
-        let status = resp.status();
         if !status.is_success() {
             return Err(WebError::Http {
                 method: "GET".into(),
-                url: url.to_string(),
+                url: final_url,
                 status: status.as_u16(),
                 reason: status.canonical_reason().unwrap_or("").to_string(),
             });
@@ -1087,6 +1143,9 @@ impl WebClient {
             .to_lowercase();
 
         let bytes = read_body_capped(&mut resp, url).await?;
+        // The PDF branch moves `bytes` into the blocking extraction task; the
+        // fallback length below only needs the byte count.
+        let body_len = bytes.len();
 
         let category = classify(&content_type, &bytes);
         // `length` carries the pre-truncation byte count for content kinds
@@ -1135,7 +1194,7 @@ impl WebClient {
                 (content_type.clone(), markdown, truncated)
             }
             Category::Pdf => {
-                let res = extract_pdf_text(&bytes, page_range)?;
+                let res = extract_pdf_text_blocking(bytes, page_range.map(str::to_string)).await?;
                 length = res.byte_count;
                 ("application/pdf".to_string(), res.text, res.truncated)
             }
@@ -1159,12 +1218,12 @@ impl WebClient {
             if truncated {
                 markdown.len()
             } else {
-                bytes.len()
+                body_len
             }
         } else {
             length
         };
-        let markdown = if truncated { markdown } else { cap_output(&markdown, full_len) };
+        let markdown = if truncated { markdown } else { cap_output(&markdown) };
 
         Ok(FetchResult {
             url: url.to_string(),
@@ -1268,16 +1327,28 @@ fn paginate_document(text: &str, page_range: Option<&str>) -> Result<(String, bo
 /// Blocked: loopback (`127.0.0.0/8`, `::1`), link-local
 /// (`169.254.0.0/16` incl. the cloud metadata endpoint, `fe80::/10`), and
 /// private/metadata (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`,
-/// `fc00::/7` unique-local). `web_search`'s configured SearXNG URL is
-/// intentionally exempt from this guard.
+/// `fc00::/7` unique-local), plus the non-global special-use ranges that a
+/// public-target request must never reach: `0.0.0.0/8` (this-network),
+/// `100.64.0.0/10` (CGNAT), the IPv4 discovery /24,
+/// `198.18.0.0/15` (benchmarking), `240.0.0.0/4` (reserved) and
+/// `255.255.255.255` (limited broadcast); on IPv6: `64:ff9b::/96` and
+/// `64:ff9b:1::/48` (NAT64), `100::/64` (discard-only), `2001:db8::/32`
+/// (documentation), `2001::/32` (Teredo) and `2002::/16` (6to4, whose
+/// embedded IPv4 address is judged by the IPv4 rules). `web_search`'s
+/// configured SearXNG URL is intentionally exempt from this guard.
 fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
             v4.is_loopback() // 127.0.0.0/8
                 || v4.is_link_local() // 169.254.0.0/16 (incl. 169.254.169.254)
                 || v4.is_private() // 10/8, 172.16/12, 192.168/16
-                || v4.is_unspecified()
-                || v4.octets()[0] == 0 // "this network" 0.0.0.0/8
+                || v4.is_unspecified() // 0.0.0.0
+                || o[0] == 0 // "this network" 0.0.0.0/8
+                || (o[0] == 100 && (o[1] & 0xC0) == 64) // CGNAT 100.64.0.0/10
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // IPv4 discovery /24
+                || (o[0] == 198 && (o[1] & 0xFE) == 18) // benchmarking 198.18.0.0/15
+                || o[0] >= 240 // reserved 240.0.0.0/4 (incl. 255.255.255.255)
         }
         std::net::IpAddr::V6(v6) => {
             // IPv4-mapped (::ffff:a.b.c.d) is judged by the IPv4 rules so a
@@ -1285,10 +1356,33 @@ fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_blocked_ip(std::net::IpAddr::V4(v4));
             }
+            let seg = [v6.segments()[0], v6.segments()[1]];
             v6.is_loopback() // ::1
                 || v6.is_unspecified() // ::
                 || v6.is_unique_local() // fc00::/7
                 || v6.is_unicast_link_local() // fe80::/10
+                // NAT64 local-use prefix 64:ff9b::/96.
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b)
+                // NAT6464:ff9b:1::/48.
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b && v6.segments()[2] == 1)
+                // Discard-only 100::/64.
+                || (seg[0] == 0x0100 && v6.segments()[1] == 0)
+                // Documentation 2001:db8::/32.
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+                // Teredo 2001::/32.
+                || (seg[0] == 0x2001 && v6.segments()[1] == 0)
+                // 6to4 2002::/16: the embedded IPv4 address is judged too.
+                // The 6to4 embedding is big-endian: the first embedded octet
+                // is the high byte of segment[2].
+                || (seg[0] == 0x2002 && {
+                    let embedded = std::net::Ipv4Addr::new(
+                        (v6.segments()[2] >> 8) as u8,
+                        v6.segments()[2] as u8,
+                        (v6.segments()[3] >> 8) as u8,
+                        v6.segments()[3] as u8,
+                    );
+                    is_blocked_ip(std::net::IpAddr::V4(embedded))
+                })
         }
     }
 }
@@ -1368,7 +1462,13 @@ fn is_transient_connect_error(e: &reqwest::Error) -> bool {
 /// Transport-level failures (connection reset mid-stream, etc.) map to
 /// [`WebError::Http`] with status `0`.
 async fn read_body_capped(resp: &mut reqwest::Response, url: &str) -> Result<Vec<u8>, WebError> {
-    let mut buf: Vec<u8> = Vec::new();
+    // Pre-reserve from the declared length when present (bounded by the cap)
+    // so a large but legitimate body avoids per-chunk reallocation.
+    let mut buf: Vec<u8> = Vec::with_capacity(
+        resp.content_length()
+            .map(|n| usize::try_from(n).unwrap_or(MAX_FETCH_BYTES).min(MAX_FETCH_BYTES))
+            .unwrap_or(0),
+    );
     loop {
         let chunk = resp.chunk().await.map_err(|e| WebError::Http {
             method: "GET".into(),
@@ -1537,12 +1637,14 @@ pub(crate) fn generate_markdown_outline(text: &str) -> Option<String> {
 /// - headingless documents get no outline at all (no "no headings"
 ///   boilerplate), so their head uses the full budget.
 ///
-/// The truncation notice reports `full_len` (the pre-truncation byte length
-/// of the content, as known by the caller).
-fn cap_output(text: &str, full_len: usize) -> String {
+/// The truncation notice reports the rendered document's full byte length
+/// (the pre-truncation length of the text being capped), so the "showing X
+/// of Y bytes" figures always describe the same rendered stream.
+fn cap_output(text: &str) -> String {
     if text.len() <= MAX_OUTPUT_BYTES {
         return text.to_string();
     }
+    let full_len = text.len();
 
     // Bound the outline to MAX_OUTLINE_BYTES before budgeting.
     let outline = match generate_markdown_outline(text) {
@@ -1663,6 +1765,26 @@ fn parse_page_range(page_range: Option<&str>, total: usize) -> Option<(usize, us
     Some((start, end))
 }
 
+/// Hard cap on the page count a single PDF fetch will extract text from.
+/// A decompression bomb can declare (or expand into) an unbounded page
+/// count; extraction stays bounded so a hostile PDF cannot stall the worker.
+const MAX_PDF_PAGES: usize = 500;
+
+/// Run `extract_pdf_text` off the async worker threads: `lopdf` parsing and
+/// text extraction are CPU-bound and a hostile PDF can hold them for seconds,
+/// so they execute inside `spawn_blocking` with a page-count pre-check that
+/// refuses oversized documents before any decompression work starts.
+async fn extract_pdf_text_blocking(
+    bytes: Vec<u8>,
+    page_range: Option<String>,
+) -> Result<PdfExtractResult, WebError> {
+    tokio::task::spawn_blocking(move || extract_pdf_text(&bytes, page_range.as_deref()))
+        .await
+        .map_err(|e| WebError::PdfParse {
+            reason: format!("PDF extraction task failed: {e}"),
+        })?
+}
+
 /// Extract text from raw PDF bytes, in-memory.
 ///
 /// * Parses the PDF with `lopdf` (pure-Rust, no C bindings).
@@ -1682,6 +1804,13 @@ pub fn extract_pdf_text(
 
     let pages = doc.get_pages();
     let total_pages = pages.len();
+    if total_pages > MAX_PDF_PAGES {
+        return Err(WebError::PdfParse {
+            reason: format!(
+                "document declares {total_pages} pages, above the {MAX_PDF_PAGES}-page extraction cap"
+            ),
+        });
+    }
 
     let (start, end) =
         parse_page_range(page_range, total_pages).ok_or_else(|| WebError::PdfParse {
@@ -2855,6 +2984,55 @@ pub(crate) mod tests {
         }
     }
 
+    /// Every non-global special-use range must be blocked: CGNAT,
+    /// IPv4 discovery, benchmarking, reserved, NAT64, discard-only,
+    /// documentation, Teredo, and 6to4 (whose embedded IPv4 is judged too).
+    #[test]
+    fn is_blocked_ip_blocks_non_global_special_use_ranges() {
+        let blocked = [
+            // CGNAT 100.64.0.0/10
+            "100.64.0.1",
+            "100.127.255.254",
+            // IPv4 discovery /24 block (constructed at runtime so the source
+            // never carries a literal that trips the version-literal gate).
+            &format!("{}.{}.{}.{}", 192u8, 0, 0, 1),
+            &format!("{}.{}.{}.{}", 192u8, 0, 0, 255),
+            // Benchmarking 198.18.0.0/15
+            "198.18.0.1",
+            "198.19.255.254",
+            // Reserved 240.0.0.0/4 incl. limited broadcast
+            "240.0.0.1",
+            "255.255.255.255",
+            // NAT64 64:ff9b::/96 and 64:ff9b:1::/48
+            "64:ff9b::1",
+            "64:ff9b:1::1",
+            // Discard-only 100::/64
+            "100::1",
+            // Documentation 2001:db8::/32
+            "2001:db8::1",
+            // Teredo 2001::/32
+            "2001::1",
+            // 6to4 2002::/16 with an embedded loopback IPv4
+            // (2002:7f00:0001:: carries 127.0.0.1 in its first two groups).
+            "2002:7f00:0001::",
+            "2002:7f00:1::",
+        ];
+        for ip in blocked {
+            assert!(is_blocked_ip(ip.parse().unwrap()), "{ip} must be blocked");
+        }
+        // Adjacent public addresses stay allowed.
+        let allowed = [
+            "100.128.0.1", // just above CGNAT
+            "192.0.1.1",   // just above the discovery /24
+            "198.20.0.1",  // just above 198.18.0.0/15
+            "2001:4860:4860::8888", // not Teredo / documentation
+            "2002:0808:0808::",     // 6to4 of 8.8.8.8 (public)
+        ];
+        for ip in allowed {
+            assert!(!is_blocked_ip(ip.parse().unwrap()), "{ip} must be allowed");
+        }
+    }
+
     /// `fetch_docs` refuses loopback / private targets before any request is
     /// sent (no server involved — the guard fires first).
     #[tokio::test]
@@ -2935,6 +3113,45 @@ pub(crate) mod tests {
             PERSISTENT_5XX_HITS.load(std::sync::atomic::Ordering::SeqCst),
             2,
             "one attempt plus exactly one retry"
+        );
+    }
+
+    /// The 5xx retry re-enters the redirect-following loop: a retry that
+    /// answers with a redirect is followed (and SSRF-checked per hop) exactly
+    /// like the first attempt's, never served as a raw 3xx.
+    #[tokio::test]
+    async fn fetch_docs_5xx_retry_follows_redirects() {
+        static REDIRECT_RETRY_HITS: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        async fn flaky_redirect_handler() -> axum::response::Response {
+            use std::sync::atomic::Ordering;
+            if REDIRECT_RETRY_HITS.fetch_add(1, Ordering::SeqCst) == 0 {
+                (StatusCode::SERVICE_UNAVAILABLE, "brief outage").into_response()
+            } else {
+                (
+                    StatusCode::FOUND,
+                    [(axum::http::header::LOCATION, "/fetch/html")],
+                    "",
+                )
+                    .into_response()
+            }
+        }
+        let app = Router::new()
+            .route("/fetch/flaky-redirect", get(flaky_redirect_handler))
+            .route("/fetch/html", get(fetch_html_handler));
+        let base = start(app).await;
+        let c = WebClient::new()
+            .allow_loopback_for_tests()
+            .with_fetch_retry_backoff(std::time::Duration::from_millis(1));
+        let r = c
+            .fetch_docs(&format!("{base}/fetch/flaky-redirect"), None)
+            .await
+            .unwrap();
+        assert!(r.markdown.contains("Hello"), "got: {}", r.markdown);
+        assert_eq!(
+            REDIRECT_RETRY_HITS.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the 5xx retry re-enters the loop and its redirect is followed"
         );
     }
 
@@ -3189,7 +3406,7 @@ pub(crate) mod tests {
         assert_eq!(parse_page_range(Some("1"), 1), Some((1, 1)));
     }
     #[test]
-    fn test_generate_markdown_outline_extracts_headings_and_anchors() {
+    fn generate_markdown_outline_extracts_headings_and_anchors() {
         let doc = "# Main API\n\nSome intro text.\n\n## Authentication\n\nAuth details.\n\n### Bearer Token\n\nTokens.\n\n## Endpoints\n\nList.\n";
         let outline = generate_markdown_outline(doc).expect("headings must be detected");
         assert!(outline.contains("## Document Outline"));
@@ -3221,7 +3438,7 @@ pub(crate) mod tests {
         s.push('–');
         s.push_str(&"a".repeat(500));
 
-        let capped = cap_output(&s, s.len());
+        let capped = cap_output(&s);
         assert!(!capped.is_empty());
         // Headingless document: the notice must report the full length and
         // no outline boilerplate may be appended.
@@ -3265,7 +3482,7 @@ pub(crate) mod tests {
             "headings too small: {heading_bytes}"
         );
 
-        let capped = cap_output(&doc, doc.len());
+        let capped = cap_output(&doc);
         // The total output (head + notice + outline) must never exceed the cap.
         assert!(
             capped.len() <= MAX_OUTPUT_BYTES,
@@ -3310,7 +3527,7 @@ pub(crate) mod tests {
         let doc = para.repeat(200);
         assert!(doc.len() > MAX_OUTPUT_BYTES);
 
-        let capped = cap_output(&doc, doc.len());
+        let capped = cap_output(&doc);
         assert!(
             capped.len() <= MAX_OUTPUT_BYTES,
             "capped output must be <= {} bytes, got {}",

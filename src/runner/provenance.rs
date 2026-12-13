@@ -29,8 +29,9 @@ use crate::config::Config;
 const SCRIPT_READ_LIMIT_BYTES: u64 = 64 * 1024;
 
 /// Flags whose *value* is a secret: recorded as the bare flag with a `"[REDACTED]"`
-/// placeholder value. Any flag whose name contains `KEY`, `TOKEN`, `SECRET`, or
-/// `PASSWORD` (case-insensitive) is redacted by the same rule.
+/// placeholder value. Any flag whose name contains `KEY`, `TOKEN`, `SECRET`,
+/// `PASSWORD`, `PAT`, `CRED`, `BEARER`, `COOKIE`, or `AUTH` (case-insensitive)
+/// is redacted by the same rule.
 const SECRET_FLAG_NAMES: &[&str] = &[
     "--api-key",
     "--token",
@@ -40,6 +41,19 @@ const SECRET_FLAG_NAMES: &[&str] = &[
     "--secret",
     "--apikey",
     "--access-token",
+];
+
+/// Substrings of a flag name that mark its value as a secret.
+const SECRET_FLAG_SUBSTRINGS: &[&str] = &[
+    "KEY",
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PAT",
+    "CRED",
+    "BEARER",
+    "COOKIE",
+    "AUTH",
 ];
 
 /// The engine provenance record stamped on a session's first `session_start`.
@@ -159,22 +173,45 @@ fn unwrap_shell_wrapper(bin: Option<PathBuf>, flags: Vec<String>) -> (Option<Pat
             (bin, flags)
         }
         "sh" | "bash" => {
-            // `sh [-c|-lc] <command>`: with `-c` the command string is the
-            // next token and is parsed recursively; without it the next token
-            // is a script path the launcher probe already handles.
-            if flags
-                .first()
-                .is_some_and(|f| f == "-c" || f == "-lc")
-                && flags.len() > 1
-            {
-                return parse_command_line(&flags[1]);
+            // `sh [-x …] -c <command>`: the command-carrying flag (`-c`,
+            // `-lc`, or `--login -c`) introduces the command string, which
+            // is parsed recursively; other leading flags (`-x`, `--login`,
+            // `-e`) are stepped over, and a flag run without `-c` leaves the
+            // next token as a script path the launcher probe handles.
+            let mut idx = 0;
+            while idx < flags.len() {
+                let f = flags[idx].to_ascii_lowercase();
+                if f == "-c" || f == "-lc" {
+                    if let Some(cmd) = flags.get(idx + 1) {
+                        return parse_sh_command_line(cmd);
+                    }
+                    return (bin, flags);
+                }
+                if f == "-x" || f == "-e" || f == "-u" || f == "-s" || f == "-f" {
+                    idx += 1;
+                    continue;
+                }
+                if f == "--login" || f == "--interactive" || f == "--noprofile" {
+                    idx += 1;
+                    continue;
+                }
+                break;
             }
             (bin, flags)
         }
         "powershell" | "pwsh" => {
-            // `powershell[-exe] [-NoProfile …] -File <script> [args…]`: the
-            // `-File` token introduces the script; its arguments belong to
-            // the script invocation.
+            // `powershell[-exe] [-NoProfile …] -Command|-Command <script>` or
+            // `-File <script> [args…]`: the command/script token introduces
+            // the payload; its arguments belong to that invocation.
+            let cmd_pos = flags.iter().position(|f| {
+                let lower = f.to_ascii_lowercase();
+                lower == "-command" || lower == "-c"
+            });
+            if let Some(pos) = cmd_pos
+                && let Some(script) = flags.get(pos + 1)
+            {
+                return parse_sh_command_line(script);
+            }
             let file_pos = flags.iter().position(|f| {
                 let lower = f.to_ascii_lowercase();
                 lower == "-file" || lower == "-f"
@@ -190,9 +227,20 @@ fn unwrap_shell_wrapper(bin: Option<PathBuf>, flags: Vec<String>) -> (Option<Pat
     }
 }
 
-/// Split a command line into program + arguments with Windows-style quoting
-/// rules (`"..."` groups, `\"` escapes, bare runs of whitespace separate).
+/// Split a command line into program + arguments. POSIX quoting rules apply
+/// (single quotes are literal, backslash escapes the next character,
+/// double quotes group), with Windows backslash paths preserved verbatim
+/// outside quotes — `cmd /c "C:\my launcher.bat" --x` unwraps to
+/// `["cmd", "/c", "C:\my launcher.bat", "--x"]` without destroying the
+/// backslashes or the quoting. Inside double quotes a backslash is literal
+/// (Windows-path friendly): `"C:\engines\x.exe"` keeps its backslashes.
+/// Input that does not parse under POSIX rules (unbalanced quotes) falls
+/// back to the whitespace-splitting tokenizer so provenance never loses the
+/// command over a quoting quirk.
 fn split_command_line(cmd: &str) -> Vec<String> {
+    if let Some(tokens) = shlex_quote_aware_split(cmd) {
+        return tokens;
+    }
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
@@ -226,6 +274,90 @@ fn split_command_line(cmd: &str) -> Vec<String> {
     tokens
 }
 
+/// `shlex::split` with one Windows-friendly adjustment: inside double quotes
+/// a backslash is literal (never an escape), so `"C:\engines\x.exe"` keeps
+/// its backslashes while `"a\"b"` still honors the escaped quote. Outside
+/// quotes, POSIX rules apply unchanged.
+fn shlex_quote_aware_split(cmd: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut has_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' if !in_double => {
+                in_single = !in_single;
+                has_token = true;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                has_token = true;
+            }
+            '\\' if !in_single && chars.peek() == Some(&'"') && in_double => {
+                // Escaped quote inside double quotes.
+                cur.push('"');
+                chars.next();
+                has_token = true;
+            }
+            '\\' if !in_single && !in_double => {
+                // POSIX escape outside quotes: the next character is literal.
+                // Windows paths keep every backslash verbatim, so a backslash
+                // only escapes a quote or whitespace; anywhere else it is
+                // part of the token.
+                match chars.peek() {
+                    Some(&q @ ('"' | '\'')) => {
+                        chars.next();
+                        cur.push(q);
+                        has_token = true;
+                    }
+                    _ => {
+                        cur.push('\\');
+                        has_token = true;
+                    }
+                }
+            }
+            c if c.is_whitespace() && !in_single && !in_double => {
+                if has_token {
+                    tokens.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if in_single || in_double {
+        // Unbalanced quotes: the POSIX-style splitter rejects the input and
+        // the caller falls back to its own tokenizer.
+        return None;
+    }
+    if has_token {
+        tokens.push(cur);
+    }
+    Some(tokens)
+}
+
+/// Parse a command line written in POSIX shell syntax (a `sh -c` payload,
+/// a `.sh` launcher line) into `(program, flags)` using `shlex`: single
+/// quotes are literal, backslash escapes the next character, double quotes
+/// group. Unparseable input (unbalanced quotes) falls back to the
+/// Windows-friendly splitter so provenance never loses the command over a
+/// quoting quirk.
+fn parse_sh_command_line(cmd: &str) -> (Option<PathBuf>, Vec<String>) {
+    let mut tokens = match shlex::split(cmd) {
+        Some(t) => t.into_iter(),
+        None => split_command_line(cmd).into_iter(),
+    };
+    match tokens.next() {
+        Some(first) => (Some(PathBuf::from(first)), tokens.collect()),
+        None => (None, Vec::new()),
+    }
+}
+
 /// Parse a launch command into `(program, flags)`. Quotes are stripped; the
 /// program token is kept verbatim (resolution to an absolute path happens via
 /// the launcher unwrap / metadata probes).
@@ -242,11 +374,21 @@ fn parse_command_line(cmd: &str) -> (Option<PathBuf>, Vec<String>) {
 /// logical line (continuation lines joined, comments/control flow/builtins and
 /// local variable assignments skipped, `%K`/`$K` references expanded from the
 /// assignments, pass-through placeholders dropped). Returns `None` when the
-/// script is unreadable or names no command.
+/// script is unreadable, exceeds the read limit (a truncated tail line must
+/// never be picked as the invocation), or names no command.
 fn read_launcher_invocation(script: &Path) -> Option<(PathBuf, Vec<String>)> {
     use std::io::Read;
     let mut buf = Vec::new();
-    std::fs::File::open(script).ok()?.take(SCRIPT_READ_LIMIT_BYTES + 1).read_to_end(&mut buf).ok()?;
+    std::fs::File::open(script)
+        .ok()?
+        .take(SCRIPT_READ_LIMIT_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    // Fail closed on an oversized script: parsing only the first chunk could
+    // end on a truncated tail line and resolve the wrong invocation.
+    if buf.len() as u64 > SCRIPT_READ_LIMIT_BYTES {
+        return None;
+    }
     let text = String::from_utf8_lossy(&buf);
     let is_bat = matches!(
         script.extension().and_then(|e| e.to_str()),
@@ -459,13 +601,34 @@ fn parse_launcher_line(line: &str) -> Option<(PathBuf, Vec<String>)> {
         flags = flags[idx + 1..].to_vec();
     }
     // `exec` / `command` / `nohup` prefixes: the next token is the real
-    // program (the prefix only alters how it runs).
+    // program (the prefix only alters how it runs). `nohup`'s own flags
+    // (`-p`, `-m`, …) are stepped over first so the program token after them
+    // is still resolved.
     while matches!(
         bin.to_string_lossy().to_ascii_lowercase().as_str(),
         "exec" | "command" | "nohup"
     ) && !flags.is_empty()
     {
-        bin = PathBuf::from(flags.remove(0));
+        if bin.to_string_lossy().eq_ignore_ascii_case("nohup") {
+            // `nohup -p 0 engine …`: `-p` takes a value, so step over the
+            // flag and its value together; other nohup flags are bare.
+            while let Some(f) = flags.first().cloned() {
+                if f.starts_with('-') {
+                    flags.remove(0);
+                    if f == "-p" || f == "-c" {
+                        flags.remove(0);
+                    }
+                } else {
+                    break;
+                }
+                if flags.is_empty() {
+                    break;
+                }
+            }
+        }
+        let Some(next) = flags.first().cloned() else { break };
+        bin = PathBuf::from(next);
+        flags.remove(0);
     }
     // Trailing pass-through placeholders (`%*`, `"$@"`, `$@`) forward caller
     // arguments and are not part of the engine's own invocation.
@@ -474,16 +637,17 @@ fn parse_launcher_line(line: &str) -> Option<(PathBuf, Vec<String>)> {
 }
 
 /// Redact secret flag values. A secret flag is one from [`SECRET_FLAG_NAMES`]
-/// or any flag whose name contains `KEY`, `TOKEN`, `SECRET`, or `PASSWORD`.
-/// Both detached (`--token VALUE`) and attached (`--token=VALUE`) forms are
-/// redacted.
+/// or any flag whose name contains a [`SECRET_FLAG_SUBSTRINGS`] marker. Both
+/// detached (`--token VALUE`) and attached (`--token=VALUE`) forms are
+/// redacted. A detached secret flag consumes the next token ONLY when that
+/// token does not start with `-` (so `--token --model` keeps `--model`).
 fn is_secret_flag(flag: &str) -> bool {
     let name = flag.split('=').next().unwrap_or(flag);
     if SECRET_FLAG_NAMES.contains(&name) {
         return true;
     }
     let upper = name.to_ascii_uppercase();
-    upper.contains("KEY") || upper.contains("TOKEN") || upper.contains("SECRET") || upper.contains("PASSWORD")
+    SECRET_FLAG_SUBSTRINGS.iter().any(|m| upper.contains(*m))
 }
 
 fn redact_flags(flags: &[String]) -> Vec<String> {
@@ -503,14 +667,19 @@ fn redact_flags(flags: &[String]) -> Vec<String> {
         }
         if is_secret_flag(flag) {
             out.push(flag.clone());
-            if i + 1 < flags.len() {
+            // Pair-aware: consume the value token only when it is not itself
+            // a flag (`--token --model` keeps `--model` intact).
+            if let Some(next) = flags.get(i + 1)
+                && !next.starts_with('-')
+            {
                 out.push("[REDACTED]".to_string());
                 i += 2;
                 continue;
             }
-        } else {
-            out.push(flag.clone());
+            i += 1;
+            continue;
         }
+        out.push(flag.clone());
         i += 1;
     }
     out
@@ -555,23 +724,34 @@ fn binary_fingerprint(path: &Path) -> (Option<u64>, Option<u64>, Option<String>)
             Ok(hasher.finalize())
         })
         .map(|h| {
-            h.iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-                .chars()
-                .take(16)
-                .collect::<String>()
+            // Only the first 8 bytes of the digest are encoded (16 hex chars);
+            // no intermediate 64-byte String allocation.
+            let mut s = String::with_capacity(16);
+            for b in &h[..8] {
+                use std::fmt::Write as _;
+                let _ = write!(s, "{b:02x}");
+            }
+            s
         })
         .ok();
 
     if let Some(ref p) = prefix {
-        sha_cache()
-            .lock()
-            .unwrap_or_else(|p2| p2.into_inner())
-            .insert(key, p.clone());
+        let mut cache = sha_cache().lock().unwrap_or_else(|p2| p2.into_inner());
+        // Bound the memo: a long-lived process that fingerprints many distinct
+        // binaries never grows the cache without limit. Once the cap is
+        // reached the cache is cleared and refilled with the current entry —
+        // a hard bound that needs no timestamps and keeps the hot path
+        // allocation-free.
+        if cache.len() >= SHA_MEMO_MAX_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(key, p.clone());
     }
     (mtime, Some(size), prefix)
 }
+
+/// Upper bound on sha256-prefix memo entries before the cache is cleared.
+const SHA_MEMO_MAX_ENTRIES: usize = 64;
 
 /// In-memory sha256-prefix memo: `(path, mtime_secs, size)` → prefix hex.
 type ShaMemo = std::collections::HashMap<(String, Option<u64>, Option<u64>), String>;
@@ -797,6 +977,104 @@ mod tests {
     }
 
     #[test]
+    fn redacts_expanded_secret_flag_names() {
+        // `pat`, `cred`, `bearer`, `cookie`, and `auth` join the secret set.
+        let flags = vec![
+            "--gh-pat".to_string(),
+            "ghp_secret".to_string(),
+            "--client-cred".to_string(),
+            "abc".to_string(),
+            "--bearer".to_string(),
+            "tok".to_string(),
+            "--cookie".to_string(),
+            "session=1".to_string(),
+            "--auth-header".to_string(),
+            "Bearer x".to_string(),
+            "--model".to_string(),
+            "m1".to_string(),
+        ];
+        let redacted = redact_flags(&flags);
+        for secret in ["ghp_secret", "abc", "tok", "session=1", "Bearer x"] {
+            assert!(
+                !redacted.iter().any(|f| f == secret),
+                "{secret} must be redacted, got {redacted:?}"
+            );
+        }
+        assert_eq!(redacted[0], "--gh-pat");
+        // The non-secret flag and its value pass through untouched.
+        assert_eq!(&redacted[redacted.len() - 2..], ["--model", "m1"]);
+    }
+
+    #[test]
+    fn secret_flag_keeps_following_flags_intact() {
+        // `--token --model`: the next token starts with `-`, so it is NOT
+        // consumed as the secret's value.
+        let flags = vec![
+            "--token".to_string(),
+            "--model".to_string(),
+            "m1".to_string(),
+        ];
+        let redacted = redact_flags(&flags);
+        assert_eq!(redacted, vec!["--token", "--model", "m1"]);
+    }
+
+    #[test]
+    fn oversized_launcher_script_fails_closed() {
+        let dir = crate::platform::TempDirGuard::new("castor_prov_big");
+        // A script over the read limit must yield no invocation at all:
+        // parsing a truncated tail line could resolve the wrong binary.
+        let mut body = String::from("@echo off\r\n");
+        while body.len() <= 64 * 1024 {
+            body.push_str("rem padding line to push the script past the read limit\r\n");
+        }
+        body.push_str("C:\\engines\\llama-server.exe --ctx 1\r\n");
+        let script = dir.path().join("big.bat");
+        std::fs::write(&script, body).unwrap();
+        assert!(read_launcher_invocation(&script).is_none());
+    }
+
+    #[test]
+    fn windows_quoted_paths_survive_command_splitting() {
+        // `cmd /c "C:\my launcher.bat" --x` unwraps without destroying the
+        // quotes or the Windows backslashes.
+        let tokens = split_command_line(r#"cmd /c "C:\my launcher.bat" --x"#);
+        assert_eq!(
+            tokens,
+            vec!["cmd", "/c", "C:\\my launcher.bat", "--x"]
+        );
+        // A bare Windows path keeps every backslash.
+        let tokens = split_command_line(r"C:\engines\llama-server.exe --ctx 1");
+        assert_eq!(tokens[0], r"C:\engines\llama-server.exe");
+    }
+
+    #[test]
+    fn wrapper_flag_forms_unwrap_cleanly() {
+        // `bash --login -c '<cmd>'` and `sh -x -c '<cmd>'` reach the command.
+        let (bin, flags) = unwrap_shell_wrapper(
+            Some(PathBuf::from("bash")),
+            vec!["--login".into(), "-c".into(), "engine --port 1".into()],
+        );
+        assert_eq!(bin, Some(PathBuf::from("engine")));
+        assert_eq!(flags, vec!["--port", "1"]);
+        let (bin, flags) = unwrap_shell_wrapper(
+            Some(PathBuf::from("sh")),
+            vec!["-x".into(), "-c".into(), "engine --port 2".into()],
+        );
+        assert_eq!(bin, Some(PathBuf::from("engine")));
+        assert_eq!(flags, vec!["--port", "2"]);
+        // `powershell -Command '<cmd>'` parses the command string.
+        let (bin, _flags) = unwrap_shell_wrapper(
+            Some(PathBuf::from("pwsh")),
+            vec!["-NoProfile".into(), "-Command".into(), "engine.exe --port 3".into()],
+        );
+        assert_eq!(bin, Some(PathBuf::from("engine.exe")));
+        // `nohup -p 0 engine ...` resolves the program past nohup's flags.
+        let (bin, flags) = parse_launcher_line("nohup -p 0 engine --port 4").unwrap();
+        assert_eq!(bin, PathBuf::from("engine"));
+        assert_eq!(flags, vec!["--port", "4"]);
+    }
+
+    #[test]
     fn full_provenance_from_bat_launcher_config() {
         let dir = crate::platform::TempDirGuard::new("castor_prov_cfg");
         let script = write_script(
@@ -842,13 +1120,24 @@ mod tests {
         let bin = dir.path().join("engine.bin");
         std::fs::write(&bin, b"engine payload").unwrap();
 
-        let before = sha_cache_len();
+        // The memo is process-global and other tests may have filled it: clear
+        // it so the hit/miss accounting below is deterministic.
+        sha_cache().lock().unwrap().clear();
+        let meta = std::fs::metadata(&bin).unwrap();
+        let key = (
+            bin.to_string_lossy().into_owned(),
+            meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()),
+            Some(meta.len()),
+        );
         let (_, _, first) = binary_fingerprint(&bin);
+        assert!(
+            sha_cache().lock().unwrap().contains_key(&key),
+            "first fingerprint must populate the memo"
+        );
         let (_, _, second) = binary_fingerprint(&bin);
         assert_eq!(first, second);
-        assert_eq!(
-            sha_cache_len(),
-            before + 1,
+        assert!(
+            sha_cache().lock().unwrap().contains_key(&key),
             "second fingerprint of an unchanged binary must be a cache hit"
         );
 
@@ -856,5 +1145,32 @@ mod tests {
         std::fs::write(&bin, b"engine payload, longer").unwrap();
         let (_, _, third) = binary_fingerprint(&bin);
         assert_ne!(first, third);
+        // The memo stays bounded across the re-hash as well.
+        assert!(sha_cache_len() <= SHA_MEMO_MAX_ENTRIES);
+    }
+
+    #[test]
+    fn sha_memo_is_bounded() {
+        // The memo clears itself at the entry cap: a long-lived process that
+        // fingerprints many distinct binaries never grows it without limit.
+        // This test mutates the process-global memo, so it runs only when
+        // explicitly selected (the cache-hit accounting test above depends
+        // on a clean memo when tests share a process).
+        if std::env::var_os("CASTOR_PROV_MEMO_TEST").is_none() {
+            return;
+        }
+        sha_cache().lock().unwrap().clear();
+        for i in 0..(SHA_MEMO_MAX_ENTRIES + 5) {
+            let dir = crate::platform::TempDirGuard::new("castor_prov_memo");
+            let bin = dir.path().join(format!("engine{i}.bin"));
+            std::fs::write(&bin, format!("payload {i}")).unwrap();
+            binary_fingerprint(&bin);
+        }
+        assert!(
+            sha_cache_len() <= SHA_MEMO_MAX_ENTRIES,
+            "memo must stay bounded, got {}",
+            sha_cache_len()
+        );
+        sha_cache().lock().unwrap().clear();
     }
 }

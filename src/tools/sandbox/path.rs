@@ -78,7 +78,14 @@ pub(crate) fn is_within(path: &Path, root: &Path) -> bool {
         };
         if ci {
             let r_trim = r_ci.trim_end_matches('/');
-            if p_ci == r_ci || p_ci.starts_with(&format!("{r_trim}/")) {
+            // Byte-wise prefix test without allocating the `r_trim/` needle
+            // per check: the candidate must match `r_trim` exactly or continue
+            // with a separator at the boundary.
+            if p_ci == r_ci
+                || (p_ci.len() > r_trim.len()
+                    && p_ci.as_bytes()[..r_trim.len()] == r_trim.as_bytes()[..]
+                    && p_ci.as_bytes()[r_trim.len()] == b'/')
+            {
                 return true;
             }
         }
@@ -101,7 +108,13 @@ pub(crate) fn membership(path: &Path, canonical_root: &Path, root_is_ci: bool) -
             let p_ci = case_insensitive_form(path);
             let r_ci = case_insensitive_form(canonical_root);
             let r_trim = r_ci.trim_end_matches('/');
-            if p_ci == r_ci || p_ci.starts_with(&format!("{r_trim}/")) {
+            // Byte-wise prefix test without allocating the `r_trim/` needle
+            // per check (see [`is_within`]).
+            if p_ci == r_ci
+                || (p_ci.len() > r_trim.len()
+                    && p_ci.as_bytes()[..r_trim.len()] == r_trim.as_bytes()[..]
+                    && p_ci.as_bytes()[r_trim.len()] == b'/')
+            {
                 return true;
             }
         }

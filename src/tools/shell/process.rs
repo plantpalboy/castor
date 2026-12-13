@@ -199,7 +199,7 @@ fn is_unsupported_landlock_fs(path: &Path) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn build_landlock_ruleset(cwd: &Path) -> Result<landlock::RulesetCreated, String> {
+pub(crate) fn build_landlock_ruleset(cwd: &Path) -> Result<landlock::RulesetCreated, String> {
     if is_unsupported_landlock_fs(cwd) {
         return Err("virtual/network filesystem does not support Landlock".to_string());
     }

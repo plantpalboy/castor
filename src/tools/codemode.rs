@@ -19,6 +19,14 @@
 //! [`MAX_RAN_CALLS_REPORTED`] entries of the worker's `ran_calls` ledger, so a
 //! retry never duplicates side effects. On timeout or worker crash the worker
 //! is killed and reset; the next `execute` call respawns it cleanly.
+//!
+//! Confinement boundary: on Linux the worker runs under the same Landlock
+//! ruleset as a shell child (workspace read-write, system paths read-only,
+//! best-effort — a kernel that rejects `restrict_self` degrades to the
+//! in-process sandbox); on other platforms the worker is confined only by
+//! the in-process tool sandbox that every proxied call routes through.
+//! Network access is not restricted by either layer: the confinement is
+//! filesystem-level plus the tool-proxy allowlist.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -39,6 +47,12 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 
 /// Maximum wall-clock budget for one `execute` call, in milliseconds.
 pub const MAX_TIMEOUT_MS: u64 = 300_000;
+
+/// Hard cap on a single stdout line buffered from the worker. A runaway
+/// `print()` cannot grow the protocol buffer without bound: a line beyond
+/// this cap kills the worker (the protocol is line-delimited JSON, so an
+/// overlong line is a broken worker, not a long answer).
+const MAX_STDOUT_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Deterministic per-call output cap, in bytes.
 pub const MAX_OUTPUT_BYTES: usize = 16 * 1024;
@@ -85,16 +99,6 @@ fn proxy_tools_py_set() -> String {
     format!("{{{}}}", items.join(", "))
 }
 
-/// Resolve the Python 3 interpreter for this platform: `python` on Windows,
-/// `python3` elsewhere.
-pub fn python_interpreter() -> &'static str {
-    if cfg!(windows) {
-        "python"
-    } else {
-        "python3"
-    }
-}
-
 /// The embedded bootstrap program, run as
 /// `python -u -X utf8 -c <BOOTSTRAP>` with cwd = the workspace root.
 ///
@@ -102,10 +106,9 @@ pub fn python_interpreter() -> &'static str {
 /// `sys.stderr` into `io.StringIO`, and `sys.stdin` into an empty
 /// `io.StringIO` (the request channel is read in Rust, so user `input()` can
 /// never consume protocol lines), then serves newline-delimited JSON-RPC: one
-/// request line
-/// `{"id":1,"source":...}` (or `{"id":1,"ok":...,"result"/"error":...}` when
-/// delivering the answer of a parked `tools` call) per turn, one response
-/// line per turn. Response shapes:
+/// request line `{"id":N,"source":...}` (or `{"id":N,"ok":...,"result"/
+/// "error":...}` when delivering the answer of a parked `tools` call) per
+/// turn, one response line per turn. Response shapes:
 ///
 /// - `{"ok":true,"stdout":...,"stderr":...}` after a successful turn;
 /// - `{"tool_call":name,"id":n,"args_json":...}` when user code calls
@@ -216,7 +219,11 @@ while True:
     try:
         _req = json.loads(_line)
     except Exception:
-        continue
+        # A malformed request line breaks the framing contract: report the
+        # breakage on the protocol stream and exit so the Rust side fails
+        # fast instead of the worker silently desyncing.
+        _w({'ok': False, 'error': 'malformed request line'})
+        break
     _r = _run(_req.get('source', ''))
     sys.stdout = io.StringIO()
     sys.stderr = io.StringIO()
@@ -340,6 +347,29 @@ impl Worker {
             {
                 // CREATE_NO_WINDOW: the worker never owns a console window.
                 cmd.creation_flags(0x0800_0000);
+            }
+            #[cfg(target_os = "linux")]
+            {
+                // Kernel-level filesystem confinement: the worker sees the
+                // same Landlock ruleset as a shell child (workspace read-write,
+                // system paths read-only). Best-effort: a kernel or virtualization
+                // layer that rejects `restrict_self` degrades to the in-process
+                // sandbox rather than failing the spawn.
+                if let Ok(ruleset) = crate::tools::shell::process::build_landlock_ruleset(workspace_root) {
+                    let mut ruleset_opt = Some(ruleset);
+                    // SAFETY: the closure runs on the child between fork and
+                    // exec, single-threaded, and only touches the captured
+                    // ruleset (taken exactly once) plus the process's own
+                    // Landlock state.
+                    unsafe {
+                        cmd.pre_exec(move || {
+                            if let Some(r) = ruleset_opt.take() {
+                                let _ = r.restrict_self();
+                            }
+                            Ok(())
+                        });
+                    }
+                }
             }
             let spawned = cmd.spawn();
             match spawned {
@@ -522,32 +552,48 @@ async fn run_request(
                 .map_err(|e| dead_worker(&format!("write failed: {e}")))?;
             worker.stdin.flush().await.ok();
 
-            loop {
-                let mut buf = String::new();
-                match worker.stdout.read_line(&mut buf).await {
-                    Ok(0) => return Err(dead_worker("protocol stream closed (worker exited)")),
-                    Ok(_) => {}
-                    Err(e) => return Err(dead_worker(&format!("read failed: {e}"))),
-                };
-                let parsed: Value = match serde_json::from_str(buf.trim()) {
-                    Ok(v) => v,
-                    Err(_) => continue, // non-protocol output cannot corrupt framing
-                };
-                if let Some(tool) = parsed.get("tool_call").and_then(Value::as_str) {
-                    let args_json = parsed
-                        .get("args_json")
-                        .and_then(Value::as_str)
-                        .unwrap_or("{}");
-                    let outcome = inner.execute(tool, args_json).await;
-                    reply = Some(match outcome {
-                        Ok(o) => json!({ "id": 1, "ok": true, "result": o.text }),
-                        Err(e) => json!({ "id": 1, "ok": false, "error": e.to_string() }),
-                    });
-                    break; // outer loop: deliver the tool result to the worker
-                }
-                let text = render_response(&parsed);
-                return Ok(ToolOutcome { text });
+            // Bounded line read: a runaway `print()` cannot grow the
+            // protocol buffer without bound — an overlong line is a
+            // broken worker, not a long answer.
+            let mut buf = Vec::new();
+            let read = worker.stdout.read_until(b'\n', &mut buf).await;
+            match read {
+                Ok(0) => return Err(dead_worker("protocol stream closed (worker exited)")),
+                Ok(_) => {}
+                Err(e) => return Err(dead_worker(&format!("read failed: {e}"))),
             }
+            if buf.len() > MAX_STDOUT_LINE_BYTES {
+                return Err(dead_worker("stdout line exceeded the protocol cap"));
+            }
+            let line = String::from_utf8_lossy(&buf);
+            let parsed: Value = match serde_json::from_str(line.trim()) {
+                Ok(v) => v,
+                // The protocol is line-delimited JSON: a non-JSON line
+                // means the worker's framing is broken. Fail fast and
+                // kill the worker instead of silently discarding lines
+                // forever.
+                Err(_) => {
+                    return Err(dead_worker("non-JSON line on the protocol stream"));
+                }
+            };
+            if let Some(tool) = parsed.get("tool_call").and_then(Value::as_str) {
+                let args_json = parsed
+                    .get("args_json")
+                    .and_then(Value::as_str)
+                    .unwrap_or("{}");
+                // The reply carries the worker's own ledger sequence number
+                // so the answer is paired with the parked call, not a
+                // hardcoded id.
+                let call_id = parsed.get("id").and_then(Value::as_u64).unwrap_or(0);
+                let outcome = inner.execute(tool, args_json).await;
+                reply = Some(match outcome {
+                    Ok(o) => json!({ "id": call_id, "ok": true, "result": o.text }),
+                    Err(e) => json!({ "id": call_id, "ok": false, "error": e.to_string() }),
+                });
+                continue; // deliver the tool result to the worker, read again
+            }
+            let text = render_response(&parsed);
+            return Ok(ToolOutcome { text });
         }
     })
     .await
@@ -766,5 +812,37 @@ mod tests {
         // The cut window is entries 6..=15; "5. write_file" is a substring of
         // "15. write_file", so assert on the line-initial form.
         assert!(!report.contains("\n5. write_file"), "oldest cut: {report}");
+    }
+
+    #[tokio::test]
+    async fn malformed_protocol_line_is_reported_and_worker_reset() {
+        let (ws, _guard) = temp_workspace();
+        let exec = CompositeExecutor::new(&ws, None).unwrap();
+        // A non-JSON request line breaks the framing contract: the worker
+        // reports the breakage on the protocol stream and exits, so the
+        // session does not desync silently — and the next call respawns
+        // cleanly through the executor path.
+        let mut worker = Worker::spawn(&ws).await.unwrap();
+        worker
+            .stdin
+            .write_all(b"not json at all\n")
+            .await
+            .unwrap();
+        worker.stdin.flush().await.unwrap();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_request(&mut worker, &exec, "1 + 1", Duration::from_secs(5)),
+        )
+        .await
+        .expect("a malformed request line must be reported, not hang");
+        // The worker's own error report rides back as the turn's output.
+        let text = outcome.unwrap().text;
+        assert!(
+            text.contains("malformed request line"),
+            "framing break must be reported: {text}"
+        );
+        worker.kill().await;
+        let out = run(&exec, "1 + 1").await.unwrap();
+        assert_eq!(out, "2");
     }
 }
