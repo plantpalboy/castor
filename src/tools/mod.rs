@@ -24,6 +24,7 @@ pub mod shell;
 pub mod web;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -75,6 +76,18 @@ pub struct CompositeExecutor {
     /// The per-session Code-Mode REPL worker holder: one persistent Python 3
     /// worker per executor, spawned lazily on the first `execute` call.
     codemode: Codemode,
+    /// Per-session background job registry: `bash` promotions and
+    /// `run_in_background` spawns live here, and the `job_*` tools operate on
+    /// it. Shared across clones of the executor handle so a nested
+    /// `tools.bash` call sees the same jobs.
+    jobs: Arc<shell::jobs::BackgroundJobRegistry>,
+    /// Foreground `bash` timeout in ms from the loaded config (default 30_000):
+    /// the `timeout_ms` argument defaults to this when omitted.
+    bash_timeout_ms: u64,
+    /// Whether a foreground `bash` that outlives its timeout is promoted into
+    /// the background registry instead of killed (config
+    /// `bash_bg_promote_on_timeout`, default true).
+    bash_bg_promote_on_timeout: bool,
 }
 
 impl CompositeExecutor {
@@ -99,6 +112,12 @@ impl CompositeExecutor {
         let ast_gate_mode = loaded
             .as_ref()
             .map_or_default(|l| l.config.ast_gate_mode);
+        let bash_timeout_ms = loaded
+            .as_ref()
+            .map_or(30_000, |l| l.config.bash_timeout_ms);
+        let bash_bg_promote_on_timeout = loaded
+            .as_ref()
+            .is_none_or(|l| l.config.bash_bg_promote_on_timeout);
         let policy = sandbox::SandboxPolicy::for_workspace(&root, state_dir.as_deref());
         let fs = FsExecutor::with_policy(policy).with_ast_gate_mode(ast_gate_mode);
         let searx_base =
@@ -120,6 +139,9 @@ impl CompositeExecutor {
             brave_api_key,
             extensions,
             codemode: Codemode::new(root),
+            jobs: Arc::new(shell::jobs::BackgroundJobRegistry::new()),
+            bash_timeout_ms,
+            bash_bg_promote_on_timeout,
         })
     }
 
@@ -188,6 +210,87 @@ impl CompositeExecutor {
         if let Some(bridge) = self.extensions.take() {
             bridge.shutdown_all().await;
         }
+    }
+
+    /// The `(job_id, command)` pairs of every live background job, for the
+    /// session finish guard to report (or refuse to finish with) stragglers.
+    pub fn active_background_jobs(&self) -> Vec<(String, String)> {
+        self.jobs.active_jobs()
+    }
+
+    /// `job_output`: read a background job's captured stdout/stderr from an
+    /// incremental cursor, optionally waiting up to `wait_ms` for exit.
+    async fn job_output(&self, args: &Value) -> Result<ToolOutcome, ToolError> {
+        let job_id = args.get("job_id").and_then(|v| v.as_str()).unwrap_or("");
+        let job = self.jobs.get(job_id).ok_or_else(|| ToolError::Execute {
+            name: "job_output".to_string(),
+            message: format!("unknown job_id: {job_id}"),
+        })?;
+        let wait_ms = args.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+        if wait_ms > 0 {
+            job.wait_exit(Duration::from_millis(wait_ms)).await;
+        }
+        let tail_lines = args
+            .get("tail_lines")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+            .unwrap_or(80);
+
+        let mut text = String::new();
+        match job.exit_code() {
+            Some(code) => text.push_str(&format!("job {job_id}: exited with code {code}\n")),
+            None => text.push_str(&format!("job {job_id}: running\n")),
+        }
+        for (label, stream) in [("stdout", shell::jobs::Stream::Stdout), ("stderr", shell::jobs::Stream::Stderr)] {
+            let (full, _) = job.read_stream(stream, 0);
+            let body = if tail_lines == 0 {
+                String::new()
+            } else {
+                let lines: Vec<&str> = full.lines().collect();
+                if lines.len() > tail_lines {
+                    let omitted = lines.len() - tail_lines;
+                    format!(
+                        "[... {omitted} earlier lines omitted ...]\n{}",
+                        lines[lines.len() - tail_lines..].join("\n")
+                    )
+                } else {
+                    full
+                }
+            };
+            if !body.trim().is_empty() {
+                text.push_str(&format!("--- {label} ---\n{body}\n"));
+            }
+        }
+        if job.truncated() {
+            text.push_str("[output truncated: a stream exceeded its capture cap]\n");
+        }
+        Ok(ToolOutcome { text })
+    }
+
+    /// `job_kill`: terminate a background job's whole process tree.
+    fn job_kill(&self, args: &Value) -> Result<ToolOutcome, ToolError> {
+        let job_id = args.get("job_id").and_then(|v| v.as_str()).unwrap_or("");
+        let job = self.jobs.get(job_id).ok_or_else(|| ToolError::Execute {
+            name: "job_kill".to_string(),
+            message: format!("unknown job_id: {job_id}"),
+        })?;
+        job.kill();
+        Ok(ToolOutcome {
+            text: format!("Killed background job {job_id} (process tree terminated)."),
+        })
+    }
+
+    /// `job_list`: one line per live background job.
+    fn render_job_list(&self) -> String {
+        let active = self.jobs.active_jobs();
+        if active.is_empty() {
+            return "No background jobs.".to_string();
+        }
+        let mut lines = vec!["Background jobs:".to_string()];
+        for (id, command) in active {
+            lines.push(format!("  {id}: {command}"));
+        }
+        lines.join("\n")
     }
 }
 
@@ -301,9 +404,42 @@ pub fn builtin_tool_schemas() -> Vec<ToolSchema> {
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "Shell command line to execute" },
-                    "timeout_ms": { "type": "integer", "description": "Execution timeout in milliseconds (default: 30000; clamped into 1000..=300000)" }
+                    "timeout_ms": { "type": "integer", "description": "Execution timeout in milliseconds (default: config bash_timeout_ms, 30000; clamped into 1000..=300000). On timeout the command is promoted to a background job (job_output / job_kill then apply) unless promotion is disabled by config bash_bg_promote_on_timeout" },
+                    "run_in_background": { "type": "boolean", "description": "Spawn the command directly as a background job and return its job_id without waiting (default: false)" }
                 },
                 "required": ["command"]
+            }),
+        },
+        ToolSchema {
+            name: "job_output".to_string(),
+            description: "Read a background job's captured stdout/stderr (incremental, tail-bounded) and optionally wait up to wait_ms for it to exit.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "job_id": { "type": "string", "description": "Job id returned by bash (run_in_background or timeout promotion)" },
+                    "wait_ms": { "type": "integer", "description": "Wait up to this many milliseconds for the job to exit before reading (default: 0)" },
+                    "tail_lines": { "type": "integer", "description": "Keep only the last N lines per stream (default: 80; 0 omits stream bodies)" }
+                },
+                "required": ["job_id"]
+            }),
+        },
+        ToolSchema {
+            name: "job_list".to_string(),
+            description: "List the session's live background jobs (job_id and command).".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {}
+            }),
+        },
+        ToolSchema {
+            name: "job_kill".to_string(),
+            description: "Terminate a background job's entire process tree.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "job_id": { "type": "string", "description": "Job id to kill" }
+                },
+                "required": ["job_id"]
             }),
         },
         ToolSchema {
@@ -382,6 +518,12 @@ pub fn builtin_tool_schemas() -> Vec<ToolSchema> {
 
 #[async_trait]
 impl ToolExecutor for CompositeExecutor {
+    /// The session's live background jobs (`job_id`, `command`), for the
+    /// finish guard to report stragglers before a session ends.
+    fn active_background_jobs(&self) -> Vec<(String, String)> {
+        self.jobs.active_jobs()
+    }
+
     async fn execute(&self, name: &str, args_json: &str) -> Result<ToolOutcome, ToolError> {
         let args: Value = serde_json::from_str(args_json).map_err(|e| ToolError::Execute {
             name: name.to_string(),
@@ -406,14 +548,47 @@ impl ToolExecutor for CompositeExecutor {
                 let timeout_ms = args
                     .get("timeout_ms")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(30_000);
+                    .unwrap_or(self.bash_timeout_ms);
                 let timeout = Duration::from_millis(clamp_bash_timeout_ms(timeout_ms));
 
                 // The active task cwd (canonicalized by `with_cwd`) is the
                 // child's working directory when set; an unset cwd falls back
                 // to the workspace root, so an omitted cwd is a no-op.
                 let cwd = self.cwd.as_deref().unwrap_or(&self.workspace_root);
-                match shell::run_async(cmd, cwd, timeout).await {
+
+                // Explicit background spawn: register the child directly and
+                // return its job id without waiting for output.
+                if args
+                    .get("run_in_background")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    let job = shell::jobs::spawn_background(&self.jobs, cmd, cwd)
+                        .await
+                        .map_err(|e| ToolError::Execute {
+                            name: name.to_string(),
+                            message: e.to_string(),
+                        })?;
+                    return Ok(ToolOutcome {
+                        text: format!(
+                            "Started background job {} (pid {}). Use job_output(job_id={}) to inspect output or job_kill(job_id={}) to stop.",
+                            job.id(),
+                            job.pid(),
+                            job.id(),
+                            job.id()
+                        ),
+                    });
+                }
+
+                match shell::run_async(
+                    cmd,
+                    cwd,
+                    timeout,
+                    self.bash_bg_promote_on_timeout,
+                    &self.jobs,
+                )
+                .await
+                {
                     Ok(out) => {
                         let mut text = String::new();
                         if out.exit_code != 0 {
@@ -634,6 +809,14 @@ impl ToolExecutor for CompositeExecutor {
                 }
             }
 
+            // Background job control: inspect, list, and terminate the
+            // session's backgrounded commands.
+            "job_output" => self.job_output(&args).await,
+            "job_list" => Ok(ToolOutcome {
+                text: self.render_job_list(),
+            }),
+            "job_kill" => self.job_kill(&args),
+
             // Code-Mode REPL: the per-session persistent Python worker.
             // Nested `tools.<name>` calls route back through `self.execute`,
             // preserving full sandbox / AST gate / shell scanner enforcement.
@@ -750,10 +933,11 @@ mod tests {
         let (ws, _guard) = temp_workspace();
         let executor = CompositeExecutor::new(&ws, None).expect("failed to create executor");
 
-        // Check schemas list (feature-aware: 10 base (8 workspace + `execute`
-        // code-mode REPL + `finish` control-flow tool), +2 under `ast`).
+        // Check schemas list (feature-aware: 13 base (8 workspace + 3
+        // job-control + `execute` code-mode REPL + `finish` control-flow
+        // tool), +2 under `ast`).
         let schemas = executor.tool_schemas();
-        let expected = 10 + {
+        let expected = 13 + {
             #[cfg(feature = "ast")]
             {
                 2
@@ -768,6 +952,9 @@ mod tests {
         assert!(names.contains(&"read_file"));
         assert!(names.contains(&"bash"));
         assert!(names.contains(&"web_search"));
+        assert!(names.contains(&"job_output"));
+        assert!(names.contains(&"job_list"));
+        assert!(names.contains(&"job_kill"));
         assert!(names.contains(&codemode::TOOL_NAME));
         assert!(names.contains(&FINISH_TOOL_NAME));
         #[cfg(feature = "ast")]
@@ -936,5 +1123,195 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// A foreground `bash` that outlives its timeout is promoted into the
+    /// background registry instead of killed; `job_output(wait_ms=...)` then
+    /// observes the promoted job reach completion and return its output.
+    #[tokio::test]
+    async fn foreground_timeout_promotes_to_background_job() {
+        let (ws, _guard) = temp_workspace();
+        let executor = CompositeExecutor::new(&ws, None).expect("failed to create executor");
+
+        // 1s timeout against a 3s sleeper that prints its marker on the way
+        // out: promotion must hand back immediately with the job id.
+        let promoted = executor
+            .execute(
+                "bash",
+                r#"{"command": "echo PROMOTED_MARKER; sleep 3", "timeout_ms": 1000}"#,
+            )
+            .await
+            .expect("promotion returns Ok, not a tool error");
+        assert!(
+            promoted.text.contains("Command moved to background (job_id: "),
+            "expected the promotion notice: {}",
+            promoted.text
+        );
+        assert!(
+            promoted.text.contains("Do not start another copy"),
+            "promotion notice must warn against duplicate starts: {}",
+            promoted.text
+        );
+        let job_id = promoted
+            .text
+            .split("job_id: ")
+            .nth(1)
+            .and_then(|rest| rest.split([',', ')']).next())
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        assert!(!job_id.is_empty(), "promotion notice must carry a job_id");
+
+        // The job is live right after promotion...
+        let list = executor.execute("job_list", "{}").await.unwrap();
+        assert!(
+            list.text.contains(&job_id),
+            "job_list must show the promoted job: {}",
+            list.text
+        );
+
+        // ...and `job_output(wait_ms=...)` observes it finish and prints the
+        // marker the sleeper emitted before exiting.
+        let observed = executor
+            .execute(
+                "job_output",
+                &format!("{{\"job_id\": \"{job_id}\", \"wait_ms\": 8000}}"),
+            )
+            .await
+            .unwrap();
+        assert!(
+            observed.text.contains("exited with code 0"),
+            "job_output must report the exit: {}",
+            observed.text
+        );
+        assert!(
+            observed.text.contains("PROMOTED_MARKER"),
+            "job_output must carry the captured stdout: {}",
+            observed.text
+        );
+
+        // An exited job leaves the active list.
+        let after = executor.execute("job_list", "{}").await.unwrap();
+        assert!(
+            !after.text.contains(&job_id),
+            "an exited job must leave job_list: {}",
+            after.text
+        );
+    }
+
+    /// `run_in_background: true` spawns directly into the registry; `job_list`
+    /// shows it and `job_kill` terminates the sleeper cleanly.
+    #[tokio::test]
+    async fn run_in_background_then_list_and_kill() {
+        let (ws, _guard) = temp_workspace();
+        let executor = CompositeExecutor::new(&ws, None).expect("failed to create executor");
+
+        let started = executor
+            .execute(
+                "bash",
+                r#"{"command": "sleep 300", "run_in_background": true}"#,
+            )
+            .await
+            .expect("background spawn succeeds");
+        assert!(
+            started.text.contains("Started background job"),
+            "expected the background-start ack: {}",
+            started.text
+        );
+        let job_id = started
+            .text
+            .split("job ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap_or_default()
+            .to_string();
+        assert!(!job_id.is_empty(), "start ack must carry a job id");
+
+        let list = executor.execute("job_list", "{}").await.unwrap();
+        assert!(
+            list.text.contains(&job_id) && list.text.contains("sleep 300"),
+            "job_list must show the live sleeper: {}",
+            list.text
+        );
+
+        let killed = executor
+            .execute(
+                "job_kill",
+                &format!("{{\"job_id\": \"{job_id}\"}}"),
+            )
+            .await
+            .expect("job_kill on a live job succeeds");
+        assert!(killed.text.contains("Killed background job"), "{}", killed.text);
+
+        // After the kill the job is no longer live.
+        let after = executor.execute("job_list", "{}").await.unwrap();
+        assert!(
+            !after.text.contains(&job_id),
+            "a killed job must leave job_list: {}",
+            after.text
+        );
+
+        // Unknown job ids are typed errors on both tools.
+        let err = executor
+            .execute("job_kill", r#"{"job_id": "job-does-not-exist"}"#)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::Execute { .. }));
+    }
+
+    /// Background jobs must survive a workspace path containing spaces (the
+    /// child cwd is passed through quoting untouched) and a non-git temp dir.
+    #[tokio::test]
+    async fn background_job_in_path_with_spaces_non_git_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "castor job spaces {} {}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        let executor = CompositeExecutor::new(&base, None).expect("failed to create executor");
+        let out = executor
+            .execute("bash", r#"{"command": "pwd && echo SPACES_OK"}"#)
+            .await
+            .expect("bash runs in a spaced cwd");
+        assert!(out.text.contains("SPACES_OK"), "{}", out.text);
+
+        let started = executor
+            .execute(
+                "bash",
+                r#"{"command": "echo BG_SPACES && sleep 30", "run_in_background": true}"#,
+            )
+            .await
+            .expect("background spawn in a spaced cwd");
+        let job_id = started
+            .text
+            .split("job ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap_or_default()
+            .to_string();
+        assert!(!job_id.is_empty());
+        let observed = executor
+            .execute(
+                "job_output",
+                &format!("{{\"job_id\": \"{job_id}\", \"wait_ms\": 50}}"),
+            )
+            .await
+            .unwrap();
+        assert!(
+            observed.text.contains("BG_SPACES"),
+            "spaced-cwd job output must stream: {}",
+            observed.text
+        );
+        executor
+            .execute("job_kill", &format!("{{\"job_id\": \"{job_id}\"}}"))
+            .await
+            .unwrap();
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -449,7 +449,20 @@ fn resolve_direct_program(program: &str) -> Option<std::path::PathBuf> {
     None
 }
 
-pub async fn execute(cmd: &str, cwd: &Path, timeout: Duration) -> Result<ShellOutput, ShellError> {
+/// Outcome of the awaited child wait: either an exit status or the deadline
+/// elapsing (the promotion decision point in [`execute`]).
+enum WaitOutcome {
+    Exited(std::process::ExitStatus),
+    TimedOut,
+}
+
+pub async fn execute(
+    cmd: &str,
+    cwd: &Path,
+    timeout: Duration,
+    promote_on_timeout: bool,
+    jobs: &super::jobs::BackgroundJobRegistry,
+) -> Result<ShellOutput, ShellError> {
     let t0 = Instant::now();
     // A WSL UNC path (`\\wsl.localhost\<distro>\...`) is not a valid Windows
     // process working directory, so `current_dir` would make `CreateProcess`
@@ -671,13 +684,13 @@ pub async fn execute(cmd: &str, cwd: &Path, timeout: Duration) -> Result<ShellOu
     // a spawn/OS-level failure (the child was already spawned, so it is
     // surfaced as a spawn error and the tree is torn down below via drop).
     let status = match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(Ok(status)) => Some(status),
+        Ok(Ok(status)) => WaitOutcome::Exited(status),
         Ok(Err(e)) => return Err(ShellError::Spawn(e)),
-        Err(_elapsed) => None,
+        Err(_elapsed) => WaitOutcome::TimedOut,
     };
 
     let (exit_code, out, err) = match status {
-        Some(status) => {
+        WaitOutcome::Exited(status) => {
             // Normal exit: terminate the process tree BEFORE draining, so any
             // descendant still holding the inherited pipes (backgrounded
             // grandchildren) is killed by the kernel and the pipes close on
@@ -720,7 +733,40 @@ pub async fn execute(cmd: &str, cwd: &Path, timeout: Duration) -> Result<ShellOu
                 err,
             )
         }
-        None => {
+        WaitOutcome::TimedOut => {
+            if promote_on_timeout {
+                // Timeout with promotion enabled: hand the still-running child
+                // to the session's background registry instead of killing the
+                // tree. The in-flight capture tasks keep ownership of the live
+                // pipes (a promoted child must never block on a full pipe),
+                // and the bytes they captured up to the promotion instant seed
+                // the job's stream history. The returned output carries the
+                // promotion notice.
+                let elapsed_ms = timeout.as_millis();
+                let stdout_seed = std::mem::take(&mut *out_buf.lock().unwrap());
+                let stderr_seed = std::mem::take(&mut *err_buf.lock().unwrap());
+                let captured_truncated =
+                    out_trunc.load(Ordering::SeqCst) || err_trunc.load(Ordering::SeqCst);
+                let spawned_job = jobs.register_promoted(
+                    cmd,
+                    stdout_seed,
+                    stderr_seed,
+                    captured_truncated,
+                    child,
+                    _job,
+                );
+                let job_id = spawned_job.id().to_string();
+                let err = format!(
+                    "Command moved to background (job_id: {job_id}, elapsed: {elapsed_ms}ms). Do not start another copy. Use job_output(job_id=..., wait_ms=...) to inspect/wait or job_kill(job_id=...) to stop."
+                );
+                return Ok(ShellOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: err,
+                    truncated: captured_truncated,
+                    duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                });
+            }
             // Timeout: kill the ENTIRE process tree (process group on POSIX,
             // Job Object on Windows) so detached / session-escaped children
             // cannot outlive the call.
@@ -963,9 +1009,15 @@ mod tests {
         // `cmd /c ...` contains no shell operators, so it takes the fast path
         // on Windows; `echo ...` is a builtin and always uses the shell path,
         // which is equally valid for this assertion.
-        let out = super::super::process::execute(cmd, &dir, std::time::Duration::from_secs(10))
-            .await
-            .expect("simple command executes");
+        let out = super::super::process::execute(
+            cmd,
+            &dir,
+            std::time::Duration::from_secs(10),
+            false,
+            &super::super::jobs::BackgroundJobRegistry::new(),
+        )
+        .await
+        .expect("simple command executes");
         assert_eq!(out.exit_code, 0);
         assert!(out.stdout.contains("direct_spawn_ok"), "stdout: {}", out.stdout);
     }

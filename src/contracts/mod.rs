@@ -278,6 +278,9 @@ mod tests {
                     "skeleton::CPG_CONTEXT_CHAR_CAP" => {
                         crate::runner::skeleton::CPG_CONTEXT_CHAR_CAP as u64
                     }
+                    "shell::jobs::JOB_STREAM_CAP_BYTES" => {
+                        crate::tools::shell::jobs::JOB_STREAM_CAP_BYTES as u64
+                    }
                     // Context watermarks: derived from max_context with no
                     // standalone constant, so re-assert the percentages
                     // here (85% / 90%).

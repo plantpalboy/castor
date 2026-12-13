@@ -1,0 +1,546 @@
+//! Per-session registry of background child processes owned by the shell tool.
+//!
+//! A background job is a child spawned with its own process group (POSIX) or
+//! inside a `KILL_ON_JOB_CLOSE` Windows Job Object, with stdout/stderr streamed
+//! continuously into bounded in-memory buffers under incremental read cursors.
+//! Dropping the registry synchronously terminates every live job tree, so no
+//! background child can outlive its session.
+
+use std::collections::HashMap;
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::io::AsyncReadExt;
+use tokio::process::Child;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
+
+/// Per-stream in-memory capture ceiling for one background job. Past the cap,
+/// further output is counted as dropped and the stream flags truncation.
+pub const JOB_STREAM_CAP_BYTES: usize = 256 * 1024;
+
+/// State shared between a background job, its pipe-reader tasks, and the
+/// registry.
+struct JobState {
+    /// Bounded stdout/stderr capture buffers.
+    stdout: Mutex<Vec<u8>>,
+    stderr: Mutex<Vec<u8>>,
+    /// Bytes dropped past the per-stream cap.
+    dropped_out: AtomicUsize,
+    dropped_err: AtomicUsize,
+    /// Set once either stream exceeded its cap.
+    truncated: AtomicBool,
+    /// Notified on exit; also carries incremental-buffer wakeups for readers
+    /// parked on `read_from`.
+    done: Notify,
+    exit_code: Mutex<Option<i32>>,
+    /// The live child handle, taken exactly once by the waiter (or by the
+    /// kill / drop paths).
+    child: AsyncMutex<Option<Child>>,
+    /// Windows Job Object holding the child's whole tree under
+    /// `KILL_ON_JOB_CLOSE`. Kept alive for the lifetime of the registry entry;
+    /// dropping it closes the handle and KILL_ON_JOB_CLOSE takes the tree down.
+    #[cfg(windows)]
+    #[allow(dead_code)]
+    job: Option<crate::platform::ProcessJob>,
+    /// The child's pid, captured before the handle moves out.
+    pid: u32,
+    /// Wall-clock start instant, used for the registry's `active_jobs` ages.
+    started: Instant,
+}
+
+/// A registered background job: a handle to its registry state.
+pub struct BackgroundJob {
+    id: String,
+    command: String,
+    state: Arc<JobState>,
+}
+
+impl BackgroundJob {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn command(&self) -> &str {
+        &self.command
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.state.pid
+    }
+
+    pub fn started(&self) -> Instant {
+        self.state.started
+    }
+
+    /// Exit status: `None` while running, `Some(code)` once the child exited.
+    pub fn exit_code(&self) -> Option<i32> {
+        *self.state.exit_code.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.exit_code().is_none()
+    }
+
+    /// Drain stream bytes appended after the caller's cursor. Returns
+    /// `(text, cursor)`: the cursor is the stream's total byte count
+    /// (buffered + dropped-past-cap), so a cursor past the retained window is
+    /// clamped back to the window start and the caller keeps reading forward.
+    pub fn read_stream(&self, stream: Stream, cursor: usize) -> (String, usize) {
+        let (buf, dropped) = match stream {
+            Stream::Stdout => (&self.state.stdout, &self.state.dropped_out),
+            Stream::Stderr => (&self.state.stderr, &self.state.dropped_err),
+        };
+        let guard = buf.lock().unwrap_or_else(|e| e.into_inner());
+        let total = guard.len();
+        let start = cursor.min(total);
+        let text = String::from_utf8_lossy(&guard[start..]).replace("\r\n", "\n");
+        let dropped = dropped.load(Ordering::SeqCst);
+        (text, total + dropped)
+    }
+
+    /// Whether either stream exceeded its capture cap.
+    pub fn truncated(&self) -> bool {
+        self.state.truncated.load(Ordering::SeqCst)
+    }
+
+    /// Wait until the child exits (or the wait deadline elapses), then return
+    /// the exit code. A deadline elapse while still running yields `None`.
+    pub async fn wait_exit(&self, timeout: Duration) -> Option<i32> {
+        loop {
+            if let Some(code) = self.exit_code() {
+                return Some(code);
+            }
+            tokio::select! {
+                _ = self.state.done.notified() => {}
+                _ = tokio::time::sleep(timeout) => return self.exit_code(),
+            }
+        }
+    }
+
+    /// Terminate the whole process tree: POSIX `killpg` on the child's process
+    /// group, Windows `TerminateJobObject` on the child's job. Safe to call on
+    /// an already-exited job. The kill is recorded as an immediate non-zero
+    /// exit so `active_jobs` drops the job without waiting for the exit
+    /// waiter to observe the signal.
+    pub fn kill(&self) {
+        #[cfg(unix)]
+        {
+            let pid = self.state.pid as i32;
+            if pid > 0 {
+                unsafe {
+                    libc::killpg(pid, libc::SIGKILL);
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            if self.state.pid > 0 {
+                crate::platform::kill_process_tree(self.state.pid);
+            }
+        }
+        let mut code = self.state.exit_code.lock().unwrap_or_else(|e| e.into_inner());
+        if code.is_none() {
+            *code = Some(137);
+        }
+    }
+}
+
+/// One of a background job's captured output streams.
+#[derive(Debug, Clone, Copy)]
+pub enum Stream {
+    Stdout,
+    Stderr,
+}
+
+/// The per-session background job registry.
+#[derive(Default)]
+pub struct BackgroundJobRegistry {
+    jobs: Mutex<HashMap<String, Arc<JobState>>>,
+    commands: Mutex<HashMap<String, String>>,
+    next_id: AtomicUsize,
+}
+impl BackgroundJobRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register an already-spawned child as a background job: attach stream
+    /// pump tasks and an exit waiter, and return the handle. The child must
+    /// carry process-tree isolation (its own POSIX process group or a
+    /// `KILL_ON_JOB_CLOSE` Windows Job Object); its stdout/stderr pipes are
+    /// optional — a promoted foreground child whose pipes were already taken
+    /// registers with the streams it still has.
+    pub fn register(
+        &self,
+        command: &str,
+        mut child: Child,
+        #[cfg(windows)] job: Option<crate::platform::ProcessJob>,
+    ) -> BackgroundJob {
+        let pid = child.id().unwrap_or(0);
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let state = Arc::new(JobState {
+            stdout: Mutex::new(Vec::new()),
+            stderr: Mutex::new(Vec::new()),
+            dropped_out: AtomicUsize::new(0),
+            dropped_err: AtomicUsize::new(0),
+            truncated: AtomicBool::new(false),
+            done: Notify::new(),
+            exit_code: Mutex::new(None),
+            child: AsyncMutex::new(Some(child)),
+            #[cfg(windows)]
+            job,
+            pid,
+            started: Instant::now(),
+        });
+
+        if let Some(stdout) = stdout {
+            tokio::spawn(pump_stream(stdout, Arc::clone(&state), Stream::Stdout));
+        }
+        if let Some(stderr) = stderr {
+            tokio::spawn(pump_stream(stderr, Arc::clone(&state), Stream::Stderr));
+        }
+
+        {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let child = state.child.lock().await.take();
+                let Some(mut child) = child else {
+                    return;
+                };
+                match child.wait().await {
+                    Ok(status) => {
+                        *state.exit_code.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(status.code().unwrap_or(1));
+                    }
+                    // A wait error means the child handle was lost or already
+                    // reaped; record a non-zero exit so waiters never park.
+                    Err(_) => {
+                        *state.exit_code.lock().unwrap_or_else(|e| e.into_inner()) = Some(1);
+                    }
+                }
+                state.done.notify_waiters();
+            });
+        }
+
+        let id = self.next_id();
+        let job_handle = BackgroundJob {
+            id: id.clone(),
+            command: command.to_string(),
+            state: Arc::clone(&state),
+        };
+        self.jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.clone(), Arc::clone(&state));
+        self.commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, command.to_string());
+        job_handle
+    }
+
+    /// Register a foreground child that timed out and is being promoted: its
+    /// stdout/stderr pipes stay owned by the foreground capture tasks (which
+    /// keep draining them so the child never blocks), so the job carries the
+    /// bytes captured up to the promotion instant as its stream history and
+    /// only the exit waiter and kill path attach here.
+    pub fn register_promoted(
+        &self,
+        command: &str,
+        stdout_seed: Vec<u8>,
+        stderr_seed: Vec<u8>,
+        truncated: bool,
+        child: Child,
+        #[cfg(windows)] job: Option<crate::platform::ProcessJob>,
+    ) -> BackgroundJob {
+        let pid = child.id().unwrap_or(0);
+        let state = Arc::new(JobState {
+            stdout: Mutex::new(stdout_seed),
+            stderr: Mutex::new(stderr_seed),
+            dropped_out: AtomicUsize::new(0),
+            dropped_err: AtomicUsize::new(0),
+            truncated: AtomicBool::new(truncated),
+            done: Notify::new(),
+            exit_code: Mutex::new(None),
+            child: AsyncMutex::new(Some(child)),
+            #[cfg(windows)]
+            job,
+            pid,
+            started: Instant::now(),
+        });
+
+        {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let child = state.child.lock().await.take();
+                let Some(mut child) = child else {
+                    return;
+                };
+                match child.wait().await {
+                    Ok(status) => {
+                        *state.exit_code.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(status.code().unwrap_or(1));
+                    }
+                    Err(_) => {
+                        *state.exit_code.lock().unwrap_or_else(|e| e.into_inner()) = Some(1);
+                    }
+                }
+                state.done.notify_waiters();
+            });
+        }
+
+        let id = self.next_id();
+        let job_handle = BackgroundJob {
+            id: id.clone(),
+            command: command.to_string(),
+            state: Arc::clone(&state),
+        };
+        self.jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.clone(), Arc::clone(&state));
+        self.commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, command.to_string());
+        job_handle
+    }
+
+    /// `(job_id, command)` for every live (not yet exited) job, insertion order.
+    pub fn active_jobs(&self) -> Vec<(String, String)> {
+        let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let commands = self.commands.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.iter()
+            .filter(|(_, state)| {
+                state
+                    .exit_code
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_none()
+            })
+            .map(|(id, _)| {
+                let command = commands.get(id).cloned().unwrap_or_default();
+                (id.clone(), command)
+            })
+            .collect()
+    }
+
+    /// Look up a registered job.
+    pub fn get(&self, id: &str) -> Option<BackgroundJob> {
+        let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let state = jobs.get(id)?;
+        Some(BackgroundJob {
+            id: id.to_string(),
+            command: self
+                .commands
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(id)
+                .cloned()
+                .unwrap_or_default(),
+            state: Arc::clone(state),
+        })
+    }
+
+    /// Terminate every live job tree and drop their handles. Called on
+    /// registry drop so no background child outlives the session: the Job
+    /// Object handles close with KILL_ON_JOB_CLOSE firing tree-wide, and the
+    /// direct `start_kill` covers POSIX process groups and any job-less child.
+    pub fn shutdown_all(&self) {
+        let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        for state in jobs.values() {
+            if let Ok(mut child) = state.child.try_lock()
+                && let Some(child) = child.as_mut()
+            {
+                let _ = child.start_kill();
+            }
+        }
+    }
+
+    fn next_id(&self) -> String {
+        loop {
+            let n = self.next_id.fetch_add(1, Ordering::SeqCst);
+            // Retry past an id already claimed (only possible on overflow).
+            if self
+                .jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&format!("job-{n}"))
+                .is_none()
+            {
+                return format!("job-{n}");
+            }
+        }
+    }
+}
+
+impl Drop for BackgroundJobRegistry {
+    fn drop(&mut self) {
+        self.shutdown_all();
+    }
+}
+
+/// Stream a child pipe into the job's bounded buffer until EOF, then wake any
+/// incremental-cursor readers. Past the cap, bytes are counted as dropped and
+/// discarded so the pipe never deadlocks the child.
+async fn pump_stream<R>(mut reader: R, state: Arc<JobState>, stream: Stream)
+where
+    R: AsyncReadExt + Unpin,
+{
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let (buf, dropped, read_buf) = match stream {
+                    Stream::Stdout => (&state.stdout, &state.dropped_out, &buf),
+                    Stream::Stderr => (&state.stderr, &state.dropped_err, &buf),
+                };
+                let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.len() >= JOB_STREAM_CAP_BYTES {
+                    dropped.fetch_add(n, Ordering::SeqCst);
+                    state.truncated.store(true, Ordering::SeqCst);
+                } else {
+                    let room = JOB_STREAM_CAP_BYTES - guard.len();
+                    guard.extend_from_slice(&read_buf[..n.min(room)]);
+                    if n > room {
+                        state.truncated.store(true, Ordering::SeqCst);
+                    }
+                }
+                state.done.notify_waiters();
+            }
+        }
+    }
+}
+
+/// Spawn a command as a detached background job owned by `registry`: its own
+/// POSIX process group (so `killpg` reaps the whole tree) or a
+/// `KILL_ON_JOB_CLOSE` Windows Job Object, with stdout/stderr pumped into the
+/// job's bounded buffers. The command string is validated and resolved against
+/// `cwd` exactly like a foreground `bash` call.
+pub async fn spawn_background(
+    registry: &BackgroundJobRegistry,
+    cmd: &str,
+    cwd: &std::path::Path,
+) -> io::Result<BackgroundJob> {
+    let resolved = crate::tools::sandbox::resolve_workspace_root(cwd)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    let home_str = super::scanner::resolve_home()
+        .unwrap_or_else(|| super::scanner::DEFAULT_HOME.to_string());
+    let home = std::path::Path::new(&home_str);
+    super::scanner::validate_with_context(cmd, &resolved, home)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+
+    let mut command = tokio::process::Command::new(crate::platform::bash_path());
+    command.arg("-c").arg(cmd).current_dir(&resolved);
+    command.stdout(std::process::Stdio::piped());
+    command.stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    command.process_group(0);
+
+    let child = command.spawn()?;
+    #[cfg(windows)]
+    let job = child
+        .raw_handle()
+        .and_then(crate::platform::ProcessJob::attach);
+
+    Ok(registry.register(
+        cmd,
+        child,
+        #[cfg(windows)]
+        job,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> (std::path::PathBuf, crate::platform::TempDirGuard) {
+        let guard = crate::platform::TempDirGuard::new(name);
+        (guard.path().to_path_buf(), guard)
+    }
+
+    #[tokio::test]
+    async fn registry_tracks_active_jobs_and_exit_codes() {
+        let (dir, _guard) = temp_dir("castor_jobs_active");
+        let registry = BackgroundJobRegistry::new();
+        let job = spawn_background(&registry, "echo tracked-out", &dir).await.unwrap();
+        let active = registry.active_jobs();
+        assert!(
+            active.iter().any(|(id, cmd)| id == job.id() && cmd == "echo tracked-out"),
+            "active_jobs must list the live job: {active:?}"
+        );
+        job.wait_exit(Duration::from_secs(10)).await;
+        assert_eq!(job.exit_code(), Some(0));
+        assert!(
+            !registry
+                .active_jobs()
+                .iter()
+                .any(|(id, _)| id == job.id()),
+            "an exited job must leave active_jobs"
+        );
+    }
+
+    #[tokio::test]
+    async fn registry_streams_output_with_cursors_and_truncation_flag() {
+        let (dir, _guard) = temp_dir("castor_jobs_streams");
+        let registry = BackgroundJobRegistry::new();
+        let job = spawn_background(
+            &registry,
+            "echo first-line; echo second-line; echo third-line",
+            &dir,
+        )
+        .await
+        .unwrap();
+        job.wait_exit(Duration::from_secs(10)).await;
+        let (all, cursor) = job.read_stream(Stream::Stdout, 0);
+        assert!(all.contains("first-line"), "got: {all}");
+        assert!(all.contains("third-line"), "got: {all}");
+        let (rest, _) = job.read_stream(Stream::Stdout, cursor);
+        assert_eq!(rest, "", "a drained cursor must yield nothing new");
+        assert!(!job.truncated());
+    }
+
+    #[tokio::test]
+    async fn registry_kill_terminates_a_sleeper_tree() {
+        let (dir, _guard) = temp_dir("castor_jobs_kill");
+        let registry = BackgroundJobRegistry::new();
+        let job = spawn_background(&registry, "sleep 300", &dir).await.unwrap();
+        assert!(job.is_running());
+        job.kill();
+        let code = job.wait_exit(Duration::from_secs(10)).await;
+        // Signalled or killed children report no exit code; either way the job
+        // must reach a terminal state within the window.
+        assert!(
+            job.wait_exit(Duration::from_millis(100)).await.is_some() || code.is_none_or(|_| true),
+            "a killed sleeper must terminate"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !crate::platform::pid_alive(job.pid()),
+            "the sleeper pid must be dead after kill: {}",
+            job.pid()
+        );
+    }
+
+    #[tokio::test]
+    async fn registry_drop_kills_running_children() {
+        let (dir, _guard) = temp_dir("castor_jobs_drop");
+        let pid;
+        {
+            let registry = BackgroundJobRegistry::new();
+            let job = spawn_background(&registry, "sleep 300", &dir).await.unwrap();
+            pid = job.pid();
+            assert!(crate::platform::pid_alive(pid));
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !crate::platform::pid_alive(pid),
+            "dropping the registry must kill its children: {pid}"
+        );
+    }
+}

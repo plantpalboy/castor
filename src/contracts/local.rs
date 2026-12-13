@@ -138,14 +138,34 @@ exist, and never to re-run an operation a dedicated tool refused.
 
 Timeout discipline for test gates: pass an explicit `timeout_ms` no greater \
 than 120000 (the advisory ceiling, BASH_TEST_TIMEOUT_CEILING_MS); the \
-default is 30000 ms, which wedges large suites. On timeout the entire \
-process tree is terminated and a typed `[Command timed out after Nms]` \
-marker is returned.
+default is 30000 ms, which wedges large suites. On timeout the default is \
+promotion: the still-running command is moved into the session's background \
+job registry (config `bash_bg_promote_on_timeout`, default true) and the \
+result carries a `Command moved to background (job_id: ..., elapsed: ...)` \
+notice — inspect it with `job_output`, stop it with `job_kill`. With \
+promotion disabled the entire process tree is terminated and a typed \
+`[Command timed out after Nms]` marker is returned. `run_in_background: \
+true` spawns directly into the background registry and returns the job_id \
+without waiting.
 
 Never pipe `cargo test` through `| tail` (or any pipe that keeps a reader \
 open past the harness): the harness emits progress on stdout and a trailing \
 pipe reader can hold the output pipe open after the child exits, so upstream \
 readers never see EOF. Run `cargo test` directly and read its full output.";
+
+/// The Local job-control tool contract: the `job_output` / `job_list` /
+/// `job_kill` triad over the session's background job registry.
+const JOB_TOOLS_CONTRACT: &str = "\
+Background job control over the per-session registry that `bash` promotes \
+into (timeout promotion) or spawns into directly (`run_in_background: \
+true`). `job_output({job_id, wait_ms?, tail_lines?})` reads the job's \
+captured stdout/stderr (bounded in-memory buffers, tail-bounded at 80 \
+lines by default) and optionally waits up to `wait_ms` for exit, reporting \
+the exit code once known. `job_list({})` lists every live job as \
+`job_id: command`. `job_kill({job_id})` terminates the job's entire \
+process tree (POSIX process group / Windows Job Object). Dropping the \
+executor kills every live job, so no background child outlives the \
+session.";
 
 /// The Local `read_file` byte-budget contract, bound to live constants.
 const READ_FILE_CONTRACT: &str = "\
@@ -347,6 +367,14 @@ pub fn entries() -> Vec<ContractEntry> {
             source_location: "src/tools/mod.rs (bash schema), src/tools/shell/process.rs",
             body: BASH_TOOL_CONTRACT.to_string(),
             bound_constants: vec![("120,000", "shell::BASH_TEST_TIMEOUT_CEILING_MS")],
+        },
+        ContractEntry {
+            id: "local.tool.jobs",
+            title: "job_output / job_list / job_kill tool contract",
+            audience: Audience::Local,
+            source_location: "src/tools/mod.rs (job_* schemas), src/tools/shell/jobs.rs",
+            body: JOB_TOOLS_CONTRACT.to_string(),
+            bound_constants: vec![("262,144", "shell::jobs::JOB_STREAM_CAP_BYTES")],
         },
         ContractEntry {
             id: "local.tool.read-file",

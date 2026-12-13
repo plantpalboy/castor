@@ -1329,7 +1329,13 @@ mod orphaned_grandchild_tests {
         let cmd = format!("( sleep 8; touch '{marker}' ) & echo START; exit 0");
         let res = tokio::time::timeout(
             Duration::from_secs(5),
-            run_async(&cmd, &dir, Duration::from_secs(5)),
+            run_async(
+                &cmd,
+                &dir,
+                Duration::from_secs(5),
+                false,
+                &jobs::BackgroundJobRegistry::new(),
+            ),
         )
         .await
         .expect(
@@ -1362,7 +1368,13 @@ mod orphaned_grandchild_tests {
         let cmd = format!("( sleep 8; touch '{marker}' ) & sleep 30");
         let res = tokio::time::timeout(
             Duration::from_secs(10),
-            run_async(&cmd, &dir, Duration::from_millis(800)),
+            run_async(
+                &cmd,
+                &dir,
+                Duration::from_millis(800),
+                false,
+                &jobs::BackgroundJobRegistry::new(),
+            ),
         )
         .await
         .expect("timed-out process tree must be terminated promptly");

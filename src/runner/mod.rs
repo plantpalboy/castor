@@ -39,6 +39,13 @@ use crate::state::StateDir;
 pub trait ToolExecutor: Send + Sync {
     /// Execute a tool by name with JSON arguments.
     async fn execute(&self, name: &str, args_json: &str) -> Result<ToolOutcome, ToolError>;
+
+    /// The session's live background shell jobs (`job_id`, `command`). The
+    /// session finish guard reports stragglers from this list; executors
+    /// without background jobs return an empty vector.
+    fn active_background_jobs(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
 }
 
 /// The result of a tool execution.
