@@ -18,6 +18,7 @@ pub mod cli;
 pub mod config;
 pub mod contracts;
 pub mod engine;
+#[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod platform;
 pub mod runner;

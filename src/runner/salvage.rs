@@ -171,6 +171,8 @@ pub(crate) async fn run_reasoning_ceiling_salvage(
         // salvaging); disable the mid-stream reasoning cutoff so salvage can
         // finish inside the bounded completion cap.
         max_turn_reasoning_tokens: Some(0),
+        // Default per-chunk idle ceiling (stalled streams fail fast).
+        stream_chunk_idle_timeout: None,
     };
     let salvage = bounded_salvage_call(
         engine,

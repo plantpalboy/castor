@@ -14,6 +14,7 @@ use serde_json::Value;
 use crate::config::Config;
 
 /// Join an API-relative endpoint while preserving an optional server prefix.
+#[cfg(feature = "mcp")]
 pub(crate) fn api_url(config: &Config, endpoint: &str) -> Result<String, String> {
     let base = config
         .base_url

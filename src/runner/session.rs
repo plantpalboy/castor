@@ -797,6 +797,7 @@ async fn chat_turn_with_sse_retry(
             let chat_options = ChatOptions {
                 max_tokens,
                 max_turn_reasoning_tokens: Some(wd_max_reasoning),
+                stream_chunk_idle_timeout: None,
             };
             // The retry runs under the same
             // wall-clock ceiling as the primary call. A bare await here let a

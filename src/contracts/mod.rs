@@ -49,6 +49,7 @@ pub struct ContractEntry {
 pub fn all_contracts() -> Vec<ContractEntry> {
     let mut entries = cloud::entries();
     entries.extend(local::entries());
+    #[cfg(feature = "mcp")]
     entries.push(local::dgi_rubric_contract());
     entries
 }
@@ -120,8 +121,8 @@ mod tests {
         let mut violations: Vec<String> = Vec::new();
         let mut stack = vec![root.join("src"), root.join("tests")];
         while let Some(d) = stack.pop() {
-            for entry in std::fs::read_dir(&d)
-                .unwrap_or_else(|e| panic!("cannot read {}: {e}", d.display()))
+            for entry in
+                std::fs::read_dir(&d).unwrap_or_else(|e| panic!("cannot read {}: {e}", d.display()))
             {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
@@ -223,9 +224,7 @@ mod tests {
                     if line.contains(needle) {
                         offenders.push(format!(
                             "{}:{}: {}",
-                            path.strip_prefix(manifest_dir)
-                                .unwrap_or(&path)
-                                .display(),
+                            path.strip_prefix(manifest_dir).unwrap_or(&path).display(),
                             i + 1,
                             line.trim()
                         ));
@@ -270,7 +269,9 @@ mod tests {
                         crate::tools::codemode::MAX_RAN_CALLS_REPORTED as u64
                     }
                     "fs::MAX_SEARCH_LINE_CHARS" => crate::tools::fs::MAX_SEARCH_LINE_CHARS as u64,
+                    #[cfg(feature = "mcp")]
                     "mcp::TIMEOUT_MS_MIN" => crate::mcp::TIMEOUT_MS_MIN,
+                    #[cfg(feature = "mcp")]
                     "mcp::TIMEOUT_MS_MAX" => crate::mcp::TIMEOUT_MS_MAX,
                     "shell::BASH_TEST_TIMEOUT_CEILING_MS" => {
                         crate::contracts::local::BASH_TEST_TIMEOUT_CEILING_MS

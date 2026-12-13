@@ -488,6 +488,7 @@ async fn cancel_all_handler(State(server): State<StatusServer>) -> Response {
             // or legacy pids are only signalled when local-scope (a shared
             // Windows/WSL state dir can carry a pid from another namespace).
             if t.pid == Some(std::process::id()) {
+                #[cfg(feature = "mcp")]
                 crate::mcp::worker::abort_in_process_worker(&t.id);
             } else if let Some(pid) = t.pid
                 && crate::platform::pid_scope_is_local(t.pid_scope.as_deref())
@@ -496,6 +497,7 @@ async fn cancel_all_handler(State(server): State<StatusServer>) -> Response {
             }
             // Idempotent cancel: never errors on a task whose worker reached
             // a different terminal state first.
+            #[cfg(feature = "mcp")]
             if let Ok(rec) = inner
                 .registry
                 .cancel(&t.id, Some("Cancelled by request.".into()))
@@ -503,6 +505,11 @@ async fn cancel_all_handler(State(server): State<StatusServer>) -> Response {
             {
                 crate::mcp::append_cancelled_tombstone(&inner.state, &rec.id, &rec.session_id);
             }
+            #[cfg(not(feature = "mcp"))]
+            let _ = inner
+                .registry
+                .cancel(&t.id, Some("Cancelled by request.".into()))
+                .await;
             cancelled.push(t.id);
         }
     }
@@ -1145,12 +1152,7 @@ mod tests {
         let done = reg.create("do it", "/tmp", "s1").await.unwrap();
         let report = "the full multi-paragraph report".to_string();
         let _ = reg
-            .transition_with_output(
-                &done,
-                TaskStatus::Completed,
-                None,
-                Some(report.clone()),
-            )
+            .transition_with_output(&done, TaskStatus::Completed, None, Some(report.clone()))
             .await
             .unwrap();
         let (_, body) = http_get(&addr, &format!("/task/{done}/wait")).await;
@@ -2144,7 +2146,10 @@ mod tests {
         assert_eq!(status, 200);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["status"], "completed");
-        assert!(v.get("reason").is_none(), "completed status must omit reason");
+        assert!(
+            v.get("reason").is_none(),
+            "completed status must omit reason"
+        );
     }
 
     /// `boot_reap` reconciles orphaned tasks and stale slot leases under the

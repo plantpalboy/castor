@@ -3002,6 +3002,7 @@ async fn watchdog_retry_timeout_surfaces_http_408() {
                 crate::engine::ChatOptions {
                     max_tokens: None,
                     max_turn_reasoning_tokens: None,
+                    stream_chunk_idle_timeout: None,
                 },
             )
             .await
@@ -3075,6 +3076,7 @@ async fn watchdog_reasoning_budget_double_exhaustion_lands_gracefully() {
                 crate::engine::ChatOptions {
                     max_tokens: None,
                     max_turn_reasoning_tokens: None,
+                    stream_chunk_idle_timeout: None,
                 },
             )
             .await
@@ -3143,6 +3145,7 @@ async fn watchdog_reasoning_budget_retry_other_error_propagates() {
                 crate::engine::ChatOptions {
                     max_tokens: None,
                     max_turn_reasoning_tokens: None,
+                    stream_chunk_idle_timeout: None,
                 },
             )
             .await

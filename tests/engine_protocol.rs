@@ -112,7 +112,12 @@ impl Fixture {
     /// engine at `start` time; until then this process owns it, so no other
     /// test's fixture can win the same port in between.
     fn port(&self) -> u16 {
-        self._port_claim.as_ref().unwrap().local_addr().unwrap().port()
+        self._port_claim
+            .as_ref()
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
     }
 
     /// Release the claimed port so the launched fixture engine can bind it.
@@ -517,6 +522,7 @@ async fn gate_http_failure_preserves_status_and_body() {
         PROBE_TIMEOUT,
         castor::mcp::dgi::evaluate_configured_model_probe(
             &fixture.config,
+            fixture.config.model.as_deref().expect("fixture pins a model"),
             "task",
             &reqwest::Client::new(),
         ),
@@ -568,6 +574,7 @@ async fn constrained_gate_validates_verdicts_and_request() {
             PROBE_TIMEOUT,
             castor::mcp::dgi::evaluate_configured_model_probe(
                 &fixture.config,
+                fixture.config.model.as_deref().expect("fixture pins a model"),
                 "task",
                 &reqwest::Client::new(),
             ),
@@ -720,6 +727,7 @@ async fn live_existing_engine_tool_round_trip() {
         .unwrap();
     let verdict = castor::mcp::dgi::evaluate_configured_model_probe(
         &fixture.config,
+        fixture.config.model.as_deref().expect("fixture pins a model"),
         "Use the get_number tool to retrieve a number and report it.",
         &http,
     )

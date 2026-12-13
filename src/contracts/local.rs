@@ -518,6 +518,7 @@ pub fn entries() -> Vec<ContractEntry> {
 
 /// The DGI classification rubric contract surface: the runtime's public
 /// accessor for the exact rubric bytes the probe sends.
+#[cfg(feature = "mcp")]
 pub fn dgi_rubric_contract() -> ContractEntry {
     ContractEntry {
         id: "local.dgi-classify-rubric",
@@ -569,6 +570,7 @@ mod tests {
     #[test]
     fn local_entries_carry_local_audience_and_unique_ids() {
         let mut entries = entries();
+        #[cfg(feature = "mcp")]
         entries.push(dgi_rubric_contract());
         let mut ids: Vec<&str> = Vec::new();
         for e in &entries {

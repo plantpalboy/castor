@@ -89,14 +89,7 @@ pub struct ServerParams {
 
 /// Valid `task` actions. The JSON Schema carries this as an explicit enum
 /// (`TaskActionKind`) so MCP clients can self-validate before dispatch.
-pub const TASK_ACTIONS: [&str; 6] = [
-    "status",
-    "cancel",
-    "cancel_all",
-    "list",
-    "kill",
-    "stats",
-];
+pub const TASK_ACTIONS: [&str; 6] = ["status", "cancel", "cancel_all", "list", "kill", "stats"];
 
 /// Valid `server` lifecycle actions (explicit JSON Schema enum via
 /// [`ServerActionKind`]).
@@ -197,10 +190,7 @@ pub fn validate_cwd_dir(cwd: &str) -> Result<(), String> {
 /// line per task, and a footer when older terminal tasks are hidden. A task
 /// list can grow without bound; this bounds the response while keeping
 /// every task that still needs attention visible.
-fn format_task_list(
-    tasks: &[crate::task::registry::TaskRecord],
-    limit: usize,
-) -> String {
+fn format_task_list(tasks: &[crate::task::registry::TaskRecord], limit: usize) -> String {
     use crate::task::registry::TaskStatus;
     if tasks.is_empty() {
         return "No tasks found.".to_string();
@@ -367,12 +357,13 @@ impl CastorMcpServer {
         registry: &crate::task::registry::TaskRegistry,
         task_id: &str,
     ) -> Option<crate::task::registry::TaskRecord> {
-        let mut rec = registry.get(task_id).await.or_else(|| {
-            match registry.read_disk(task_id) {
+        let mut rec = registry
+            .get(task_id)
+            .await
+            .or_else(|| match registry.read_disk(task_id) {
                 crate::task::registry::DiskRead::Ok(r) => Some(*r),
                 _ => None,
-            }
-        });
+            });
         if rec.as_ref().is_none_or(|r| !r.status.is_terminal()) {
             for _ in 0..5 {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -490,9 +481,10 @@ impl CastorMcpServer {
                         | crate::task::registry::TaskStatus::CompletedWithSalvage => {
                             let out = match res {
                                 Ok(Ok(out)) if !out.is_empty() => out,
-                                _ => r.reason.clone().unwrap_or_else(|| {
-                                    "Task completed successfully.".to_string()
-                                }),
+                                _ => r
+                                    .reason
+                                    .clone()
+                                    .unwrap_or_else(|| "Task completed successfully.".to_string()),
                             };
                             return CallToolResult::success(vec![ContentBlock::text(out)]);
                         }
@@ -500,21 +492,20 @@ impl CastorMcpServer {
                             let err = r.reason.unwrap_or_else(|| {
                                 "Task rejected by decomposition gatekeeper.".to_string()
                             });
-                            return CallToolResult::error(vec![ContentBlock::text(
-                                format!("Decomposition rejected: {err}"),
-                            )]);
+                            return CallToolResult::error(vec![ContentBlock::text(format!(
+                                "Decomposition rejected: {err}"
+                            ))]);
                         }
                         crate::task::registry::TaskStatus::Failed => {
-                            let err =
-                                r.reason.unwrap_or_else(|| "Task failed.".to_string());
-                            return CallToolResult::error(vec![ContentBlock::text(
-                                format!("Task failed: {err}"),
-                            )]);
+                            let err = r.reason.unwrap_or_else(|| "Task failed.".to_string());
+                            return CallToolResult::error(vec![ContentBlock::text(format!(
+                                "Task failed: {err}"
+                            ))]);
                         }
                         crate::task::registry::TaskStatus::Cancelled => {
-                            return CallToolResult::success(vec![ContentBlock::text(
-                                format!("Task '{task_id}' was cancelled."),
-                            )]);
+                            return CallToolResult::success(vec![ContentBlock::text(format!(
+                                "Task '{task_id}' was cancelled."
+                            ))]);
                         }
                         // A terminal status we do not map above (or a
                         // non-terminal one stamped by a worker that
@@ -524,11 +515,9 @@ impl CastorMcpServer {
                             let reason = r.reason.unwrap_or_else(|| {
                                 "Worker exited without a recorded outcome.".to_string()
                             });
-                            return CallToolResult::error(vec![ContentBlock::text(
-                                format!(
-                                    "Task '{task_id}' ended with status '{other}': {reason}"
-                                ),
-                            )]);
+                            return CallToolResult::error(vec![ContentBlock::text(format!(
+                                "Task '{task_id}' ended with status '{other}': {reason}"
+                            ))]);
                         }
                     }
                 }
@@ -634,12 +623,8 @@ impl CastorMcpServer {
         match params.action.as_str() {
             "list" => {
                 let tasks = registry.list().await;
-                let limit = clamp_task_list_limit(
-                    params.limit.unwrap_or(TASK_LIST_LIMIT_DEFAULT),
-                );
-                CallToolResult::success(vec![ContentBlock::text(
-                    format_task_list(&tasks, limit),
-                )])
+                let limit = clamp_task_list_limit(params.limit.unwrap_or(TASK_LIST_LIMIT_DEFAULT));
+                CallToolResult::success(vec![ContentBlock::text(format_task_list(&tasks, limit))])
             }
             "cancel_all" => {
                 let _ = gate.reap_slots();
@@ -741,8 +726,14 @@ impl CastorMcpServer {
                 ))])
             }
             "stats" => {
-                let stats =
-                    crate::telemetry::rollup::derive_stats(state.root(), &Default::default());
+                // The rollup walks every session ledger directory; keep the
+                // Tokio reactor threads free while it does.
+                let stats_root = state.root().to_path_buf();
+                let stats = tokio::task::spawn_blocking(move || {
+                    crate::telemetry::rollup::derive_stats(&stats_root, &Default::default())
+                })
+                .await
+                .unwrap_or_default();
                 let text = format!(
                     "# Castor Telemetry Stats\n\
                      - total_prompt_tokens: {}\n\
@@ -956,10 +947,6 @@ impl ServerHandler for CastorMcpServer {
 
         Ok(CallToolResponse::from(result))
     }
-
-    fn get_tool(&self, name: &str) -> Option<Tool> {
-        self.tools().into_iter().find(|t| t.name.as_ref() == name)
-    }
 }
 
 /// Serve the MCP server over stdio.
@@ -1012,20 +999,30 @@ pub fn wait_command(status_port: u16, task_id: &str) -> String {
     )
 }
 
-/// Build a live status line for an active (queued/executing) task from its
-/// session event ledger: elapsed seconds since dispatch, the latest turn
-/// number, the most recent dispatch's token metrics, and the last tool that
-/// ran.
-///
-/// Returns `None` when the session ledger is absent or has no `dispatch`
-/// event yet (e.g. a freshly-queued task that has not started a turn) so
-/// callers can simply omit the line.
-///
-/// Note on ground truth: the ledger (`crate::runner`) writes `dispatch`
-/// events (carrying `turn` + `metrics{prompt_tokens, cached_tokens, ttft_ms,
-/// tokens_per_sec, reasoning_tokens}` and an embedded `tool_calls[]`) and
-/// `tool_result` events (carrying a `name`); it does not write a bare
-/// `"type": "tool"` event, though one is accepted here defensively.
+/// The last `tail_bytes` of a ledger's decoded bytes: the compressed form
+/// streams through `zstd::Decoder` (decompressing is inherently sequential,
+/// so the tail window is decoded whole), the plain form seeks straight to
+/// the tail.
+fn ledger_tail(path: &std::path::Path, tail_bytes: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let compressed = path.extension().and_then(|e| e.to_str()) == Some("zst");
+    if compressed {
+        let file = std::fs::File::open(path).ok()?;
+        let mut decoder = zstd::Decoder::new(file).ok()?;
+        let mut buf = Vec::new();
+        decoder.read_to_end(&mut buf).ok()?;
+        let start = buf.len().saturating_sub(tail_bytes as usize);
+        Some(buf[start..].to_vec())
+    } else {
+        use std::io::{Seek, SeekFrom};
+        let mut file = std::fs::File::open(path).ok()?;
+        let _ = file.seek(SeekFrom::End(-(tail_bytes as i64)));
+        let mut buf = Vec::with_capacity(tail_bytes as usize);
+        file.read_to_end(&mut buf).ok()?;
+        Some(buf)
+    }
+}
+
 /// Render the canonical `[task] id=... status=...` block for a task record:
 /// terminal states print their recorded reason (or a canned one), while
 /// queued/executing tasks get the live turn status plus the CLI/HTTP wait
@@ -1068,30 +1065,20 @@ fn status_text(
     }
 }
 
-/// The last `tail_bytes` of a ledger's decoded bytes: the compressed form
-/// streams through `zstd::Decoder` (decompressing is inherently sequential,
-/// so the tail window is decoded whole), the plain form seeks straight to
-/// the tail.
-fn ledger_tail(path: &std::path::Path, tail_bytes: u64) -> Option<Vec<u8>> {
-    use std::io::Read;
-    let compressed = path.extension().and_then(|e| e.to_str()) == Some("zst");
-    if compressed {
-        let file = std::fs::File::open(path).ok()?;
-        let mut decoder = zstd::Decoder::new(file).ok()?;
-        let mut buf = Vec::new();
-        decoder.read_to_end(&mut buf).ok()?;
-        let start = buf.len().saturating_sub(tail_bytes as usize);
-        Some(buf[start..].to_vec())
-    } else {
-        use std::io::{Seek, SeekFrom};
-        let mut file = std::fs::File::open(path).ok()?;
-        let _ = file.seek(SeekFrom::End(-(tail_bytes as i64)));
-        let mut buf = Vec::with_capacity(tail_bytes as usize);
-        file.read_to_end(&mut buf).ok()?;
-        Some(buf)
-    }
-}
-
+/// Build a live status line for an active (queued/executing) task from its
+/// session event ledger: elapsed seconds since dispatch, the latest turn
+/// number, the most recent dispatch's token metrics, and the last tool that
+/// ran.
+///
+/// Returns `None` when the session ledger is absent or has no `dispatch`
+/// event yet (e.g. a freshly-queued task that has not started a turn) so
+/// callers can simply omit the line.
+///
+/// Ground truth: the ledger (`crate::runner`) writes `dispatch` events
+/// (carrying `turn` + `metrics{prompt_tokens, cached_tokens, ttft_ms,
+/// tokens_per_sec, reasoning_tokens}` and an embedded `tool_calls[]`) and
+/// `tool_result` events (carrying a `name`) — those are the only event
+/// shapes read here.
 pub fn format_live_turn_status(
     state: &StateDir,
     rec: &crate::task::registry::TaskRecord,
@@ -1179,9 +1166,7 @@ pub fn format_live_turn_status(
                     last_tool = Some(n.to_string());
                 }
             }
-            // `tool_result` is the real ledger event; `tool` accepted
-            // defensively (see module doc note).
-            Some("tool_result") | Some("tool") => {
+            Some("tool_result") => {
                 if let Some(n) = val.get("name").and_then(|v| v.as_str()) {
                     last_tool = Some(n.to_string());
                 }
@@ -1249,8 +1234,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let state = crate::state::StateDir::new(dir);
         let text = status_text(&state, 18021, &rec);
-        assert!(text.contains("the full multi-paragraph final report"), "got: {text}");
-        assert!(!text.contains("short reason"), "output must win over reason: {text}");
+        assert!(
+            text.contains("the full multi-paragraph final report"),
+            "got: {text}"
+        );
+        assert!(
+            !text.contains("short reason"),
+            "output must win over reason: {text}"
+        );
         // With no `output`, the reason line remains the fallback.
         let mut no_output = rec.clone();
         no_output.output = None;
@@ -1391,7 +1382,11 @@ mod tests {
         assert_eq!(clamp_task_list_limit(usize::MAX), TASK_LIST_LIMIT_MAX);
     }
 
-    fn seed_list_record(id: &str, status: crate::task::registry::TaskStatus, created_at: u64) -> crate::task::registry::TaskRecord {
+    fn seed_list_record(
+        id: &str,
+        status: crate::task::registry::TaskStatus,
+        created_at: u64,
+    ) -> crate::task::registry::TaskRecord {
         crate::task::registry::TaskRecord {
             id: id.into(),
             status,
@@ -1431,7 +1426,11 @@ mod tests {
         tasks.extend((0..30).map(|i| {
             seed_list_record(
                 &format!("term_{i}"),
-                if i % 2 == 0 { TaskStatus::Completed } else { TaskStatus::Failed },
+                if i % 2 == 0 {
+                    TaskStatus::Completed
+                } else {
+                    TaskStatus::Failed
+                },
                 2_000 + i as u64,
             )
         }));
@@ -1440,9 +1439,18 @@ mod tests {
         let out = format_task_list(&tasks, TASK_LIST_LIMIT_DEFAULT);
         let rows: Vec<&str> = out.lines().skip(2).take(12).collect();
         assert_eq!(rows.len(), 12, "expected 12 task rows, got: {out}");
-        assert!(has_row(&out, "act_queued") && has_row(&out, "act_exec"), "both active tasks lead the table: {out}");
-        assert!(has_row(&out, "term_29") && has_row(&out, "term_20"), "the 10 newest terminal tasks must show: {out}");
-        assert!(!has_row(&out, "term_19"), "older terminal tasks must be cut: {out}");
+        assert!(
+            has_row(&out, "act_queued") && has_row(&out, "act_exec"),
+            "both active tasks lead the table: {out}"
+        );
+        assert!(
+            has_row(&out, "term_29") && has_row(&out, "term_20"),
+            "the 10 newest terminal tasks must show: {out}"
+        );
+        assert!(
+            !has_row(&out, "term_19"),
+            "older terminal tasks must be cut: {out}"
+        );
         assert!(
             out.contains("(showing 10 of 30 terminal tasks; pass limit=K for more)"),
             "footer must report the hidden window: {out}"
@@ -1450,27 +1458,51 @@ mod tests {
 
         // Explicit limit: respected within the bounds.
         let out = format_task_list(&tasks, 25);
-        assert!(has_row(&out, "term_5") && has_row(&out, "term_29"), "limit=25 must show the 25 newest: {out}");
+        assert!(
+            has_row(&out, "term_5") && has_row(&out, "term_29"),
+            "limit=25 must show the 25 newest: {out}"
+        );
         assert!(!has_row(&out, "term_4"), "limit=25 must cut term_4: {out}");
-        assert!(out.contains("(showing 25 of 30 terminal tasks; pass limit=K for more)"), "footer tracks the explicit limit: {out}");
+        assert!(
+            out.contains("(showing 25 of 30 terminal tasks; pass limit=K for more)"),
+            "footer tracks the explicit limit: {out}"
+        );
 
         // A limit at or above the terminal count: every row, no footer.
         let out = format_task_list(&tasks, 30);
-        assert!(has_row(&out, "term_0"), "limit=30 must reach the oldest terminal task: {out}");
-        assert!(!out.contains("pass limit=K"), "no footer when nothing is hidden: {out}");
+        assert!(
+            has_row(&out, "term_0"),
+            "limit=30 must reach the oldest terminal task: {out}"
+        );
+        assert!(
+            !out.contains("pass limit=K"),
+            "no footer when nothing is hidden: {out}"
+        );
 
         // Clamp bounds on the window parameter itself.
         assert_eq!(clamp_task_list_limit(0), 1);
         assert_eq!(clamp_task_list_limit(usize::MAX), 100);
         let out = format_task_list(&tasks, clamp_task_list_limit(0));
-        assert!(out.contains("(showing 1 of 30 terminal tasks; pass limit=K for more)"), "limit=0 clamps up to 1: {out}");
-        assert!(!has_row(&out, "term_28"), "the clamped window shows only the newest terminal task: {out}");
+        assert!(
+            out.contains("(showing 1 of 30 terminal tasks; pass limit=K for more)"),
+            "limit=0 clamps up to 1: {out}"
+        );
+        assert!(
+            !has_row(&out, "term_28"),
+            "the clamped window shows only the newest terminal task: {out}"
+        );
 
         // Degenerate surfaces: empty registry and an all-active registry.
-        assert_eq!(format_task_list(&[], TASK_LIST_LIMIT_DEFAULT), "No tasks found.");
+        assert_eq!(
+            format_task_list(&[], TASK_LIST_LIMIT_DEFAULT),
+            "No tasks found."
+        );
         let active_only = vec![seed_list_record("a", TaskStatus::Queued, 5)];
         let out = format_task_list(&active_only, TASK_LIST_LIMIT_DEFAULT);
-        assert!(out.contains("a") && !out.contains("terminal tasks"), "active-only table carries no footer: {out}");
+        assert!(
+            out.contains("a") && !out.contains("terminal tasks"),
+            "active-only table carries no footer: {out}"
+        );
     }
 
     #[test]
@@ -1728,7 +1760,9 @@ mod tests {
         // never reach kill_process_tree. Pid 1 is the tripwire — a
         // scope-blind call would taskkill/SIGKILL it.
         assert!(!crate::platform::pid_scope_is_local(Some("foreign-os")));
-        assert!(crate::platform::pid_scope_is_local(Some(crate::platform::host_scope())));
+        assert!(crate::platform::pid_scope_is_local(Some(
+            crate::platform::host_scope()
+        )));
         // Legacy unscoped records are assumed local (documented contract).
         assert!(crate::platform::pid_scope_is_local(None));
         // Inert foreign call: must not panic or signal anything.
@@ -1741,7 +1775,10 @@ mod tests {
         // worker: cancellation goes through the abort registry, and the
         // kill path must be a safe no-op (signalling our own pid would take
         // down the MCP server). Local scope makes this the dangerous case.
-        kill_task_tree_if_local(Some(std::process::id()), Some(crate::platform::host_scope()));
+        kill_task_tree_if_local(
+            Some(std::process::id()),
+            Some(crate::platform::host_scope()),
+        );
         kill_task_tree_if_local(Some(std::process::id()), None);
     }
 
@@ -1840,8 +1877,9 @@ mod tests {
         assert!(err.contains("Invalid coworker arguments"), "{err}");
 
         // Empty prompt.
-        let err = CastorMcpServer::parse_coworker_args(Some(json!({"prompt": "  ", "cwd": "/tmp"})))
-            .unwrap_err();
+        let err =
+            CastorMcpServer::parse_coworker_args(Some(json!({"prompt": "  ", "cwd": "/tmp"})))
+                .unwrap_err();
         assert!(err.contains("Prompt cannot be empty"), "{err}");
 
         // Bad reasoning tier.
@@ -1851,7 +1889,10 @@ mod tests {
             "reasoning_effort": "MAX",
         })))
         .unwrap_err();
-        assert!(err.contains("reasoning_effort") || err.contains("tier"), "{err}");
+        assert!(
+            err.contains("reasoning_effort") || err.contains("tier"),
+            "{err}"
+        );
 
         // Missing / non-directory cwd.
         let err = CastorMcpServer::parse_coworker_args(Some(json!({"prompt": "x", "cwd": ""})))
@@ -1865,7 +1906,10 @@ mod tests {
             "timeout_ms": 1,
         })))
         .expect("valid dispatch must parse");
-        assert!(params.timeout_ms.unwrap() >= 10_000, "timeout must clamp up");
+        assert!(
+            params.timeout_ms.unwrap() >= 10_000,
+            "timeout must clamp up"
+        );
     }
 
     /// `handle_task` argument-validation and action surface: missing
@@ -1888,7 +1932,9 @@ mod tests {
         assert!(text.contains("Invalid task arguments"), "{text}");
 
         // Unknown action.
-        let res = server.handle_task(Some(json!({"action": "teleport"}))).await;
+        let res = server
+            .handle_task(Some(json!({"action": "teleport"})))
+            .await;
         assert_eq!(res.is_error, Some(true));
         let text = res.content[0].as_text().unwrap().text.clone();
         assert!(text.contains("Unknown action"), "{text}");
@@ -1939,10 +1985,7 @@ mod tests {
             .unwrap();
         append_cancelled_tombstone(&state, "task_tomb", "sess_tomb");
         let events = logger.read_all();
-        let finals: Vec<_> = events
-            .iter()
-            .filter(|e| e["type"] == "final")
-            .collect();
+        let finals: Vec<_> = events.iter().filter(|e| e["type"] == "final").collect();
         assert_eq!(finals.len(), 1, "exactly one final tombstone: {events:?}");
         assert_eq!(finals[0]["status"], "cancelled");
         assert_eq!(finals[0]["taskId"], "task_tomb");
@@ -1952,7 +1995,11 @@ mod tests {
         append_cancelled_tombstone(&state, "task_tomb", "sess_tomb");
         let all = logger.read_all();
         let finals: Vec<_> = all.iter().filter(|e| e["type"] == "final").collect();
-        assert_eq!(finals.len(), 1, "repeat cancel must not duplicate: {finals:?}");
+        assert_eq!(
+            finals.len(),
+            1,
+            "repeat cancel must not duplicate: {finals:?}"
+        );
 
         // A session whose worker already wrote its own `final` keeps it.
         let logger2 = events::EventLogger::new(&state, "sess_done");
@@ -1966,7 +2013,13 @@ mod tests {
 
         // A session with no ledger at all is skipped without error.
         append_cancelled_tombstone(&state, "task_ghost", "sess_ghost");
-        assert!(!state.sessions().join("sess_ghost").join("events.jsonl").exists());
+        assert!(
+            !state
+                .sessions()
+                .join("sess_ghost")
+                .join("events.jsonl")
+                .exists()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2010,7 +2063,10 @@ mod tests {
         assert!(text.contains("status=queued"), "{text}");
         assert!(text.contains("turn=3"), "{text}");
         assert!(text.contains("prompt_tokens=1200"), "{text}");
-        assert!(text.contains("/task/task_live/wait?timeout_s=3600"), "{text}");
+        assert!(
+            text.contains("/task/task_live/wait?timeout_s=3600"),
+            "{text}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2106,7 +2162,7 @@ mod tests {
         std::fs::create_dir_all(&sess).unwrap();
         let nl = 0x0Au8 as char;
         let mut body = String::from(
-            "{\"type\":\"filler\",\"pad\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+            "{\"type\":\"filler\",\"pad\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
         );
         body.push(nl);
         let filler = "{\"type\":\"filler\",\"pad\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}";
@@ -2123,7 +2179,8 @@ mod tests {
         enc.write_all(body.as_bytes()).unwrap();
         std::fs::write(sess.join("events.jsonl.zst"), enc.finish().unwrap()).unwrap();
 
-        let line = format_live_turn_status(&state, &rec).expect("compressed ledger must yield a status line");
+        let line = format_live_turn_status(&state, &rec)
+            .expect("compressed ledger must yield a status line");
         assert!(line.contains("turn=4"), "{line}");
         assert!(line.contains("prompt_tokens=777"), "{line}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -2180,7 +2237,11 @@ mod tests {
         use std::io::Write;
         enc.write_all(ledger.as_bytes()).unwrap();
         let compressed = enc.finish().unwrap();
-        assert!(compressed.len() > 64 * 1024, "fixture must exceed the tail window: {}", compressed.len());
+        assert!(
+            compressed.len() > 64 * 1024,
+            "fixture must exceed the tail window: {}",
+            compressed.len()
+        );
         std::fs::write(sess.join("events.jsonl.zst"), compressed).unwrap();
 
         let line = format_live_turn_status(&state, &rec)
@@ -2250,7 +2311,9 @@ mod tests {
         assert!(text.contains("Invalid server arguments"), "{text}");
 
         // Unknown action: `run_server` returns a typed error string.
-        let res = server.handle_server(Some(json!({"action": "reboot"}))).await;
+        let res = server
+            .handle_server(Some(json!({"action": "reboot"})))
+            .await;
         assert_eq!(res.is_error, Some(true));
         let text = res.content[0].as_text().unwrap().text.clone();
         assert!(text.contains("unknown action"), "{text}");
@@ -2258,8 +2321,8 @@ mod tests {
 
     /// `format_live_turn_status` edge cases: an empty ledger yields `None`,
     /// malformed JSONL lines are skipped without failing, a dispatch with no
-    /// metrics renders `-` placeholders, and a `tool` (defensive) event
-    /// updates the last-tool field.
+    /// metrics renders `-` placeholders, and a `tool_result` event updates
+    /// the last-tool field.
     #[test]
     fn format_live_turn_status_edge_cases() {
         let dir = std::env::temp_dir().join(format!(
@@ -2300,10 +2363,10 @@ mod tests {
         assert!(format_live_turn_status(&state, &rec).is_none());
 
         // Malformed lines are skipped; a bare dispatch (no metrics) renders
-        // `-` placeholders; the defensive `tool` event updates last_tool.
+        // `-` placeholders; the `tool_result` event updates last_tool.
         std::fs::write(
             &events,
-            "{ not json\n\n{\"type\":\"dispatch\",\"turn\":2}\n{\"type\":\"tool\",\"name\":\"bash\"}\n",
+            "{ not json\n\n{\"type\":\"dispatch\",\"turn\":2}\n{\"type\":\"tool_result\",\"name\":\"bash\"}\n",
         )
         .unwrap();
         let line = format_live_turn_status(&state, &rec).expect("dispatch must yield a line");
@@ -2380,7 +2443,10 @@ mod tests {
         let rec = base();
         let text = status_text(&state, 18021, &rec);
         assert!(text.contains("status=queued"), "{text}");
-        assert!(text.contains("/task/task_shape/wait?timeout_s=3600"), "{text}");
+        assert!(
+            text.contains("/task/task_shape/wait?timeout_s=3600"),
+            "{text}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

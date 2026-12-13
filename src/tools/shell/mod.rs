@@ -20,7 +20,7 @@ use std::path::Path;
 use std::time::Duration;
 
 pub use process::{ShellError, ShellOutput};
-pub use scanner::{CANARY_DISASTER_FUSE_TOKEN, ShellPolicyError, validate, validate_with_context};
+pub use scanner::{CANARY_DISASTER_FUSE_TOKEN, ShellPolicyError, validate_with_context};
 
 /// Executes a shell command asynchronously with layered safety:
 ///

@@ -341,6 +341,59 @@ impl Drop for HeartbeatGuard {
     }
 }
 
+/// Marks the task record terminal exactly once: the first `write` arms the
+/// record as terminal, and a drop that still sees the record non-terminal
+/// (a panic or an early return past every explicit transition) fails the
+/// record with a clean message instead of leaving it stuck in `executing`
+/// forever. The registry write happens in a spawned best-effort task because
+/// `Drop` cannot await.
+struct TerminalTransitionGuard {
+    registry: TaskRegistry,
+    task_id: String,
+    armed: bool,
+}
+
+impl TerminalTransitionGuard {
+    fn new(registry: TaskRegistry, task_id: String) -> Self {
+        Self {
+            registry,
+            task_id,
+            armed: false,
+        }
+    }
+
+    /// Record a terminal transition and mark the guard disarmed.
+    fn write(&mut self) {
+        self.armed = true;
+    }
+}
+
+impl Drop for TerminalTransitionGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            return;
+        }
+        let registry = self.registry.clone();
+        let task_id = self.task_id.clone();
+        tokio::spawn(async move {
+            let terminal = registry
+                .get(&task_id)
+                .await
+                .map(|rec| rec.status.is_terminal())
+                .unwrap_or(true);
+            if !terminal {
+                let _ = registry
+                    .transition(
+                        &task_id,
+                        TaskStatus::Failed,
+                        Some("Worker aborted before completing the task.".to_string()),
+                    )
+                    .await;
+            }
+        });
+    }
+}
+
 /// Execute a job specification as an in-process worker task. The caller must
 /// have registered this task's abort handle under its task id
 /// (`register_in_process_worker`) BEFORE spawning, so cancel paths can abort
@@ -453,6 +506,48 @@ pub async fn run_job(spec: &JobSpec) -> Result<String, String> {
     run_job_with_engine(spec, &state, &effective_config, &engine).await
 }
 
+/// Process-wide DGI probe client, cached per `(dgi_timeout_secs,
+/// connect_timeout)` pair: connection reuse across probes with no
+/// per-probe construction, and a timeout-config change rebuilds the client
+/// instead of leaving the old timeouts frozen. A builder failure is a typed
+/// error — never a default client with every timeout stripped.
+async fn dgi_http_client(dgi_timeout_secs: u64) -> Result<reqwest::Client, String> {
+    let (_, client) = dgi_http_client_cached(dgi_timeout_secs).await?;
+    Ok(client)
+}
+
+/// The probe-client cache: keyed on `(dgi_timeout_secs, connect_timeout)`;
+/// a config change rebuilds the client, an unchanged config reuses it.
+/// Returns the cached key alongside the client so tests can observe which
+/// client generation the cache is serving.
+async fn dgi_http_client_cached(
+    dgi_timeout_secs: u64,
+) -> Result<(std::time::Duration, reqwest::Client), String> {
+    use std::time::Duration;
+    static CLIENT: OnceLock<tokio::sync::Mutex<Option<(Duration, Duration, reqwest::Client)>>> =
+        OnceLock::new();
+    let cell = CLIENT.get_or_init(|| tokio::sync::Mutex::new(None));
+    // Held across the (brief) client construction so concurrent probes never
+    // build two clients for the same timeout config.
+    let mut guard = cell.lock().await;
+    let connect_timeout = Duration::from_millis(150);
+    let timeout = Duration::from_secs(dgi_timeout_secs);
+    match guard.as_ref() {
+        Some((t, c, client)) if *t == timeout && *c == connect_timeout => {
+            Ok((*t, client.clone()))
+        }
+        _ => {
+            let client = reqwest::Client::builder()
+                .timeout(timeout)
+                .connect_timeout(connect_timeout)
+                .build()
+                .map_err(|e| format!("DgiProbeError: failed to build probe HTTP client: {e}"))?;
+            *guard = Some((timeout, connect_timeout, client.clone()));
+            Ok((timeout, client))
+        }
+    }
+}
+
 /// Execute a job specification with a provided [`ChatEngine`] (supports mock engines in tests).
 pub async fn run_job_with_engine(
     spec: &JobSpec,
@@ -461,6 +556,7 @@ pub async fn run_job_with_engine(
     engine: &Arc<dyn ChatEngine>,
 ) -> Result<String, String> {
     let registry = TaskRegistry::new(state);
+    let mut terminal_guard = TerminalTransitionGuard::new(registry.clone(), spec.task_id.clone());
     let max_slots = config.max_concurrent_tasks as usize;
     let max_ctx = config.max_context.unwrap_or(0);
 
@@ -476,65 +572,92 @@ pub async fn run_job_with_engine(
     //    rejections.
     let logger = EventLogger::new(state, &spec.session_id);
     let mut dgi_telemetry: Option<crate::mcp::dgi::DgiEvaluation> = None;
-    if config.dgi_enabled && config.base_url.is_some() && config.model.is_some() {
-        let dgi = if crate::mcp::dgi::warm_session_bypass(config, state, &spec.session_id).await {
-            tracing::info!(
-                session_id = %spec.session_id,
-                "[dgi] warm-session bypass: admitting without probe"
-            );
-            crate::mcp::dgi::DgiEvaluation {
-                verdict: crate::mcp::dgi::DgiVerdict::Admit,
-                margin: None,
-                source: "warm_session_bypass",
-            }
-        } else {
-            // A process-wide client pool: connection reuse across probes,
-            // no per-probe client construction.
-            static HTTP: OnceLock<reqwest::Client> = OnceLock::new();
-            let http = HTTP.get_or_init(|| {
-                reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(config.dgi_timeout_secs))
-                    .connect_timeout(std::time::Duration::from_millis(150))
-                    .build()
-                    .unwrap_or_default()
-            });
-            match crate::mcp::dgi::evaluate_configured_model_probe_with_metrics(
-                config,
-                &spec.prompt,
-                http,
-            )
-            .await
-            {
-                Ok(eval) => {
-                    tracing::info!(
-                        session_id = %spec.session_id,
-                        verdict = if eval.verdict.is_reject() { "REJECT" } else { "ADMIT" },
-                        margin = ?eval.margin,
-                        reject_margin = config.dgi_reject_margin,
-                        "[dgi] probe completed"
-                    );
-                    eval
-                }
-                Err(err) => {
-                    let err_msg = format!("DgiProbeError: {err}");
-                    // Terminal-event guarantee: the gate failed the dispatch,
-                    // so the ledger must record why before the task flips to
-                    // Failed.
-                    let _ = logger.append(json!({
-                        "type": "dgi",
-                        "verdict": "PROBE_ERROR",
-                        "margin": serde_json::Value::Null,
-                        "reject_margin": config.dgi_reject_margin,
-                        "source": "probe_error",
-                        "error": err,
-                    }));
-                    let _ = registry
-                        .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
-                        .await;
-                    return Err(err_msg);
-                }
+    if config.dgi_enabled && config.base_url.is_some() {
+        // The DGI cache key, warm-bypass check, and probe all pin the
+        // *effective* serving model: the pinned config model when set, else
+        // the live engine profile's model id.
+        let effective_model = match config.model.clone() {
+            Some(m) => Some(m),
+            None => {
+                crate::engine::EngineLifecycle::new(config, state)
+                    .profile()
+                    .await
+                    .ok()
+                    .map(|p| p.model_id)
             }
         };
+        let Some(model) = effective_model else {
+            // The serving engine exposes no model id, so there is no probe
+            // target and no verdict cache identity: fail the dispatch rather
+            // than run ungated.
+            let err_msg = "DgiProbeError: no serving model available for the DGI gate".to_string();
+            let _ = logger.append(json!({
+                "type": "dgi",
+                "verdict": "PROBE_ERROR",
+                "margin": serde_json::Value::Null,
+                "reject_margin": config.dgi_reject_margin,
+                "source": "probe_error",
+                "error": err_msg,
+            }));
+            let _ = registry
+                .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
+                .await;
+            terminal_guard.write();
+            return Err(err_msg);
+        };
+            let dgi = if crate::mcp::dgi::warm_session_bypass(config, state, &spec.session_id, &model)
+                .await
+            {
+                tracing::info!(
+                    session_id = %spec.session_id,
+                    "[dgi] warm-session bypass: admitting without probe"
+                );
+                crate::mcp::dgi::DgiEvaluation {
+                    verdict: crate::mcp::dgi::DgiVerdict::Admit,
+                    margin: None,
+                    source: "warm_session_bypass",
+                }
+            } else {
+                let http = dgi_http_client(config.dgi_timeout_secs).await?;
+                match crate::mcp::dgi::evaluate_configured_model_probe_with_metrics(
+                    config,
+                    &model,
+                    &spec.prompt,
+                    &http,
+                )
+                .await
+                {
+                    Ok(eval) => {
+                        tracing::info!(
+                            session_id = %spec.session_id,
+                            verdict = if eval.verdict.is_reject() { "REJECT" } else { "ADMIT" },
+                            margin = ?eval.margin,
+                            reject_margin = config.dgi_reject_margin,
+                            "[dgi] probe completed"
+                        );
+                        eval
+                    }
+                    Err(err) => {
+                        let err_msg = format!("DgiProbeError: {err}");
+                        // Terminal-event guarantee: the gate failed the dispatch,
+                        // so the ledger must record why before the task flips to
+                        // Failed.
+                        let _ = logger.append(json!({
+                            "type": "dgi",
+                            "verdict": "PROBE_ERROR",
+                            "margin": serde_json::Value::Null,
+                            "reject_margin": config.dgi_reject_margin,
+                            "source": "probe_error",
+                            "error": err,
+                        }));
+                        let _ = registry
+                            .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
+                            .await;
+                        terminal_guard.write();
+                        return Err(err_msg);
+                    }
+                }
+            };
 
         if let crate::mcp::dgi::DgiVerdict::Reject(sigs) = &dgi.verdict {
             let body = sigs
@@ -562,6 +685,7 @@ pub async fn run_job_with_engine(
                     Some(reject_msg.clone()),
                 )
                 .await;
+            terminal_guard.write();
             return Err(reject_msg);
         }
         dgi_telemetry = Some(dgi);
@@ -706,8 +830,8 @@ pub async fn run_job_with_engine(
         .any(|e| e.get("engine_provenance").is_some());
     if !ledger_has_provenance {
         let provenance = runner::provenance::engine_provenance_from_config(config);
-        session_start["engine_provenance"] = serde_json::to_value(&provenance)
-            .unwrap_or(serde_json::Value::Null);
+        session_start["engine_provenance"] =
+            serde_json::to_value(&provenance).unwrap_or(serde_json::Value::Null);
     }
     let _ = logger.append(session_start);
     if let Some(ref dgi) = dgi_telemetry {
@@ -781,6 +905,7 @@ pub async fn run_job_with_engine(
             let _ = registry
                 .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
                 .await;
+            terminal_guard.write();
             // The RAII guard releases the slot on scope exit; sweep any
             // other stale slot this crash may have left behind.
             let _ = gate.reap_slots();
@@ -855,12 +980,17 @@ pub async fn run_job_with_engine(
                 let _ = registry
                     .transition(&spec.task_id, TaskStatus::Failed, Some(reason.clone()))
                     .await;
+                terminal_guard.write();
                 // Explicit release: the guard would release on scope exit too,
                 // but sweeping now hands the FIFO slot to the next waiter
                 // without waiting for worker teardown.
                 guard.release();
                 let _ = gate.reap_slots();
-                let _ = crate::telemetry::rollup::derive_stats(state.root(), &Default::default());
+                let stats_root = state.root().to_path_buf();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::telemetry::rollup::derive_stats(&stats_root, &Default::default())
+            })
+            .await;
                 return Err(reason);
             }
         },
@@ -919,20 +1049,20 @@ pub async fn run_job_with_engine(
                 Some(session_res.final_text.clone())
             };
             let _ = registry
-                .transition_with_output(
-                    &spec.task_id,
-                    terminal_status,
-                    Some(reason),
-                    output,
-                )
+                .transition_with_output(&spec.task_id, terminal_status, Some(reason), output)
                 .await;
+            terminal_guard.write();
             // The RAII guard releases the slot on scope exit; sweep any
             // other stale slot this worker left behind.
             let _ = gate.reap_slots();
             // Refresh `telemetry/stats.json` from the final session ledger so
             // the stats file stays current after every completed or failed
             // session (best-effort: a write failure never breaks the worker).
-            let _ = crate::telemetry::rollup::derive_stats(state.root(), &Default::default());
+            let stats_root = state.root().to_path_buf();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::telemetry::rollup::derive_stats(&stats_root, &Default::default())
+            })
+            .await;
             Ok(session_res.final_text)
         }
         Err(e) => {
@@ -950,6 +1080,7 @@ pub async fn run_job_with_engine(
             let _ = registry
                 .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
                 .await;
+            terminal_guard.write();
             // The RAII guard releases the slot on scope exit; sweep any
             // other stale slot this worker left behind.
             let _ = gate.reap_slots();
@@ -959,7 +1090,11 @@ pub async fn run_job_with_engine(
             // Refresh `telemetry/stats.json` from the final session ledger so
             // the stats file stays current after every completed or failed
             // session (best-effort: a write failure never breaks the worker).
-            let _ = crate::telemetry::rollup::derive_stats(state.root(), &Default::default());
+            let stats_root = state.root().to_path_buf();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::telemetry::rollup::derive_stats(&stats_root, &Default::default())
+            })
+            .await;
             Err(err_msg)
         }
     }
@@ -1050,6 +1185,108 @@ mod tests {
         }
     }
 
+    /// A timeout-config change rebuilds the probe client: the cache slot is
+    /// keyed on the timeouts, so a changed `dgi_timeout_secs` replaces the
+    /// slot with a freshly built client (a frozen client can never be handed
+    /// back), while an unchanged config keeps serving the cached client.
+    #[tokio::test]
+    async fn dgi_http_client_rebuilds_when_timeout_config_changes() {
+        let loaded =
+            crate::config::load_isolated_defaults().expect("builtin default config must load");
+        crate::config::remove_isolated_cfg_dir(&loaded.config.state_dir);
+        let mut config = loaded.config;
+        config.dgi_timeout_secs = 30;
+        let (timeout, _client) = dgi_http_client_cached(config.dgi_timeout_secs)
+            .await
+            .expect("client builds");
+        assert_eq!(timeout, std::time::Duration::from_secs(30));
+        // Unchanged config: the cached client is reused.
+        let (timeout, _client) = dgi_http_client_cached(config.dgi_timeout_secs)
+            .await
+            .expect("cached client");
+        assert_eq!(timeout, std::time::Duration::from_secs(30));
+
+        // Changed timeout config: the slot is replaced, not frozen.
+        config.dgi_timeout_secs = 90;
+        let (timeout, _client) = dgi_http_client_cached(config.dgi_timeout_secs)
+            .await
+            .expect("rebuilt client");
+        assert_eq!(timeout, std::time::Duration::from_secs(90));
+        let (timeout, _client) = dgi_http_client_cached(config.dgi_timeout_secs)
+            .await
+            .expect("cached client");
+        assert_eq!(timeout, std::time::Duration::from_secs(90));
+    }
+
+    /// A worker that never writes a terminal transition (a panic path) must
+    /// not leave the task record stuck in `executing`: the drop guard fails
+    /// the record with a clean message once the worker future is dropped.
+    #[tokio::test]
+    async fn terminal_guard_fails_a_non_terminal_record_on_drop() {
+        let (state, dir, _guard) = tmp_state();
+        let registry = TaskRegistry::new(&state);
+        let task_id = registry
+            .create("guard test", dir.to_str().unwrap(), "sess_guard")
+            .await
+            .unwrap();
+        registry
+            .transition(&task_id, TaskStatus::Executing, None)
+            .await
+            .unwrap();
+
+        {
+            let guard = TerminalTransitionGuard::new(registry.clone(), task_id.clone());
+            // Dropped without any terminal write: simulates a panic exit.
+            drop(guard);
+        }
+        // The guard's recovery runs on a spawned best-effort task; poll the
+        // record until the transition lands (bounded, deterministic).
+        let mut rec = registry.get(&task_id).await.unwrap();
+        for _ in 0..100 {
+            if rec.status.is_terminal() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            rec = registry.get(&task_id).await.unwrap();
+        }
+        assert_eq!(rec.status, TaskStatus::Failed);
+        assert_eq!(
+            rec.reason.as_deref(),
+            Some("Worker aborted before completing the task.")
+        );
+
+        // An armed guard (terminal transition already written) changes
+        // nothing on drop.
+        let task_id2 = registry
+            .create("armed guard", dir.to_str().unwrap(), "sess_guard2")
+            .await
+            .unwrap();
+        registry
+            .transition(&task_id2, TaskStatus::Executing, None)
+            .await
+            .unwrap();
+        let guard = TerminalTransitionGuard::new(registry.clone(), task_id2.clone());
+        registry
+            .transition_with_output(
+                &task_id2,
+                TaskStatus::Completed,
+                Some("done".into()),
+                Some("the full report".into()),
+            )
+            .await
+            .unwrap();
+        drop(guard);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let rec2 = registry.get(&task_id2).await.unwrap();
+        assert_eq!(rec2.status, TaskStatus::Completed);
+        // A clean `completed` record keeps the report in `output` alone;
+        // `reason` is never duplicated there.
+        assert_eq!(rec2.output.as_deref(), Some("the full report"));
+        assert_eq!(rec2.reason, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn run_job_happy_path_transitions_to_completed() {
         let (state, dir, _guard) = tmp_state();
@@ -1080,9 +1317,14 @@ mod tests {
 
         let config = default_test_config(&dir);
 
-        let res = run_job_with_engine(&spec, &state, &config, &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>))
-            .await
-            .unwrap();
+        let res = run_job_with_engine(
+            &spec,
+            &state,
+            &config,
+            &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+        )
+        .await
+        .unwrap();
         assert_eq!(res, "Task successfully finished.");
 
         // Verify task record is Completed. A clean completion carries the
@@ -1157,9 +1399,14 @@ mod tests {
 
         let config = default_test_config(&dir);
 
-        let err = run_job_with_engine(&spec, &state, &config, &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>))
-            .await
-            .expect_err("a cancelled task must not execute");
+        let err = run_job_with_engine(
+            &spec,
+            &state,
+            &config,
+            &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+        )
+        .await
+        .expect_err("a cancelled task must not execute");
         assert!(
             err.contains("cancelled"),
             "worker must exit with a cancel explanation, got: {err}"
@@ -1208,9 +1455,14 @@ mod tests {
 
         let config = default_test_config(&dir);
 
-        let res = run_job_with_engine(&spec, &state, &config, &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>))
-            .await
-            .unwrap();
+        let res = run_job_with_engine(
+            &spec,
+            &state,
+            &config,
+            &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+        )
+        .await
+        .unwrap();
         assert_eq!(res, "Task successfully finished.");
 
         // The terminal session is projected into `telemetry/stats.json`.
@@ -1261,9 +1513,14 @@ mod tests {
 
         let config = default_test_config(&dir);
 
-        let res = run_job_with_engine(&spec, &state, &config, &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>))
-            .await
-            .unwrap();
+        let res = run_job_with_engine(
+            &spec,
+            &state,
+            &config,
+            &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+        )
+        .await
+        .unwrap();
         assert_eq!(res, "done at xhigh");
 
         // The session_start event carries the tier string.
@@ -1304,13 +1561,18 @@ mod tests {
         };
 
         let engine = ScriptedEngine {
-            responses: tokio::sync::Mutex::new(VecDeque::from(vec![finish_completion(
-                "ok",
-            )])),
+            responses: tokio::sync::Mutex::new(VecDeque::from(vec![finish_completion("ok")])),
         };
         let config = default_test_config(&dir);
 
-        run_job_with_engine(&spec, &state, &config, &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>)).await.unwrap();
+        run_job_with_engine(
+            &spec,
+            &state,
+            &config,
+            &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+        )
+        .await
+        .unwrap();
         let logger = EventLogger::new(&state, "sess_prov_once");
         let starts: Vec<_> = logger
             .read_all()
@@ -1331,11 +1593,16 @@ mod tests {
         // the ledger already recorded it on the first dispatch.
         spec.prompt = "second turn".to_string();
         let engine = ScriptedEngine {
-            responses: tokio::sync::Mutex::new(VecDeque::from(vec![finish_completion(
-                "ok",
-            )])),
+            responses: tokio::sync::Mutex::new(VecDeque::from(vec![finish_completion("ok")])),
         };
-        run_job_with_engine(&spec, &state, &config, &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>)).await.unwrap();
+        run_job_with_engine(
+            &spec,
+            &state,
+            &config,
+            &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+        )
+        .await
+        .unwrap();
         let events = logger.read_all();
         let starts: Vec<_> = events
             .iter()
@@ -1520,7 +1787,11 @@ mod tests {
         // The task record is terminal (the worker mirrored the failure) and
         // the registry holds no lingering entry for it.
         let rec = registry.get(&task_id).await.expect("task record exists");
-        assert!(rec.status.is_terminal(), "status must be terminal: {}", rec.status);
+        assert!(
+            rec.status.is_terminal(),
+            "status must be terminal: {}",
+            rec.status
+        );
         assert!(worker_registry().lock().unwrap().get(&task_id).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1797,11 +2068,19 @@ mod tests {
             ])),
         };
 
-        let config = default_test_config(&dir);
+        let mut config = default_test_config(&dir);
+        // This test exercises the salvage path, not the gate: keep DGI off so
+        // the dispatch never probes a live engine endpoint.
+        config.dgi_enabled = false;
 
-        let res = run_job_with_engine(&spec, &state, &config, &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>))
-            .await
-            .unwrap();
+        let res = run_job_with_engine(
+            &spec,
+            &state,
+            &config,
+            &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+        )
+        .await
+        .unwrap();
         assert!(res.contains("Salvage summary: reasoning ceiling hit"));
 
         let rec = registry.get(&task_id).await.unwrap();
@@ -1844,9 +2123,14 @@ mod tests {
             responses: tokio::sync::Mutex::new(VecDeque::new()),
         };
 
-        let err = run_job_with_engine(&spec, &state, &config, &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>))
-            .await
-            .unwrap_err();
+        let err = run_job_with_engine(
+            &spec,
+            &state,
+            &config,
+            &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+        )
+        .await
+        .unwrap_err();
         assert!(
             err.starts_with("DgiProbeError:"),
             "expected DgiProbeError fail-fast, got: {err}"
@@ -1922,9 +2206,14 @@ mod tests {
             )])),
         };
 
-        let err = run_job_with_engine(&spec, &state, &config, &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>))
-            .await
-            .expect_err("a rejected dispatch must fail fast");
+        let err = run_job_with_engine(
+            &spec,
+            &state,
+            &config,
+            &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+        )
+        .await
+        .expect_err("a rejected dispatch must fail fast");
         assert!(
             err.starts_with("DecompositionGateRejected:"),
             "expected gate rejection, got: {err}"
@@ -1992,9 +2281,14 @@ mod tests {
             responses: tokio::sync::Mutex::new(VecDeque::new()),
         };
 
-        let err = run_job_with_engine(&spec, &state, &config, &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>))
-            .await
-            .unwrap_err();
+        let err = run_job_with_engine(
+            &spec,
+            &state,
+            &config,
+            &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+        )
+        .await
+        .unwrap_err();
         assert!(err.starts_with("DgiProbeError:"), "got: {err}");
 
         let ledger = state.sessions().join("sess_dgi_perr").join("events.jsonl");
@@ -2048,9 +2342,14 @@ mod tests {
             )])),
         };
 
-        let res = run_job_with_engine(&spec, &state, &config, &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>))
-            .await
-            .expect("dgi_enabled=false must admit without probing");
+        let res = run_job_with_engine(
+            &spec,
+            &state,
+            &config,
+            &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+        )
+        .await
+        .expect("dgi_enabled=false must admit without probing");
         assert_eq!(res, "done without probing");
 
         let ledger = state.sessions().join("sess_dgi_off").join("events.jsonl");
@@ -2200,7 +2499,8 @@ mod tests {
         let skeleton = "[Workspace Skeleton]\n- src/\n";
         let sys = build_worker_system_prompt(&root, false, skeleton, "");
         let cmd = "cargo test --lib";
-        let aug = build_user_turn_augmentation(&root, false, "fix the parser", Some(cmd), true).await;
+        let aug =
+            build_user_turn_augmentation(&root, false, "fix the parser", Some(cmd), true).await;
 
         assert!(
             aug.contains("[Required Verification Command]"),
@@ -2299,7 +2599,12 @@ mod tests {
 
         let err = tokio::time::timeout(
             std::time::Duration::from_secs(120),
-            run_job_with_engine(&spec, &state, &config, &(Arc::new(HangingEngine) as Arc<dyn ChatEngine>)),
+            run_job_with_engine(
+                &spec,
+                &state,
+                &config,
+                &(Arc::new(HangingEngine) as Arc<dyn ChatEngine>),
+            ),
         )
         .await
         .expect("the worker deadline must fire well inside the test budget")

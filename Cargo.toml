@@ -20,7 +20,7 @@ path = "src/lib.rs"
 # ast_replace). `ast` also pulls the bounded-LRU cache used by the
 # code-property-graph builder.
 default = ["mcp", "ast"]
-mcp = []
+mcp = ["dep:lru"]
 # Structural AST tools (ast_search / ast_replace) and the code-property-graph
 # cache that rides on them. The `builtin-parser` feature of ast-grep-language
 # enables all 27 bundled tree-sitter grammars in one shot, so

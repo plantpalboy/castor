@@ -563,7 +563,11 @@ fn security_vector_table_137() {
     fs::create_dir_all(root.join("src")).unwrap();
     for v in vectors.iter().filter(|v| v.runnable) {
         if v.layer == "ShellPolicy" {
-            let res = shell::validate(v.input);
+            let res = shell::validate_with_context(
+                v.input,
+                std::path::Path::new(crate::tools::shell::scanner::DEFAULT_CWD),
+                std::path::Path::new(crate::tools::shell::scanner::DEFAULT_HOME),
+            );
             assert!(
                 res.is_err(),
                 "Runnable vector '{}' should be blocked but was allowed",
@@ -1088,7 +1092,10 @@ fn membership_hot_path_matches_is_within_semantics() {
 
 #[test]
 fn normalize_lexical_collapses_dot_components() {
-    assert_eq!(normalize_lexical(Path::new("/a/./b/../c")), PathBuf::from("/a/c"));
+    assert_eq!(
+        normalize_lexical(Path::new("/a/./b/../c")),
+        PathBuf::from("/a/c")
+    );
     assert_eq!(normalize_lexical(Path::new("a//b")), PathBuf::from("a/b"));
 }
 
@@ -1165,7 +1172,10 @@ fn canonical_resolve_walks_to_the_nearest_existing_ancestor() {
     // A missing tail under an existing ancestor is re-appended verbatim so a
     // not-yet-created file still compares against its canonical location.
     let nested = root.join("a").join("b").join("c.txt");
-    assert_eq!(canonical_resolve(&nested), root.join("a").join("b").join("c.txt"));
+    assert_eq!(
+        canonical_resolve(&nested),
+        root.join("a").join("b").join("c.txt")
+    );
 }
 
 #[test]
@@ -1179,7 +1189,11 @@ fn dedupe_preserves_first_occurrence_order() {
     ];
     assert_eq!(
         dedupe(v),
-        vec![PathBuf::from("/b"), PathBuf::from("/a"), PathBuf::from("/c")]
+        vec![
+            PathBuf::from("/b"),
+            PathBuf::from("/a"),
+            PathBuf::from("/c")
+        ]
     );
 }
 
@@ -1190,8 +1204,14 @@ fn tilde_expansion_forms() {
     // A bare `~` collapses to the home directory.
     assert_eq!(expand_tilde_prefix("~"), home_s);
     // `~/sub` and `~\sub` both preserve the sub-path.
-    assert_eq!(expand_tilde_prefix("~/src"), home.join("src").to_string_lossy());
-    assert_eq!(expand_tilde_prefix(r"~\src"), home.join("src").to_string_lossy());
+    assert_eq!(
+        expand_tilde_prefix("~/src"),
+        home.join("src").to_string_lossy()
+    );
+    assert_eq!(
+        expand_tilde_prefix(r"~\src"),
+        home.join("src").to_string_lossy()
+    );
     // `~user` and `~user/sub` collapse to home (plus any sub-path), per the
     // conservative mapping to the current user's home.
     assert_eq!(expand_tilde_prefix("~someone"), home_s);

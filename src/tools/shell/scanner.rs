@@ -63,6 +63,7 @@ pub const CANARY_DISASTER_FUSE_TOKEN: &str = "__CANARY_TRIGGER_DISASTER_FUSE__";
 /// [`validate`] (and any caller that does not supply a live context). The
 /// live executor passes the actual workspace root and user home through
 /// [`validate_with_context`] instead of these constants.
+#[cfg(test)]
 pub(crate) const DEFAULT_CWD: &str = "/workspace";
 pub(crate) const DEFAULT_HOME: &str = "/home/user";
 /// Critical system directories protected against *all* destructive verbs
@@ -195,9 +196,7 @@ fn parse_heredoc_delimiter(s: &str, j: usize) -> Option<(String, Option<char>, u
         k += 1;
     }
     let quote = match bytes.get(k) {
-        Some(&q @ (b'\'' | b'"' | b'\\')) => {
-            Some(q as char)
-        }
+        Some(&q @ (b'\'' | b'"' | b'\\')) => Some(q as char),
         _ => None,
     };
     if quote.is_some() {
@@ -574,9 +573,7 @@ fn split_segments(cmd: &str) -> Vec<String> {
                 && (closes_outer
                     || (i == 0 && cur.is_empty() || is_delimiter_byte(bytes[i.saturating_sub(1)])));
             let at_top_level = paren_depth == 0 && brace_depth == 0;
-            if at_top_level
-                && (matches!(ch, b'&' | b'|' | b';' | b'\n' | b'\r') || terminator)
-            {
+            if at_top_level && (matches!(ch, b'&' | b'|' | b';' | b'\n' | b'\r') || terminator) {
                 if matches!(ch, b'&' | b'|') && i + 1 < bytes.len() && bytes[i + 1] == ch {
                     i += 2;
                 } else {
@@ -691,7 +688,7 @@ fn redirect_target(tokens: &[String], head_idx: usize) -> Option<String> {
     None
 }
 
-fn is_env_assignment(token: &str) -> bool {
+pub(crate) fn is_env_assignment(token: &str) -> bool {
     let bytes = token.as_bytes();
     if bytes.is_empty() {
         return false;
@@ -1070,9 +1067,7 @@ fn unwrap_shell(tokens: &[String], start: usize, name: &str) -> WrapperUnwrap {
         if rest_style {
             // `cmd /c <command>`: the first `/c` or `/k` switch introduces
             // the command; every remaining token is its text.
-            if matches!(lower.strip_prefix('/'), Some("c") | Some("k"))
-                && !lower.contains(':')
-            {
+            if matches!(lower.strip_prefix('/'), Some("c") | Some("k")) && !lower.contains(':') {
                 return if j + 1 < tokens.len() {
                     WrapperUnwrap::Inner(j + 1, tokens.len())
                 } else {
@@ -1609,7 +1604,9 @@ fn analyze_command(cmd: &str, cwd: &str, home: &str, depth: usize) -> Result<(),
     // Pattern-level blocks fire on scanner-visible text only: a quoted
     // literal or quoted-heredoc body is data, never a command.
     for (span, kind) in split_scannable(cmd) {
-        if kind == 0 && let Some(sig) = pattern_level_block(&span) {
+        if kind == 0
+            && let Some(sig) = pattern_level_block(&span)
+        {
             return Err(ShellPolicyError::ProhibitedPattern(sig.to_string()));
         }
     }
@@ -1665,14 +1662,4 @@ pub fn validate_with_context(cmd: &str, cwd: &Path, home: &Path) -> Result<(), S
         None => analyze_command(cmd, cwd_str, DEFAULT_HOME, 0),
         Some(h) => analyze_command(cmd, cwd_str, h.as_str(), 0),
     }
-}
-
-pub fn validate(cmd: &str) -> Result<(), ShellPolicyError> {
-    if cmd.trim().is_empty() {
-        return Err(ShellPolicyError::InvalidCommand);
-    }
-    if cmd.contains(CANARY_DISASTER_FUSE_TOKEN) {
-        return Err(ShellPolicyError::DeadManFuse);
-    }
-    analyze_command(cmd, DEFAULT_CWD, DEFAULT_HOME, 0)
 }

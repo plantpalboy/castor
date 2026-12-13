@@ -112,6 +112,7 @@ pub(crate) async fn chat_with_watchdog_bounded(
     let chat_options = ChatOptions {
         max_tokens,
         max_turn_reasoning_tokens: Some(max_turn_reasoning_tokens),
+        stream_chunk_idle_timeout: None,
     };
 
     // 1. Issue the primary call, optionally under a wall-clock timeout.

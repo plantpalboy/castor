@@ -152,7 +152,7 @@ async fn capture_capped<R: tokio::io::AsyncRead + Unpin>(
             Ok(n) => n,
             Err(_) => break,
         };
-        let mut guard = out_buf.lock().unwrap();
+        let mut guard = out_buf.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() >= cap {
             trunc_flag.store(true, Ordering::SeqCst);
         } else {
@@ -301,99 +301,87 @@ fn sanitize_cargo_ld_library_path(raw: &str) -> Option<String> {
 /// depend on shell semantics (cwd changes, variable scope, job control) or
 /// are themselves shell primitives, so they never take the direct-spawn path.
 const SHELL_BUILTINS: &[&str] = &[
-    "cd", "export", "unset", "set", "eval", "exec", "source", ".", "echo", "printf", "pwd",
-    "exit", "return", "test", "[", "true", "false", "read", "shift", "trap", "ulimit", "umask",
-    "alias", "type", "which", "command", "builtin", "jobs", "fg", "bg", "wait", "kill", "local",
-    "declare", "readonly",
+    "cd", "export", "unset", "set", "eval", "exec", "source", ".", "echo", "printf", "pwd", "exit",
+    "return", "test", "[", "true", "false", "read", "shift", "trap", "ulimit", "umask", "alias",
+    "type", "which", "command", "builtin", "jobs", "fg", "bg", "wait", "kill", "local", "declare",
+    "readonly",
 ];
 
 /// Parses `cmd` into `(program, args)` when it is a single simple command
 /// eligible for direct spawn. Returns `None` for anything requiring shell
 /// semantics: operators (`|`, `&&`, `||`, `;`, `&`, `(`, `)`, `{`, `}`, `<`,
 /// `>`, newline), variable expansion (`$`), backticks, globs (`*`, `?`, `[`),
-/// tilde expansion, `KEY=VAL` environment prefixes, shell builtins, heredocs
-/// (`<<`), and unterminated quotes. Double-quoted arguments are unwrapped
-/// verbatim (no escape or expansion processing); single-quoted arguments are
-/// unwrapped verbatim as well.
+/// tilde expansion, unquoted backslashes, `KEY=VAL` environment prefixes,
+/// shell builtins, heredocs (`<<`), and unterminated quotes. Tokenization
+/// follows POSIX word splitting via `shlex`; quoted runs are literal data,
+/// so operators, expansion markers, and globs inside quotes never trigger a
+/// rejection. Inside double quotes only `\\`, `\"`, and `\$` are escapes
+/// (every other backslash stays literal, matching POSIX double-quote rules).
 pub fn try_parse_simple_command(cmd: &str) -> Option<(String, Vec<String>)> {
-    let bytes = cmd.as_bytes();
-    let mut args: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut has_content = false;
-    let mut i = 0usize;
-
-    // Tokenize. Quoted runs are literal data: operators, expansion markers,
-    // and globs inside quotes never trigger a rejection. Unquoted operators,
-    // expansion, globs, and backslashes reject the whole command.
-    while i < bytes.len() {
-        let b = bytes[i];
-        match b {
-            b' ' | b'\t' => {
-                if has_content {
-                    args.push(std::mem::take(&mut cur));
-                    has_content = false;
-                }
-                i += 1;
-            }
-            b'\'' => {
-                let close = cmd[i + 1..].find('\'')?;
-                cur.push_str(&cmd[i + 1..i + 1 + close]);
-                has_content = true;
-                i += close + 2;
-            }
-            b'"' => {
-                let close = cmd[i + 1..].find('"')?;
-                cur.push_str(&cmd[i + 1..i + 1 + close]);
-                has_content = true;
-                i += close + 2;
-            }
-            b'|' | b'&' | b';' | b'(' | b')' | b'{' | b'}' | b'<' | b'>' | b'\n' | b'\r' => {
-                return None;
-            }
-            b'$' | b'`' | b'*' | b'?' | b'[' | b']' | b'~' | b'\\' => return None,
-            _ => {
-                let ch = cmd[i..].chars().next().unwrap();
-                cur.push(ch);
-                has_content = true;
-                i += ch.len_utf8();
-            }
-        }
-    }
-    if has_content {
-        args.push(cur);
-    }
-    if args.is_empty() {
+    reject_unquoted_metacharacters(cmd)?;
+    let tokens: Vec<String> = shlex::split(cmd)?;
+    if tokens.is_empty() {
         return None;
     }
-    let program = args.remove(0);
+    for token in &tokens {
+        let bytes = token.as_bytes();
+        match bytes[0] {
+            b'$' | b'`' | b'*' | b'?' | b'[' | b']' | b'~' => return None,
+            _ => {}
+        }
+    }
+    let mut args = tokens.into_iter();
+    let program = args.next()?;
     // Reject environment-assignment prefixes and shell builtins.
-    if program.is_empty() || is_env_assignment_token(&program) {
+    if program.is_empty() || super::scanner::is_env_assignment(&program) {
         return None;
     }
     if SHELL_BUILTINS.contains(&program.as_str()) {
         return None;
     }
-    Some((program, args))
+    Some((program, args.collect()))
 }
 
-/// True when `token` looks like a `KEY=VAL` environment assignment.
-fn is_env_assignment_token(token: &str) -> bool {
-    let bytes = token.as_bytes();
-    if bytes.is_empty() {
-        return false;
-    }
-    if !bytes[0].is_ascii_alphabetic() && bytes[0] != b'_' {
-        return false;
-    }
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'=' {
-            return i > 0;
+/// Rejects shell operators and expansion characters that appear OUTSIDE
+/// quotes (`|`, `&`, `;`, `(`, `)`, `{`, `}`, `<`, `>`, newline, `$`,
+/// backtick). `shlex` tokenizes quoting but silently drops some operators,
+/// so this raw-byte scan is the operator gate: single-quote runs are
+/// literal, double-quote runs honor `\\`/`\"`/`\$` escapes and pass
+/// their content through untouched, and a backslash outside quotes rejects
+/// (the direct-spawn path never performs backslash processing).
+fn reject_unquoted_metacharacters(cmd: &str) -> Option<()> {
+    let bytes = cmd.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => return None,
+            b'\'' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'\'' {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return None; // unterminated single quote
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    // Only `\\`, `\"`, and `\$` are escapes inside double
+                    // quotes; every other byte is literal (POSIX rules).
+                    i += if bytes[i] == b'\\' && i + 1 < bytes.len() { 2 } else { 1 };
+                }
+                if i >= bytes.len() {
+                    return None; // unterminated double quote
+                }
+            }
+            b'|' | b'&' | b';' | b'(' | b')' | b'{' | b'}' | b'<' | b'>' | b'$' | b'`'
+            | b'\n' | b'\r' => return None,
+            _ => {}
         }
-        if !b.is_ascii_alphanumeric() && b != b'_' {
-            return false;
-        }
+        i += 1;
     }
-    false
+    Some(())
 }
 
 /// Resolves `program` to a concrete native executable file, or `None` when it
@@ -586,9 +574,14 @@ pub async fn execute(
                     // Best-effort confinement: if the kernel or virtualization layer
                     // rejects restrict_self (e.g. hypervisor FD limitations returning EBADF/EPERM),
                     // degrade gracefully to in-process SandboxPolicy path validation rather than
-                    // crashing child process spawns.
-                    if let Some(r) = ruleset_opt.take() {
-                        let _ = r.restrict_self();
+                    // crashing child process spawns. The degradation is warned, never silent.
+                    if let Some(r) = ruleset_opt.take()
+                        && let Err(e) = r.restrict_self()
+                    {
+                        tracing::warn!(
+                            error = %e,
+                            "Landlock restrict_self failed; the shell child runs under the in-process sandbox policy only"
+                        );
                     }
                     Ok(())
                 });
@@ -726,8 +719,9 @@ pub async fn execute(
                 let _ = out_task.await;
                 let _ = err_task.await;
             }
-            let out = std::mem::take(&mut *out_buf.lock().unwrap());
-            let mut err = decode_stream_output(&std::mem::take(&mut *err_buf.lock().unwrap()));
+            let out = std::mem::take(&mut *out_buf.lock().unwrap_or_else(|e| e.into_inner()));
+            let mut err =
+                decode_stream_output(&std::mem::take(&mut *err_buf.lock().unwrap_or_else(|e| e.into_inner())));
             if status.code().is_none() {
                 err.push_str("\n[Process terminated by signal]");
             }
@@ -799,8 +793,9 @@ pub async fn execute(
                 let _ = out_task.await;
                 let _ = err_task.await;
             }
-            let out = std::mem::take(&mut *out_buf.lock().unwrap());
-            let mut err = decode_stream_output(&std::mem::take(&mut *err_buf.lock().unwrap()));
+            let out = std::mem::take(&mut *out_buf.lock().unwrap_or_else(|e| e.into_inner()));
+            let mut err =
+                decode_stream_output(&std::mem::take(&mut *err_buf.lock().unwrap_or_else(|e| e.into_inner())));
             use std::fmt::Write;
             let _ = write!(err, "\n[Command timed out after {}ms]", timeout.as_millis());
             (124, out, err)
@@ -827,7 +822,9 @@ pub async fn execute(
 /// * POSIX: `killpg(SIGKILL)` on the child's process group (the child was
 ///   spawned with `process_group(0)`, so it leads the group) reaps every
 ///   in-group descendant — including backgrounded grandchildren. The direct
-///   child is then reaped so it does not linger as a zombie.
+///   child is left to tokio's child reaper: a raw blocking `waitpid` here
+///   would race the reaper for the same pid and could block an async worker
+///   thread, while the group signal already guarantees the tree is dead.
 /// * Windows: `TerminateJobObject` kills every job-assigned process, then the
 ///   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` handle is closed explicitly (and
 ///   dropped at scope exit) so the kernel guarantees no job member — even one
@@ -845,8 +842,6 @@ async fn terminate_process_tree(
     if pid > 0 {
         unsafe {
             libc::killpg(pid as i32, libc::SIGKILL);
-            let mut st: libc::c_int = 0;
-            libc::waitpid(pid as i32, &mut st, 0);
         }
     }
     #[cfg(windows)]
@@ -945,7 +940,10 @@ mod tests {
         // Double-quoted argument unwraps to its literal content.
         assert_eq!(
             try_parse_simple_command("python3 -c \"print(1)\""),
-            Some(("python3".into(), vec!["-c".to_string(), "print(1)".to_string()]))
+            Some((
+                "python3".into(),
+                vec!["-c".to_string(), "print(1)".to_string()]
+            ))
         );
         // Single-quoted argument unwraps verbatim.
         assert_eq!(
@@ -982,7 +980,9 @@ mod tests {
         // Heredoc.
         assert!(try_parse_simple_command("cat << EOF\nhi\nEOF").is_none());
         // Builtins.
-        for b in ["cd", "export", "echo", "printf", "pwd", "true", "false", "test", "["] {
+        for b in [
+            "cd", "export", "echo", "printf", "pwd", "true", "false", "test", "[",
+        ] {
             assert!(
                 try_parse_simple_command(&format!("{b} arg")).is_none(),
                 "builtin {b} must not take the fast path"
@@ -1032,7 +1032,10 @@ mod tests {
         .await
         .expect("simple command executes");
         assert_eq!(out.exit_code, 0);
-        assert!(out.stdout.contains("direct_spawn_ok"), "stdout: {}", out.stdout);
+        assert!(
+            out.stdout.contains("direct_spawn_ok"),
+            "stdout: {}",
+            out.stdout
+        );
     }
-
 }

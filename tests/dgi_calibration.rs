@@ -304,7 +304,12 @@ async fn probe_split(
     let mut out = Vec::with_capacity(examples.len());
     for (i, ex) in examples.iter().enumerate() {
         let started = Instant::now();
-        let eval = evaluate_configured_model_probe_with_metrics(cfg, &ex.prompt, http)
+        let eval = evaluate_configured_model_probe_with_metrics(
+            cfg,
+            cfg.model.as_deref().expect("calibration pins a model"),
+            &ex.prompt,
+            http,
+        )
             .await
             .unwrap_or_else(|e| panic!("probe {} ({}) failed: {e}", ex.id, split));
         let latency_ms = started.elapsed().as_millis() as u64;

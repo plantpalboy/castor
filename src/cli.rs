@@ -4,6 +4,7 @@ use clap::{Parser, Subcommand};
 
 use crate::config;
 use crate::engine;
+#[cfg(feature = "mcp")]
 use crate::mcp;
 use crate::state;
 use crate::task;
@@ -172,7 +173,10 @@ fn run_config(args: &ConfigArgs) -> Result<(), String> {
         None => {
             if args.json {
                 let json = config::format_json_effective().map_err(|e| e.to_string())?;
-                println!("{}", serde_json::to_string_pretty(&json).map_err(|e| e.to_string())?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json).map_err(|e| e.to_string())?
+                );
             } else {
                 config::print_effective().map_err(|e| e.to_string())?;
             }
@@ -570,7 +574,11 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }))
             };
+            #[cfg(feature = "mcp")]
             let res = mcp::serve(&loaded.config.tool_prefix).await;
+            #[cfg(not(feature = "mcp"))]
+            let res: Result<(), Box<dyn std::error::Error>> =
+                Err("the MCP server requires the `mcp` feature".into());
             if let Some(supervisor) = supervisor {
                 supervisor.abort();
             }
@@ -810,7 +818,9 @@ mod tests {
 
     #[test]
     fn all_subcommands_parse() {
-        for name in ["mcp", "status", "server", "config", "install", "stats", "gc"] {
+        for name in [
+            "mcp", "status", "server", "config", "install", "stats", "gc",
+        ] {
             let args: Vec<&str> = match name {
                 "server" => vec!["castor", "server", "status"],
                 "gc" => vec!["castor", "gc", "--days", "3", "--level", "12", "--dry-run"],
@@ -873,11 +883,11 @@ mod tests {
             launch_command: None,
             stop_command: None,
             launch_command_windows: None,
-                        launch_command_linux: None,
-                        launch_command_macos: None,
-                        stop_command_windows: None,
-                        stop_command_linux: None,
-                        stop_command_macos: None,
+            launch_command_linux: None,
+            launch_command_macos: None,
+            stop_command_windows: None,
+            stop_command_linux: None,
+            stop_command_macos: None,
             max_context: None,
             ports: config::Ports {
                 engine: port,
@@ -1226,7 +1236,9 @@ mod tests {
         assert!(!looks_like_windows_command("castor"));
         // POSIX-shaped commands.
         assert!(looks_like_posix_command("/home/x/.castor/bin/castor"));
-        assert!(looks_like_posix_command("/mnt/d/usecastor/castor/target/release/castor"));
+        assert!(looks_like_posix_command(
+            "/mnt/d/usecastor/castor/target/release/castor"
+        ));
         assert!(!looks_like_posix_command(r"C:\castor.exe"));
         assert!(!looks_like_posix_command("castor"));
     }
@@ -1253,7 +1265,10 @@ mod tests {
         let spec = &parsed["mcpServers"]["castor"];
         assert_eq!(spec["args"], serde_json::json!(["mcp"]));
         let cmd = spec["command"].as_str().unwrap();
-        assert!(!cmd.contains("apath"), "foreign command must be replaced: {cmd}");
+        assert!(
+            !cmd.contains("apath"),
+            "foreign command must be replaced: {cmd}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1471,7 +1486,10 @@ mod tests {
         let cfg = server_test_config(&state, 1);
         let err = run_server("stop", &cfg, &state, false).await.unwrap_err();
         assert!(err.contains("server: "), "{err}");
-        assert!(err.contains("not owned") || err.contains("no stop_command"), "{err}");
+        assert!(
+            err.contains("not owned") || err.contains("no stop_command"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
@@ -1510,13 +1528,7 @@ mod tests {
         // thread reads the environment while the pin is held.
         let prev = std::env::var("CASTOR_STATE_DIR").ok();
         unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
-        let res = run_with(Cli::parse_from([
-            "castor",
-            "stats",
-            "--json",
-            "--no-color",
-        ]))
-        .await;
+        let res = run_with(Cli::parse_from(["castor", "stats", "--json", "--no-color"])).await;
         match prev {
             Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
             None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
@@ -1602,7 +1614,11 @@ mod tests {
         assert!(claude.ends_with(".claude.json"), "{}", claude.display());
         let anti = default_config_path("antigravity");
         assert!(
-            anti.ends_with(std::path::Path::new(".gemini").join("config").join("mcp_config.json")),
+            anti.ends_with(
+                std::path::Path::new(".gemini")
+                    .join("config")
+                    .join("mcp_config.json")
+            ),
             "{}",
             anti.display()
         );
@@ -1614,11 +1630,7 @@ mod tests {
         // fresh object instead of failing the merge.
         let (dir, _guard) = install_tmp_dir();
         let cfg = dir.join("mcp_config.json");
-        std::fs::write(
-            &cfg,
-            r#"{"mcpServers": "not-an-object", "other": 1}"#,
-        )
-        .unwrap();
+        std::fs::write(&cfg, r#"{"mcpServers": "not-an-object", "other": 1}"#).unwrap();
         let out = run_install("antigravity", Some(&cfg)).unwrap();
         assert!(out.contains("mcp_config.json"), "{out}");
         let parsed: serde_json::Value =
@@ -1650,8 +1662,7 @@ mod tests {
         // directory fails with the typed `contracts:` prefix.
         let (dir, _guard) = install_tmp_dir();
         let missing = dir.join("no_such_dir").join("contracts.html");
-        let err = run_contracts("all", "html", Some(missing.to_str().unwrap()), false)
-            .unwrap_err();
+        let err = run_contracts("all", "html", Some(missing.to_str().unwrap()), false).unwrap_err();
         assert!(err.contains("contracts: cannot write"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1746,9 +1757,13 @@ mod tests {
             Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
             None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
         }
-        assert!(res.is_ok(), "wait via config state dir must succeed: {res:?}");
+        assert!(
+            res.is_ok(),
+            "wait via config state dir must succeed: {res:?}"
+        );
     }
 
+    #[cfg(feature = "mcp")]
     #[tokio::test(flavor = "current_thread")]
     async fn run_with_mcp_arm_is_wired_to_the_stdio_server() {
         // The `mcp` arm is wired to the stdio MCP server, but exercising

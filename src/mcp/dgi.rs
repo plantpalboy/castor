@@ -29,8 +29,10 @@
 //! `dgi_fail_open` is set.
 
 use serde_json::json;
-use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::{Mutex, OnceLock};
+
+use lru::LruCache;
 
 /// Shared classification rubric for the DGI gatekeeper probe.
 ///
@@ -99,25 +101,28 @@ const VERDICT_OVERLOADED: &str = "OVERLOADED";
 
 /// SHA-256 of the exact bytes this cache entry's verdict was derived from:
 /// the probe rubric, the wrapped dispatch prompt, the decision-rule margin,
-/// the fail-open decode flag, and the serving endpoint the probe targets
-/// (`model`, `base_url`). Any change to any of those changes the digest, so
-/// a stale verdict can never survive a rubric, margin, decode-policy, or
-/// endpoint edit.
+/// the fail-open decode flag, the probe's reasoning-effort tier, and the
+/// serving endpoint the probe targets (`model`, `base_url`). Any change to
+/// any of those changes the digest, so a stale verdict can never survive a
+/// rubric, margin, decode-policy, effort-tier, or endpoint edit.
 fn admit_cache_key(config: &crate::config::Config, prompt: &str) -> String {
     use sha2::{Digest, Sha256};
     let payload = format!(
-        "{}\u{0}{}\u{0}{:?}\u{0}{}\u{0}{}\u{0}{}",
+        "{}\u{0}{}\u{0}{:?}\u{0}{}\u{0}{}\u{0}{}\u{0}{}",
         classify_rubric(),
         wrap_dispatch_prompt(prompt),
         config.dgi_reject_margin,
         config.dgi_fail_open,
+        config.dgi_reasoning_effort,
         config.model.as_deref().unwrap_or(""),
         config.base_url.as_deref().unwrap_or(""),
     );
-    Sha256::digest(payload.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    let digest = Sha256::digest(payload.as_bytes());
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
 }
 
 /// Process-wide bounded LRU cache of ADMIT verdicts, keyed by
@@ -125,23 +130,22 @@ fn admit_cache_key(config: &crate::config::Config, prompt: &str) -> String {
 /// without a forward pass; only ADMIT verdicts are cached (a REJECT is a
 /// decision about the dispatch, and the cached prompt bytes plus margin plus
 /// rubric already pin it — caching rejects would freeze failures under a
-/// config change the key cannot see). Capacity `0` disables the cache.
+/// config change the key cannot see).
 struct AdmitCache {
+    /// Capacity `0` disables the cache: inserts never take an entry.
     capacity: usize,
-    entries: std::collections::HashMap<String, DgiEvaluation>,
-    lru: Vec<String>,
+    entries: LruCache<String, DgiEvaluation>,
 }
 
 impl AdmitCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            entries: LruCache::new(std::num::NonZeroUsize::new(capacity.max(1)).unwrap()),
+        }
+    }
+
     fn get(&mut self, key: &str) -> Option<DgiEvaluation> {
-        if !self.lru.iter().any(|k| k == key) {
-            return None;
-        }
-        // Refresh recency: move the key to the back (most recently used).
-        if let Some(pos) = self.lru.iter().position(|k| k == key) {
-            self.lru.remove(pos);
-        }
-        self.lru.push(key.to_string());
         self.entries.get(key).cloned()
     }
 
@@ -149,16 +153,7 @@ impl AdmitCache {
         if self.capacity == 0 {
             return;
         }
-        if let Some(pos) = self.lru.iter().position(|k| *k == key) {
-            // Re-insert: refresh recency and overwrite the entry.
-            self.lru.remove(pos);
-        } else if self.lru.len() >= self.capacity {
-            // Evict the least recently used entry.
-            let victim = self.lru.remove(0);
-            self.entries.remove(&victim);
-        }
-        self.lru.push(key.clone());
-        self.entries.insert(key, eval);
+        self.entries.put(key, eval);
     }
 }
 
@@ -174,16 +169,18 @@ fn admit_cache_slot() -> &'static Mutex<Option<AdmitCache>> {
 /// every probe entry so a config reload (`castor config set`) takes effect
 /// without a rebuild or restart.
 fn sync_admit_cache(capacity: usize) {
-    let mut slot = admit_cache_slot().lock().expect("admit cache lock");
+    let mut slot = admit_cache_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     match slot.as_ref() {
         Some(cache) if cache.capacity == capacity => {}
-        _ => *slot = Some(AdmitCache { capacity, entries: HashMap::default(), lru: Vec::new() }),
+        _ => *slot = Some(AdmitCache::new(capacity)),
     }
 }
 
 #[cfg(test)]
 fn reset_admit_cache_for_tests() {
-    *admit_cache_slot().lock().expect("admit cache lock") = None;
+    *admit_cache_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// Structured DGI evaluation result including optional log-odds margin and source.
@@ -461,7 +458,9 @@ fn discrete_verdict_from_content(
     // carry the opposite verdict as a standalone word: prose like
     // "Admittedly this is OVERLOADED" starts with an ADMIT-prefix fragment
     // but clearly asserts the OVERLOADED verdict, so the opposite word wins.
-    if head.len() >= 2 && head.starts_with(&VERDICT_ADMIT[..2]) && VERDICT_ADMIT.starts_with(&head)
+    if head.len() >= 2
+        && head.starts_with(&VERDICT_ADMIT[..2])
+        && VERDICT_ADMIT.starts_with(&head)
         && !contains_standalone_word(&upper, VERDICT_OVERLOADED)
     {
         return Ok((DgiVerdict::Admit, "probe"));
@@ -554,16 +553,16 @@ fn decode_probe_response(
 /// probe, returning both the binary verdict and raw log-odds margin for telemetry.
 pub async fn evaluate_configured_model_probe_with_metrics(
     config: &crate::config::Config,
+    model: &str,
     prompt: &str,
     http: &reqwest::Client,
 ) -> Result<DgiEvaluation, String> {
     use crate::engine::backend::api_url;
-    let model = config.model.as_deref().ok_or("missing model in config")?;
     sync_admit_cache(config.dgi_admit_cache_size);
     let cache_key = admit_cache_key(config, prompt);
     if let Some(cached) = admit_cache_slot()
         .lock()
-        .expect("admit cache lock")
+        .unwrap_or_else(|e| e.into_inner())
         .as_mut()
         .and_then(|cache| cache.get(&cache_key))
     {
@@ -607,12 +606,10 @@ pub async fn evaluate_configured_model_probe_with_metrics(
                     // Self-installing put: a concurrent cache reset between
                     // the lookup and this point simply re-creates an empty
                     // cache at the configured capacity.
-                    let mut slot = admit_cache_slot().lock().expect("admit cache lock");
-                    let cache = slot.get_or_insert_with(|| AdmitCache {
-                        capacity: config.dgi_admit_cache_size,
-                        entries: HashMap::default(),
-                        lru: Vec::new(),
-                    });
+                    let mut slot = admit_cache_slot()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let cache = slot.get_or_insert_with(|| AdmitCache::new(config.dgi_admit_cache_size));
                     cache.put(cache_key.clone(), eval.clone());
                 }
                 return Ok(eval);
@@ -631,17 +628,23 @@ pub async fn evaluate_configured_model_probe_with_metrics(
 /// probe, retrying once on transient socket/5xx blips before failing fast.
 pub async fn evaluate_configured_model_probe(
     config: &crate::config::Config,
+    model: &str,
     prompt: &str,
     http: &reqwest::Client,
 ) -> Result<DgiVerdict, String> {
-    evaluate_configured_model_probe_with_metrics(config, prompt, http)
+    evaluate_configured_model_probe_with_metrics(config, model, prompt, http)
         .await
         .map(|eval| eval.verdict)
 }
 
-/// Warm-session bypass: any session with a non-empty persisted
-/// `messages.json` carrying at least one `assistant` turn is a *continuation*,
-/// not a fresh dispatch — admit it without probing. The turn check is a cheap
+/// Warm-session bypass: a session whose persisted `messages.json` is
+/// non-empty and carries at least one `assistant` turn is a *continuation*,
+/// not a fresh dispatch — admit it without probing. The caller must pass the
+/// same resolved serving model the probe would target (`probe_model`, the
+/// pinned config model or the live engine's profile model): when the
+/// carryover history was produced by a different model, the verdict does not
+/// transfer and the bypass is refused (the caller falls through to the probe
+/// or fails the dispatch on a missing model). The turn check is a cheap
 /// substring scan of the raw file bytes (no JSON parse, no `Vec<Message>`
 /// materialization): a full-history deserialization on every warm dispatch is
 /// pure overhead, and the high-watermark cap below parses only when it must.
@@ -659,8 +662,13 @@ pub async fn warm_session_bypass(
     config: &crate::config::Config,
     state: &crate::state::StateDir,
     session_id: &str,
+    probe_model: &str,
 ) -> bool {
     if !config.dgi_bypass_warm_session {
+        return false;
+    }
+    let pinned_model = config.model.as_deref().unwrap_or("");
+    if !pinned_model.is_empty() && pinned_model != probe_model {
         return false;
     }
     let path = state.sessions().join(session_id).join("messages.json");
@@ -863,29 +871,29 @@ mod tests {
             r#"[{"role":"user","content":"hi"},{"role":"assistant","content":"ok"}]"#,
         )
         .unwrap();
-        assert!(!warm_session_bypass(&config, &state, sid).await);
+        assert!(!warm_session_bypass(&config, &state, sid, "test-model").await);
 
         // Enabled, has prior assistant turn -> bypass.
         config.dgi_bypass_warm_session = true;
-        assert!(warm_session_bypass(&config, &state, sid).await);
+        assert!(warm_session_bypass(&config, &state, sid, "test-model").await);
 
         // Enabled, empty JSON array or user-only history -> no bypass.
         std::fs::write(sess_dir.join("messages.json"), "[]").unwrap();
-        assert!(!warm_session_bypass(&config, &state, sid).await);
+        assert!(!warm_session_bypass(&config, &state, sid, "test-model").await);
         std::fs::write(
             sess_dir.join("messages.json"),
             r#"[{"role":"user","content":"hi"}]"#,
         )
         .unwrap();
-        assert!(!warm_session_bypass(&config, &state, sid).await);
+        assert!(!warm_session_bypass(&config, &state, sid, "test-model").await);
 
         // Enabled, file empty -> no bypass.
         std::fs::write(sess_dir.join("messages.json"), "").unwrap();
-        assert!(!warm_session_bypass(&config, &state, sid).await);
+        assert!(!warm_session_bypass(&config, &state, sid, "test-model").await);
 
         // Enabled, file absent -> no bypass.
         let _ = std::fs::remove_file(sess_dir.join("messages.json"));
-        assert!(!warm_session_bypass(&config, &state, sid).await);
+        assert!(!warm_session_bypass(&config, &state, sid, "test-model").await);
     }
 
     /// A user prompt whose *content* mentions the quoted token `"assistant"`
@@ -917,7 +925,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            !warm_session_bypass(&config, &state, sid).await,
+            !warm_session_bypass(&config, &state, sid, "test-model").await,
             "content mentioning \"assistant\" must not warm the session"
         );
 
@@ -927,7 +935,45 @@ mod tests {
             r#"[{"role":"user","content":"hi"},{"role":"assistant","content":"ok"}]"#,
         )
         .unwrap();
-        assert!(warm_session_bypass(&config, &state, sid).await);
+        assert!(warm_session_bypass(&config, &state, sid, "test-model").await);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A warm carryover produced under a different serving model must NOT
+    /// bypass DGI: the bypass admits only when the resolved probe model
+    /// matches the pinned config model.
+    #[tokio::test]
+    async fn warm_session_bypass_refuses_model_mismatch() {
+        let _dgi_guard = crate::platform::TempDirGuard::new("castor_dgi_warm_model");
+        let dir = _dgi_guard.path().to_path_buf();
+        let state = crate::state::StateDir::new(&dir);
+        let _ = state.ensure();
+        let loaded =
+            crate::config::load_isolated_defaults().expect("builtin default config must load");
+        crate::config::remove_isolated_cfg_dir(&loaded.config.state_dir);
+        let mut config = loaded.config;
+        config.state_dir = dir.clone();
+        config.dgi_bypass_warm_session = true;
+        config.model = Some("pinned-model".to_string());
+
+        let sid = "sess_warm_model";
+        let sess_dir = state.sessions().join(sid);
+        std::fs::create_dir_all(&sess_dir).unwrap();
+        std::fs::write(
+            sess_dir.join("messages.json"),
+            r#"[{"role":"user","content":"hi"},{"role":"assistant","content":"ok"}]"#,
+        )
+        .unwrap();
+
+        // A different resolved model than the pin: the carryover's verdict
+        // does not transfer, so the bypass is refused.
+        assert!(
+            !warm_session_bypass(&config, &state, sid, "other-model").await,
+            "a model mismatch must refuse the warm-session bypass"
+        );
+        // The pinned model itself still bypasses.
+        assert!(warm_session_bypass(&config, &state, sid, "pinned-model").await);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -963,7 +1009,7 @@ mod tests {
         // tiny history exceeds 500: the bypass must be refused.
         config.max_context = Some(1_000);
         assert!(
-            !warm_session_bypass(&config, &state, sid).await,
+            !warm_session_bypass(&config, &state, sid, "test-model").await,
             "an overloaded carryover (>= 50% of max_context) must not bypass DGI"
         );
 
@@ -971,13 +1017,13 @@ mod tests {
         // bypasses as before.
         config.max_context = None;
         assert!(
-            warm_session_bypass(&config, &state, sid).await,
+            warm_session_bypass(&config, &state, sid, "test-model").await,
             "with max_context unset the cap is disabled"
         );
 
         // max_context = 0 -> also disabled.
         config.max_context = Some(0);
-        assert!(warm_session_bypass(&config, &state, sid).await);
+        assert!(warm_session_bypass(&config, &state, sid, "test-model").await);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1039,7 +1085,7 @@ mod tests {
             }]
         }))
         .await;
-        let eval = evaluate_configured_model_probe_with_metrics(&cfg, "mega task", &http)
+        let eval = evaluate_configured_model_probe_with_metrics(&cfg, "test-model", "mega task", &http)
             .await
             .unwrap();
         assert!(eval.verdict.is_reject());
@@ -1062,7 +1108,7 @@ mod tests {
             }]
         }))
         .await;
-        let eval = evaluate_configured_model_probe_with_metrics(&cfg, "single slice", &http)
+        let eval = evaluate_configured_model_probe_with_metrics(&cfg, "test-model", "single slice", &http)
             .await
             .unwrap();
         assert_eq!(eval.verdict, DgiVerdict::Admit);
@@ -1087,7 +1133,7 @@ mod tests {
             }]
         }))
         .await;
-        let eval = evaluate_configured_model_probe_with_metrics(&cfg, "task", &http)
+        let eval = evaluate_configured_model_probe_with_metrics(&cfg, "test-model", "task", &http)
             .await
             .unwrap();
         assert_eq!(eval.verdict, DgiVerdict::Admit);
@@ -1317,7 +1363,8 @@ mod tests {
         cfg.base_url = Some(format!("http://{addr}/v1"));
         cfg.model = Some("qwen3.8-27b".into());
 
-        let verdict = evaluate_configured_model_probe(&cfg, "fix bug", &reqwest::Client::new())
+        let verdict =
+            evaluate_configured_model_probe(&cfg, "qwen3.8-27b", "fix bug", &reqwest::Client::new())
             .await
             .unwrap();
         assert_eq!(verdict, DgiVerdict::Admit);
@@ -1512,8 +1559,8 @@ mod tests {
         assert!(verdict.is_reject());
 
         // An ADMIT-prefix lead with NO opposite word still decodes as admit.
-        let (verdict, _) = discrete_verdict_from_content("Admittedly this is bounded", false)
-            .unwrap();
+        let (verdict, _) =
+            discrete_verdict_from_content("Admittedly this is bounded", false).unwrap();
         assert_eq!(verdict, DgiVerdict::Admit);
     }
 
@@ -1635,14 +1682,14 @@ mod tests {
         cfg.dgi_admit_cache_size = 256;
 
         let prompt = "Add a bounded retry to the DGI probe in src/mcp/dgi.rs";
-        let first = evaluate_configured_model_probe_with_metrics(&cfg, prompt, &http)
+        let first = evaluate_configured_model_probe_with_metrics(&cfg, "test-model", prompt, &http)
             .await
             .unwrap();
         assert_eq!(first.verdict, DgiVerdict::Admit);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         // Identical prompt: served from the admit cache, no forward pass.
-        let second = evaluate_configured_model_probe_with_metrics(&cfg, prompt, &http)
+        let second = evaluate_configured_model_probe_with_metrics(&cfg, "test-model", prompt, &http)
             .await
             .unwrap();
         assert_eq!(second.verdict, DgiVerdict::Admit);
@@ -1653,6 +1700,7 @@ mod tests {
         // A different prompt is a different cache key: fresh probe.
         let other = evaluate_configured_model_probe_with_metrics(
             &cfg,
+            "test-model",
             "Refactor the task registry schema in src/task/registry.rs",
             &http,
         )
@@ -1673,7 +1721,7 @@ mod tests {
 
         let prompt = "Wire the admit cache knob through the probe path";
         for _ in 0..3 {
-            let eval = evaluate_configured_model_probe_with_metrics(&cfg, prompt, &http)
+            let eval = evaluate_configured_model_probe_with_metrics(&cfg, "test-model", prompt, &http)
                 .await
                 .unwrap();
             assert_eq!(eval.verdict, DgiVerdict::Admit);
@@ -1692,14 +1740,14 @@ mod tests {
         cfg.dgi_admit_cache_size = 256;
 
         let prompt = "Single-concern checklist slice for the calibration sweep";
-        let first = evaluate_configured_model_probe_with_metrics(&cfg, prompt, &http)
+        let first = evaluate_configured_model_probe_with_metrics(&cfg, "test-model", prompt, &http)
             .await
             .unwrap();
         assert_eq!(first.verdict, DgiVerdict::Admit);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         // Same prompt, same cache: hit.
-        let _ = evaluate_configured_model_probe_with_metrics(&cfg, prompt, &http)
+        let _ = evaluate_configured_model_probe_with_metrics(&cfg, "test-model", prompt, &http)
             .await
             .unwrap();
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -1707,14 +1755,14 @@ mod tests {
         // Margin change: the verdict key changes, so the cached admit is
         // stale and a fresh forward pass runs.
         cfg.dgi_reject_margin = 3.5;
-        let after = evaluate_configured_model_probe_with_metrics(&cfg, prompt, &http)
+        let after = evaluate_configured_model_probe_with_metrics(&cfg, "test-model", prompt, &http)
             .await
             .unwrap();
         assert_eq!(after.verdict, DgiVerdict::Admit);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 
         // The new margin's verdict is now cached.
-        let _ = evaluate_configured_model_probe_with_metrics(&cfg, prompt, &http)
+        let _ = evaluate_configured_model_probe_with_metrics(&cfg, "test-model", prompt, &http)
             .await
             .unwrap();
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
@@ -1733,28 +1781,28 @@ mod tests {
         cfg.dgi_admit_cache_size = 256;
 
         let prompt = "Endpoint-scoped admission check";
-        let first = evaluate_configured_model_probe_with_metrics(&cfg, prompt, &http)
+        let first = evaluate_configured_model_probe_with_metrics(&cfg, "test-model", prompt, &http)
             .await
             .unwrap();
         assert_eq!(first.verdict, DgiVerdict::Admit);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         // Same prompt, same endpoint: cache hit, no forward pass.
-        let _ = evaluate_configured_model_probe_with_metrics(&cfg, prompt, &http)
+        let _ = evaluate_configured_model_probe_with_metrics(&cfg, "test-model", prompt, &http)
             .await
             .unwrap();
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         // A different model is a different probe target: fresh forward pass.
         cfg.model = Some("another-model".into());
-        let _ = evaluate_configured_model_probe_with_metrics(&cfg, prompt, &http)
+        let _ = evaluate_configured_model_probe_with_metrics(&cfg, "test-model", prompt, &http)
             .await
             .unwrap();
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 
         // Restoring the original model re-hits its cached verdict.
         cfg.model = Some("test-model".into());
-        let _ = evaluate_configured_model_probe_with_metrics(&cfg, prompt, &http)
+        let _ = evaluate_configured_model_probe_with_metrics(&cfg, "test-model", prompt, &http)
             .await
             .unwrap();
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
@@ -1773,7 +1821,7 @@ mod tests {
         // collapse into a single entry.
         let prompts = ["prompt-a", "prompt-b", "prompt-c"];
         for p in &prompts {
-            evaluate_configured_model_probe_with_metrics(&cfg, p, &http)
+            evaluate_configured_model_probe_with_metrics(&cfg, "test-model", p, &http)
                 .await
                 .unwrap();
         }
@@ -1783,11 +1831,11 @@ mod tests {
         // a is resident again after its eviction cycle: re-probing it is a
         // miss (b was evicted), but b's key is gone too — probe b once more
         // (4th call) and then b again (hit, no new call).
-        evaluate_configured_model_probe_with_metrics(&cfg, "prompt-b", &http)
+        evaluate_configured_model_probe_with_metrics(&cfg, "test-model", "prompt-b", &http)
             .await
             .unwrap();
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
-        evaluate_configured_model_probe_with_metrics(&cfg, "prompt-b", &http)
+        evaluate_configured_model_probe_with_metrics(&cfg, "test-model", "prompt-b", &http)
             .await
             .unwrap();
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
@@ -1817,9 +1865,9 @@ mod tests {
 
         // The warm-session decision admits the continuation before any probe:
         // a cold prompt still reaches the wire exactly once.
-        assert!(warm_session_bypass(&cfg, &state, sid).await);
+        assert!(warm_session_bypass(&cfg, &state, sid, "test-model").await);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-        let eval = evaluate_configured_model_probe_with_metrics(&cfg, "fresh dispatch", &_http)
+        let eval = evaluate_configured_model_probe_with_metrics(&cfg, "test-model", "fresh dispatch", &_http)
             .await
             .unwrap();
         assert_eq!(eval.verdict, DgiVerdict::Admit);
