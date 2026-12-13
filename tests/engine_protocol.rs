@@ -95,7 +95,10 @@ impl Fixture {
             "\"{}\" --exact fixture_server --nocapture",
             exe.display()
         ));
-        self.config.boot_timeout_secs = 20;
+        // The fixture binds within milliseconds; a short ceiling keeps a
+        // broken boot from stalling the suite while leaving the happy path
+        // unaffected.
+        self.config.boot_timeout_secs = 5;
         let port = self.port();
         // The CLI's readiness probes target the fixture's own port, not the
         // placeholder base URL: point the config at it before the port file
@@ -268,7 +271,7 @@ fn bounded_output(command: &mut std::process::Command) -> std::process::Output {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     loop {
@@ -298,7 +301,7 @@ fn bounded_output(command: &mut std::process::Command) -> std::process::Output {
 /// Like [`bounded_output`] but for an already-spawned child: drains its pipes
 /// under the same hard deadline.
 fn bounded_wait(mut child: std::process::Child) -> std::process::Output {
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     loop {
