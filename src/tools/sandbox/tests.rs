@@ -712,11 +712,21 @@ fn policy_scratch_under_state_dir_resolves_without_precreation() {
 fn policy_scratch_symlink_escape_is_refused() {
     // Lazy `.scratch` authorization never weakens symlink containment: a
     // `.scratch` that is a symlink pointing outside every root is a
-    // `SymlinkEscape`, not an authorized read.
+    // `SymlinkEscape`, not an authorized read. The escape target must live
+    // outside EVERY root `for_workspace` installs — including the temp-dir
+    // write root every platform adds — so it is created under `/var/tmp`,
+    // which no policy root ever covers.
     let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_scratch_symlink");
     let ws = _guard.path().to_path_buf();
     let (state, _fh_guard) = fake_home_state_dir("scratch_symlink");
-    let outside = _guard.path().join("outside_target");
+    let outside = std::path::Path::new("/var/tmp").join(format!(
+        "castor_scratch_symlink_outside_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
     fs::create_dir_all(&outside).unwrap();
     fs::write(outside.join("secret.txt"), "secret\n").unwrap();
     std::os::unix::fs::symlink(&outside, state.join(".scratch")).unwrap();
@@ -730,6 +740,7 @@ fn policy_scratch_symlink_escape_is_refused() {
         matches!(err, SandboxError::SymlinkEscape(_)),
         "expected SymlinkEscape, got: {err}"
     );
+    let _ = fs::remove_dir_all(&outside);
     let _ = fs::remove_dir_all(state.parent().unwrap());
 }
 

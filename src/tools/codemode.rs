@@ -610,7 +610,18 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(out.contains("12"), "read_file result length: {out}");
+        // `read_file` returns the numbered-window rendering (header + numbered
+        // lines), not the raw file bytes, so the length is bounded below by the
+        // content and above by the read budget — assert the nested read
+        // surfaced the file rather than an empty or error result.
+        let len: usize = out
+            .trim()
+            .parse()
+            .unwrap_or_else(|e| panic!("read_file length must be a number, got {out:?}: {e}"));
+        assert!(
+            (12..=10_240).contains(&len),
+            "nested read_file must return the numbered window, got len={len}"
+        );
         let s = run(&exec, "tools.search_code(query='beacon')").await.unwrap();
         assert!(s.contains("notes.md"), "search hit: {s}");
     }

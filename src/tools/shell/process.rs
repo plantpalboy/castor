@@ -753,6 +753,7 @@ pub async fn execute(
                     Arc::clone(&err_buf),
                     captured_truncated,
                     child,
+                    #[cfg(windows)]
                     _job,
                 );
                 spawned_job.attach_pumps(jobs, out_task, err_task);

@@ -1627,8 +1627,8 @@ mod tests {
 
     #[tokio::test]
     async fn canary_healthy_when_configured_model_listed() {
-        clear_health_memo();
         let _memo_guard = MEMO_TEST_LOCK.lock().await;
+        clear_health_memo();
         let (state, _guard) = tmp_state();
         let (_base, port) = start_mock(vec!["test-model".into()], 0).await;
         let mut cfg = test_config(&state, None, None);
@@ -1646,8 +1646,8 @@ mod tests {
 
     #[tokio::test]
     async fn canary_auto_binds_to_single_model_when_model_is_auto() {
-        clear_health_memo();
         let _memo_guard = MEMO_TEST_LOCK.lock().await;
+        clear_health_memo();
         let (state, _guard) = tmp_state();
         let (_base, port) = start_mock(vec!["test-model".into()], 0).await;
 
@@ -1666,8 +1666,8 @@ mod tests {
 
     #[tokio::test]
     async fn canary_auto_refuses_when_multiple_models_served() {
-        clear_health_memo();
         let _memo_guard = MEMO_TEST_LOCK.lock().await;
+        clear_health_memo();
         let (state, _guard) = tmp_state();
         let (_base, port) = start_mock(vec!["a".into(), "b".into()], 0).await;
 
@@ -1689,8 +1689,8 @@ mod tests {
     /// would already be gone.
     #[tokio::test]
     async fn ensure_running_reuses_healthy_memo_within_ttl() {
-        clear_health_memo();
         let _memo_guard = MEMO_TEST_LOCK.lock().await;
+        clear_health_memo();
         let (state, _guard) = tmp_state();
         let base = start_openai_mock(vec!["test-model".into()]).await;
         let mut cfg = test_config(&state, None, None);
@@ -1711,8 +1711,8 @@ mod tests {
     /// instead of trusting the stale stamp.
     #[tokio::test]
     async fn stop_invalidates_health_memo() {
-        clear_health_memo();
         let _memo_guard = MEMO_TEST_LOCK.lock().await;
+        clear_health_memo();
         let (state, _guard) = tmp_state();
         let base = start_openai_mock(vec!["test-model".into()]).await;
         let mut cfg = test_config(&state, None, None);
@@ -1733,8 +1733,8 @@ mod tests {
     /// A failed probe never leaves a health stamp behind.
     #[tokio::test]
     async fn failed_probe_leaves_no_health_memo() {
-        clear_health_memo();
         let _memo_guard = MEMO_TEST_LOCK.lock().await;
+        clear_health_memo();
         let (state, _guard) = tmp_state();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1754,8 +1754,8 @@ mod tests {
     /// excuses a probe against a different one.
     #[tokio::test]
     async fn health_memo_is_keyed_by_base_url() {
-        clear_health_memo();
         let _memo_guard = MEMO_TEST_LOCK.lock().await;
+        clear_health_memo();
         let (state, _guard) = tmp_state();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1776,8 +1776,8 @@ mod tests {
     /// outcome.
     #[tokio::test]
     async fn failed_canary_drops_only_its_own_memo_key() {
-        clear_health_memo();
         let _memo_guard = MEMO_TEST_LOCK.lock().await;
+        clear_health_memo();
         let (state, _guard) = tmp_state();
         let base = start_openai_mock(vec!["test-model".into()]).await;
         let mut cfg = test_config(&state, None, None);
@@ -1902,8 +1902,8 @@ mod tests {
 
     #[tokio::test]
     async fn boot_waits_for_concurrent_holder_instead_of_failing() {
-        clear_health_memo();
         let _memo_guard = MEMO_TEST_LOCK.lock().await;
+        clear_health_memo();
         let (state, _guard) = tmp_state();
         let (_base, port) = start_mock(vec!["test-model".into()], 0).await;
         let mut cfg = test_config(&state, Some("sleep 30"), None);
@@ -1929,8 +1929,8 @@ mod tests {
 
     #[tokio::test]
     async fn boot_already_running_when_canary_healthy() {
-        clear_health_memo();
         let _memo_guard = MEMO_TEST_LOCK.lock().await;
+        clear_health_memo();
         let (state, _guard) = tmp_state();
         let (_base, port) = start_mock(vec!["test-model".into()], 0).await;
         let mut cfg = test_config(&state, Some("sleep 30"), None);
@@ -1942,8 +1942,8 @@ mod tests {
 
     #[tokio::test]
     async fn ensure_running_happy_path_when_already_healthy() {
-        clear_health_memo();
         let _memo_guard = MEMO_TEST_LOCK.lock().await;
+        clear_health_memo();
         let (state, _guard) = tmp_state();
         let (_base, port) = start_mock(vec!["test-model".into()], 0).await;
         let mut cfg = test_config(&state, None, None);
@@ -1954,8 +1954,8 @@ mod tests {
 
     #[tokio::test]
     async fn ensure_running_fails_when_no_launch_command() {
-        clear_health_memo();
         let _memo_guard = MEMO_TEST_LOCK.lock().await;
+        clear_health_memo();
         let (state, _guard) = tmp_state();
         let (_base, port) = start_mock(vec!["test-model".into()], u64::MAX).await;
         let mut cfg = test_config(&state, None, None);
@@ -1970,8 +1970,8 @@ mod tests {
 
     #[tokio::test]
     async fn boot_spawns_when_canary_404s() {
-        clear_health_memo();
         let _memo_guard = MEMO_TEST_LOCK.lock().await;
+        clear_health_memo();
         let (state, _guard) = tmp_state();
         let marker = state.root().join("launched.marker");
         let (_base, port) = start_mock(vec!["test-model".into()], u64::MAX).await;
@@ -2015,8 +2015,8 @@ mod tests {
     /// on success on both Windows and Unix/WSL2.
     #[tokio::test]
     async fn wrapper_exit_with_healthy_engine_is_not_early_exit() {
-        clear_health_memo();
         let _memo_guard = MEMO_TEST_LOCK.lock().await;
+        clear_health_memo();
         let (state, _guard) = tmp_state();
         let app = Router::new().route(
             "/v1/models",
@@ -2202,8 +2202,8 @@ mod tests {
 
     #[tokio::test]
     async fn stop_runs_stop_command() {
-        clear_health_memo();
         let _memo_guard = MEMO_TEST_LOCK.lock().await;
+        clear_health_memo();
         let (state, _guard) = tmp_state();
         let marker = state.root().join("stop.marker");
         let touch_cmd = test_touch(&marker);
@@ -2364,8 +2364,8 @@ mod tests {
 
     #[tokio::test]
     async fn stop_clears_pid_record_only_after_verified_death() {
-        clear_health_memo();
         let _memo_guard = MEMO_TEST_LOCK.lock().await;
+        clear_health_memo();
         // No stop_command: the recorded tree is killed and the record removed
         // only once death is verified. The launch command stays alive (sleep)
         // while the mock engine becomes healthy, so boot succeeds with an
@@ -2390,8 +2390,8 @@ mod tests {
 
     #[tokio::test]
     async fn stale_boot_lock_reclaimed() {
-        clear_health_memo();
         let _memo_guard = MEMO_TEST_LOCK.lock().await;
+        clear_health_memo();
         let (state, _guard) = tmp_state();
         let (_base, port) = start_mock(vec!["test-model".into()], u64::MAX).await;
         let sleep_cmd = test_sleep(30.0);
@@ -2476,8 +2476,8 @@ mod tests {
 
     #[tokio::test]
     async fn canary_honors_configured_base_url_without_loopback_port() {
-        clear_health_memo();
         let _memo_guard = MEMO_TEST_LOCK.lock().await;
+        clear_health_memo();
         let (state, _guard) = tmp_state();
         let (base, _port) = start_mock(vec!["remote-model".into()], 0).await;
         let mut cfg = test_config(&state, None, None);
@@ -2803,8 +2803,8 @@ mod tests {
 
     #[tokio::test]
     async fn stop_reports_a_live_engine_with_no_local_ownership() {
-        clear_health_memo();
         let _memo_guard = MEMO_TEST_LOCK.lock().await;
+        clear_health_memo();
         // A healthy engine on the port, but no engine.pid and no stop_command:
         // stop must NOT claim success or a bare "not owned" — it must say the
         // engine is still responding with no local pid/stop_command to stop it.

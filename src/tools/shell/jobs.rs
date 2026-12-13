@@ -202,6 +202,16 @@ impl BackgroundJob {
         {
             let pid = self.state.pid as i32;
             if pid > 0 {
+                // Signal the child pid directly: `kill(pid, SIGKILL)` always
+                // works (same-session permission) and unblocks the exit
+                // waiter's `wait()`. A whole-tree sweep (killpg on the child's
+                // process group) can leave the child alive when the group is
+                // shared or the kernel refuses the group signal, so the tree
+                // sweep is a best-effort follow-up, never the primary kill.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                #[cfg(target_os = "linux")]
                 unsafe {
                     libc::killpg(pid, libc::SIGKILL);
                 }
@@ -602,8 +612,20 @@ mod tests {
             job.exit_code().is_some(),
             "a killed sleeper must reach a terminal exit code"
         );
+        // `kill()` records the exit for bookkeeping immediately, but the OS
+        // delivers SIGKILL and the exit waiter reaps asynchronously: poll
+        // (bounded, sub-millisecond on a healthy kernel) until the pid is
+        // verifiably gone instead of racing the reap.
+        let mut dead = false;
+        for _ in 0..100 {
+            if !crate::platform::pid_alive(job.pid()) {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         assert!(
-            !crate::platform::pid_alive(job.pid()),
+            dead,
             "the sleeper pid must be dead after kill: {}",
             job.pid()
         );

@@ -463,7 +463,7 @@ mod tests {
         config.base_url = Some("http://127.0.0.1:9/v1".to_string());
         config.model = Some("test-model".to_string());
         config.max_context = Some(4096);
-        config.launch_command_windows = Some(format!("{} --port 8080", script.to_string_lossy()));
+        config.launch_command = Some(format!("{} --port 8080", script.to_string_lossy()));
         let prov = engine_provenance_from_config(&config);
         assert_eq!(
             prov.binary_path.as_deref(),

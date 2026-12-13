@@ -1423,6 +1423,8 @@ mod orphaned_grandchild_tests {
                 "setsid sh -c 'sleep 5' & sleep 30",
                 &dir,
                 Duration::from_millis(800),
+                false,
+                &super::jobs::BackgroundJobRegistry::new(),
             ),
         )
         .await

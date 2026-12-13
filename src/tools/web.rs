@@ -26,10 +26,14 @@
 //! feature) use [`WebClient::allow_loopback_for_tests`]; in-crate unit tests
 //! use the `cfg(test)` variant of the same method.
 //!
-//! Non-PDF responses honor `page_range`: the rendered document is sliced into
-//! deterministic ~[`PAGE_SIZE_BYTES`]-byte pages (character-boundary safe,
-//! `parse_page_range`-validated) and the requested page(s) are returned behind
-//! a `[Pages X-Y of N]` header — identical for HTML, JSON, and plain text.
+//! Non-PDF responses honor an explicit `page_range`: the rendered document is
+//! sliced into deterministic ~[`PAGE_SIZE_BYTES`]-byte pages
+//! (character-boundary safe, `parse_page_range`-validated) and the requested
+//! page(s) are returned behind a `[Pages X-Y of N]` header — identical for
+//! HTML, JSON, and plain text. Without an explicit range the document is
+//! instead capped whole by [`cap_output`]: a `[Content truncated]` notice
+//! plus a structural section outline when the document exceeds
+//! [`MAX_OUTPUT_BYTES`].
 //!
 //! All HTTP goes through a single `reqwest` client (rustls) with short
 //! timeouts. The provider base URLs are injectable so the test suite can
@@ -1148,9 +1152,9 @@ impl WebClient {
             }
         };
 
-        // A fully-paginated document is already sliced and bounded, so the
-        // whole-document truncation path only applies when pagination did not
-        // reduce it to one page.
+        // A fully-paginated document (explicit range) is already sliced and
+        // bounded, so the whole-document truncation path only applies when no
+        // explicit page range was requested.
         let full_len = if length == 0 {
             if truncated {
                 markdown.len()
@@ -1199,29 +1203,35 @@ fn split_pages(text: &str) -> Vec<&str> {
     pages
 }
 
-/// Paginate a rendered (non-PDF) document: slice it into deterministic
-/// ~[`PAGE_SIZE_BYTES`]-byte pages, resolve `page_range` against the page
-/// count with [`parse_page_range`], and return the selected pages behind a
-/// `[Pages X-Y of N]` header. The second tuple element reports whether the
-/// document was actually paginated (more than one page). The selected slice
-/// never exceeds [`MAX_OUTPUT_BYTES`]: the page count is derived from the
-/// byte budget so even an `"all"` selection stays within the output cap.
+/// Paginate a rendered (non-PDF) document for an explicit page range:
+/// slice it into deterministic ~[`PAGE_SIZE_BYTES`]-byte pages, resolve the
+/// range against the page count with [`parse_page_range`], and return the
+/// selected pages behind a `[Pages X-Y of N]` header. The second tuple
+/// element reports whether the document was actually paginated (more than
+/// one page). The selected slice never exceeds [`MAX_OUTPUT_BYTES`]: the
+/// page count is derived from the byte budget so even an `"all"` selection
+/// stays within the output cap.
 ///
 /// An invalid explicit range is a typed error, never a silently ignored or
 /// empty selection.
 fn paginate_document(text: &str, page_range: Option<&str>) -> Result<(String, bool), WebError> {
+    // No explicit range: the caller runs the whole-document truncation path
+    // (`cap_output`), which preserves the truncation notice and section
+    // outline instead of an arbitrary first-pages slice.
+    let Some(page_range) = page_range else {
+        return Ok((text.to_string(), false));
+    };
     let pages = split_pages(text);
     if pages.len() <= 1 {
         return Ok((text.to_string(), false));
     }
     let n = pages.len();
-    let (start, end) = match parse_page_range(page_range, n) {
+    let (start, end) = match parse_page_range(Some(page_range), n) {
         Some(range) => range,
         None => {
             return Err(WebError::InvalidPageRange {
                 reason: format!(
-                    "invalid page range '{:?}' for a {n}-page document",
-                    page_range.unwrap_or("")
+                    "invalid page range '{page_range:?}' for a {n}-page document"
                 ),
             });
         }
@@ -2615,32 +2625,54 @@ pub(crate) mod tests {
         );
     }
 
-    /// A multi-page document with no explicit range returns the first pages
-    /// (the `parse_page_range` default) behind a `[Pages X-Y of N]` header.
+    /// A multi-page document with no explicit range is capped whole (not
+    /// paginated): no `[Pages …]` header, and documents over the output cap
+    /// carry the truncation notice / section outline.
     #[tokio::test]
-    async fn page_range_defaults_to_first_pages_with_header() {
+    async fn page_range_none_caps_whole_document_without_pagination_header() {
         let base = start(router()).await;
         let c = WebClient::new().allow_loopback_for_tests();
         let r = c
             .fetch_docs(&format!("{base}/fetch/big"), None)
             .await
             .unwrap();
-        let header = r.markdown.lines().next().unwrap_or("");
         assert!(
-            header.starts_with("[Pages 1-3 of "),
-            "expected first-pages header, got: {header}"
+            !r.markdown.contains("[Pages "),
+            "no explicit range must not paginate, got: {}",
+            &r.markdown[..r.markdown.len().min(200)]
         );
-        let total: usize = header
-            .trim_start_matches("[Pages 1-3 of ")
-            .trim_end_matches(']')
-            .parse()
-            .expect("header must end in the page count");
-        assert!(total >= 2, "fixture must span several pages, got {total}");
-        // The selected slice stays within the output cap.
         assert!(
             r.markdown.len() <= MAX_OUTPUT_BYTES,
-            "page slice must fit the cap, got {}",
+            "capped output must fit the cap, got {}",
             r.markdown.len()
+        );
+
+        // A document exceeding the cap must carry the truncation notice and a
+        // structural section outline for discoverability.
+        let mut html = String::from("<html><body><h1>Guide</h1>");
+        for i in 1..=50 {
+            html.push_str(&format!(
+                "<h2>Chapter {i}</h2><p>{}</p>",
+                "detailed specification content lorem ipsum dolor sit amet. ".repeat(30)
+            ));
+        }
+        html.push_str("</body></html>");
+        let html_str = html.clone();
+        let app = Router::new().route("/fetch/guide", get(move || { let html = html_str.clone(); async move { html_body(&html) } }));
+        let base = start(app).await;
+        let r = c
+            .fetch_docs(&format!("{base}/fetch/guide"), None)
+            .await
+            .unwrap();
+        assert!(
+            r.markdown.contains("[Content truncated"),
+            "large docs must report truncation, got: {}",
+            &r.markdown[r.markdown.len().saturating_sub(400)..]
+        );
+        assert!(
+            r.markdown.contains("## Document Outline"),
+            "large docs must carry a section outline, got: {}",
+            &r.markdown[r.markdown.len().saturating_sub(600)..]
         );
     }
 

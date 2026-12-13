@@ -687,7 +687,7 @@ pub fn load_with(get_env: impl Fn(&str) -> Option<String>) -> Result<LoadedConfi
     // the generic env vars keep highest priority via the generic fields (see
     // `Config::effective_launch_command`).
     let per_os = |get: fn(&FileConfig) -> Option<String>| -> (Option<String>, Source) {
-        match (file.and_then(&get), auto.and_then(&get)) {
+        match (file.and_then(get), auto.and_then(get)) {
             (Some(v), _) => (Some(v), Source::File),
             (None, Some(v)) => (Some(v), Source::Auto),
             (None, None) => (None, Source::Default),
