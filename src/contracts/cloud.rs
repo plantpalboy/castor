@@ -173,7 +173,10 @@ Schema enum TaskActionKind):
 - status (task_id required): live status line for queued/executing tasks
   (surfaces turn number, token metrics, and the last tool from the session
   ledger), plus terminal results, reasons, and wait commands.
-- list: every task record (ID | Status | Session | Created).
+- list: all active (queued/executing) tasks plus the 10 newest terminal
+  tasks (one compact line each: Status | ID | Created); optional
+  `limit` (1..=100) widens the terminal window, and a footer names how
+  many older terminal tasks remain hidden.
 - stats: operational telemetry rollup (token totals, task status counts,
   tool-call totals, decode/prefill TPS from the current engine cohort,
   estimated cost saved).

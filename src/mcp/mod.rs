@@ -71,6 +71,9 @@ pub struct TaskParams {
     /// Action to perform (status, cancel, cancel_all, list, kill, stats).
     #[schemars(with = "TaskActionKind")]
     pub action: String,
+    /// Number of terminal (finished) tasks `list` shows, newest first (default 10, clamped to 1..=100).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
 }
 
 /// Input schema for the `server` tool.
@@ -145,6 +148,16 @@ pub fn clamp_timeout_ms(ms: u64) -> u64 {
     ms.clamp(TIMEOUT_MS_MIN, TIMEOUT_MS_MAX)
 }
 
+/// Bounds for the `list` action's terminal-task window.
+pub const TASK_LIST_LIMIT_MIN: usize = 1;
+pub const TASK_LIST_LIMIT_DEFAULT: usize = 10;
+pub const TASK_LIST_LIMIT_MAX: usize = 100;
+
+/// Clamp a `list` `limit` into [`TASK_LIST_LIMIT_MIN`, [`TASK_LIST_LIMIT_MAX`]].
+pub fn clamp_task_list_limit(limit: usize) -> usize {
+    limit.clamp(TASK_LIST_LIMIT_MIN, TASK_LIST_LIMIT_MAX)
+}
+
 /// Monotonic/atomic counter folded into auto-generated default session ids so
 /// two dispatches within the same millisecond cannot collide on
 /// `castor_session_{ms}`.
@@ -177,6 +190,59 @@ pub fn validate_cwd_dir(cwd: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Render the `list` action's response: every active (queued/executing)
+/// task plus the `limit` newest terminal tasks, newest first, one compact
+/// line per task, and a footer when older terminal tasks are hidden. A task
+/// list can grow without bound; this bounds the response while keeping
+/// every task that still needs attention visible.
+fn format_task_list(
+    tasks: &[crate::task::registry::TaskRecord],
+    limit: usize,
+) -> String {
+    use crate::task::registry::TaskStatus;
+    if tasks.is_empty() {
+        return "No tasks found.".to_string();
+    }
+    // Newest first: terminal recency comes from the terminal transition,
+    // falling back to creation time.
+    let recency = |t: &crate::task::registry::TaskRecord| t.ended_at.unwrap_or(t.created_at);
+    let mut active: Vec<_> = tasks
+        .iter()
+        .filter(|t| matches!(t.status, TaskStatus::Queued | TaskStatus::Executing))
+        .collect();
+    active.sort_by_key(|t| std::cmp::Reverse(recency(t)));
+    let mut terminal: Vec<_> = tasks
+        .iter()
+        .filter(|t| !matches!(t.status, TaskStatus::Queued | TaskStatus::Executing))
+        .collect();
+    terminal.sort_by_key(|t| std::cmp::Reverse(recency(t)));
+
+    let mut out = String::from("Status | ID | Created (UTC)\n---|---|---\n");
+    let push_row = |t: &crate::task::registry::TaskRecord, out: &mut String| {
+        out.push_str(&format!(
+            "{} | {} | {}\n",
+            t.status,
+            t.id,
+            crate::telemetry::iso_from_ms(t.created_at)
+        ));
+    };
+    for t in &active {
+        push_row(t, &mut out);
+    }
+    for t in terminal.iter().take(limit) {
+        push_row(t, &mut out);
+    }
+
+    if terminal.len() > limit {
+        out.push_str(&format!(
+            "(showing {} of {} terminal tasks; pass limit=K for more)\n",
+            limit,
+            terminal.len()
+        ));
+    }
+    out
 }
 
 fn now_epoch_ms() -> u64 {
@@ -568,17 +634,12 @@ impl CastorMcpServer {
         match params.action.as_str() {
             "list" => {
                 let tasks = registry.list().await;
-                if tasks.is_empty() {
-                    return CallToolResult::success(vec![ContentBlock::text("No tasks found.")]);
-                }
-                let mut out = String::from("ID | Status | Session | Created\n---|---|---|---\n");
-                for t in tasks {
-                    out.push_str(&format!(
-                        "`{}` | `{}` | `{}` | {}\n",
-                        t.id, t.status, t.session_id, t.created_at
-                    ));
-                }
-                CallToolResult::success(vec![ContentBlock::text(out)])
+                let limit = clamp_task_list_limit(
+                    params.limit.unwrap_or(TASK_LIST_LIMIT_DEFAULT),
+                );
+                CallToolResult::success(vec![ContentBlock::text(
+                    format_task_list(&tasks, limit),
+                )])
             }
             "cancel_all" => {
                 let _ = gate.reap_slots();
@@ -1318,6 +1379,98 @@ mod tests {
         assert_eq!(clamp_timeout_ms(3_600_000), 3_600_000);
         assert_eq!(clamp_timeout_ms(3_600_001), TIMEOUT_MS_MAX);
         assert_eq!(clamp_timeout_ms(u64::MAX), TIMEOUT_MS_MAX);
+    }
+
+    #[test]
+    fn task_list_limit_clamps_into_safe_bounds() {
+        assert_eq!(clamp_task_list_limit(0), TASK_LIST_LIMIT_MIN);
+        assert_eq!(clamp_task_list_limit(1), 1);
+        assert_eq!(clamp_task_list_limit(50), 50);
+        assert_eq!(clamp_task_list_limit(100), 100);
+        assert_eq!(clamp_task_list_limit(101), TASK_LIST_LIMIT_MAX);
+        assert_eq!(clamp_task_list_limit(usize::MAX), TASK_LIST_LIMIT_MAX);
+    }
+
+    fn seed_list_record(id: &str, status: crate::task::registry::TaskStatus, created_at: u64) -> crate::task::registry::TaskRecord {
+        crate::task::registry::TaskRecord {
+            id: id.into(),
+            status,
+            reason: None,
+            output: None,
+            prompt: "p".into(),
+            cwd: "/tmp".into(),
+            session_id: format!("sess_{id}"),
+            pid: None,
+            pid_scope: None,
+            heartbeat: 0,
+            created_at,
+            started_at: None,
+            ended_at: None,
+        }
+    }
+
+    /// True when the rendered table carries a row for `id` (the id appears
+    /// in the ID column, delimited by spaces — a substring match would also
+    /// hit longer ids like `term_29` inside `term_2`).
+    fn has_row(out: &str, id: &str) -> bool {
+        out.lines().any(|line| line.split(" | ").nth(1) == Some(id))
+    }
+
+    /// `list` bounds its response: every active task plus the `limit`
+    /// newest terminal tasks, an accurate footer when older terminal tasks
+    /// are hidden, and an explicit `limit` honored within the clamp bounds.
+    #[test]
+    fn task_list_bounds_terminal_window_and_reports_footer() {
+        use crate::task::registry::TaskStatus;
+        // 2 active + 30 terminal records, created in ascending order so the
+        // newest terminal task is `term_29`.
+        let mut tasks: Vec<_> = vec![
+            seed_list_record("act_queued", TaskStatus::Queued, 1_000),
+            seed_list_record("act_exec", TaskStatus::Executing, 1_001),
+        ];
+        tasks.extend((0..30).map(|i| {
+            seed_list_record(
+                &format!("term_{i}"),
+                if i % 2 == 0 { TaskStatus::Completed } else { TaskStatus::Failed },
+                2_000 + i as u64,
+            )
+        }));
+
+        // Default window: both active tasks + the 10 newest terminal tasks.
+        let out = format_task_list(&tasks, TASK_LIST_LIMIT_DEFAULT);
+        let rows: Vec<&str> = out.lines().skip(2).take(12).collect();
+        assert_eq!(rows.len(), 12, "expected 12 task rows, got: {out}");
+        assert!(has_row(&out, "act_queued") && has_row(&out, "act_exec"), "both active tasks lead the table: {out}");
+        assert!(has_row(&out, "term_29") && has_row(&out, "term_20"), "the 10 newest terminal tasks must show: {out}");
+        assert!(!has_row(&out, "term_19"), "older terminal tasks must be cut: {out}");
+        assert!(
+            out.contains("(showing 10 of 30 terminal tasks; pass limit=K for more)"),
+            "footer must report the hidden window: {out}"
+        );
+
+        // Explicit limit: respected within the bounds.
+        let out = format_task_list(&tasks, 25);
+        assert!(has_row(&out, "term_5") && has_row(&out, "term_29"), "limit=25 must show the 25 newest: {out}");
+        assert!(!has_row(&out, "term_4"), "limit=25 must cut term_4: {out}");
+        assert!(out.contains("(showing 25 of 30 terminal tasks; pass limit=K for more)"), "footer tracks the explicit limit: {out}");
+
+        // A limit at or above the terminal count: every row, no footer.
+        let out = format_task_list(&tasks, 30);
+        assert!(has_row(&out, "term_0"), "limit=30 must reach the oldest terminal task: {out}");
+        assert!(!out.contains("pass limit=K"), "no footer when nothing is hidden: {out}");
+
+        // Clamp bounds on the window parameter itself.
+        assert_eq!(clamp_task_list_limit(0), 1);
+        assert_eq!(clamp_task_list_limit(usize::MAX), 100);
+        let out = format_task_list(&tasks, clamp_task_list_limit(0));
+        assert!(out.contains("(showing 1 of 30 terminal tasks; pass limit=K for more)"), "limit=0 clamps up to 1: {out}");
+        assert!(!has_row(&out, "term_28"), "the clamped window shows only the newest terminal task: {out}");
+
+        // Degenerate surfaces: empty registry and an all-active registry.
+        assert_eq!(format_task_list(&[], TASK_LIST_LIMIT_DEFAULT), "No tasks found.");
+        let active_only = vec![seed_list_record("a", TaskStatus::Queued, 5)];
+        let out = format_task_list(&active_only, TASK_LIST_LIMIT_DEFAULT);
+        assert!(out.contains("a") && !out.contains("terminal tasks"), "active-only table carries no footer: {out}");
     }
 
     #[test]
