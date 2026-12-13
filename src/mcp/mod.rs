@@ -20,6 +20,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::runner::events;
 use crate::state::StateDir;
 use crate::task::semaphore::TaskGate;
 
@@ -975,6 +976,30 @@ fn status_text(
     }
 }
 
+/// The last `tail_bytes` of a ledger's decoded bytes: the compressed form
+/// streams through `zstd::Decoder` (decompressing is inherently sequential,
+/// so the tail window is decoded whole), the plain form seeks straight to
+/// the tail.
+fn ledger_tail(path: &std::path::Path, tail_bytes: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let compressed = path.extension().and_then(|e| e.to_str()) == Some("zst");
+    if compressed {
+        let file = std::fs::File::open(path).ok()?;
+        let mut decoder = zstd::Decoder::new(file).ok()?;
+        let mut buf = Vec::new();
+        decoder.read_to_end(&mut buf).ok()?;
+        let start = buf.len().saturating_sub(tail_bytes as usize);
+        Some(buf[start..].to_vec())
+    } else {
+        use std::io::{Seek, SeekFrom};
+        let mut file = std::fs::File::open(path).ok()?;
+        let _ = file.seek(SeekFrom::End(-(tail_bytes as i64)));
+        let mut buf = Vec::with_capacity(tail_bytes as usize);
+        file.read_to_end(&mut buf).ok()?;
+        Some(buf)
+    }
+}
+
 pub fn format_live_turn_status(
     state: &StateDir,
     rec: &crate::task::registry::TaskRecord,
@@ -983,36 +1008,30 @@ pub fn format_live_turn_status(
     let start_ms = rec.started_at.unwrap_or(rec.created_at);
     let elapsed_s = now_ms.saturating_sub(start_ms) / 1000;
 
-    let path = state.sessions().join(&rec.session_id).join("events.jsonl");
-    // For huge session ledgers, read only the last 64 KiB so polling `status`
-    // is O(1) with respect to total file size: the most recent `dispatch` and
-    // `tool_result` events (which is all a live status line needs) always live
-    // near the tail of an append-only JSONL file.
+    let dir = state.sessions().join(&rec.session_id);
+    let path = events::session_ledger_path(&dir)?;
+    // For huge session ledgers, read only the last 64 KiB of the decoded
+    // stream so polling `status` is O(1) with respect to total file size: the
+    // most recent `dispatch` and `tool_result` events (which is all a live
+    // status line needs) always live near the tail of an append-only JSONL
+    // ledger, plain or compressed.
     const TAIL_BYTES: u64 = 64 * 1024;
-    let mut raw = String::new();
-    let file_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    if file_len > TAIL_BYTES {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut f = match std::fs::File::open(&path) {
-            Ok(f) => f,
-            Err(_) => return None,
-        };
-        let _ = f.seek(SeekFrom::End(-(TAIL_BYTES as i64)));
-        let mut buf = Vec::with_capacity(TAIL_BYTES as usize);
-        if f.read_to_end(&mut buf).is_ok() {
-            raw = String::from_utf8_lossy(&buf).into_owned();
+    let raw = match std::fs::metadata(&path) {
+        Ok(meta) if meta.len() > TAIL_BYTES => {
+            let tail = ledger_tail(&path, TAIL_BYTES)?;
+            let mut text = String::from_utf8_lossy(&tail).into_owned();
+            // Discard the (possibly partial) first line: the read started
+            // mid-stream, and a truncated line would fail JSON parse anyway.
+            // Dropping it up to the first '\n' keeps the remaining lines whole.
+            match text.find('\n') {
+                Some(pos) => text = text[pos + 1..].to_string(),
+                None => text.clear(), // the whole tail was a single partial line
+            }
+            text
         }
-        // Discard the (possibly partial) first line: our seek landed mid-line,
-        // and a truncated line would fail JSON parse anyway. Dropping it up to
-        // the first '\n' keeps the remaining lines whole.
-        if let Some(pos) = raw.find('\n') {
-            raw = raw[pos + 1..].to_string();
-        } else {
-            raw.clear(); // the whole tail was a single partial line
-        }
-    } else {
-        raw = std::fs::read_to_string(&path).ok()?;
-    }
+        Ok(_) => events::read_session_ledger(&dir)?,
+        Err(_) => return None,
+    };
 
     let mut turn: Option<u64> = None;
     let mut prompt_tokens: Option<u64> = None;
@@ -1809,6 +1828,123 @@ mod tests {
         assert!(line.contains("tok_per_s=55.5"), "{line}");
         assert!(line.contains("last_tool=bash"), "{line}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An archived (zstd-only) session still powers the live status line:
+    /// the tail reader decodes the compressed ledger transparently.
+    #[test]
+    fn format_live_turn_status_reads_archived_ledger() {
+        let dir = std::env::temp_dir().join(format!(
+            "castor_live_zst_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = StateDir::new(&dir);
+        let rec = crate::task::registry::TaskRecord {
+            id: "task_zst".into(),
+            status: crate::task::registry::TaskStatus::Executing,
+            reason: None,
+            output: None,
+            prompt: "p".into(),
+            cwd: "/tmp".into(),
+            session_id: "sess_zst".into(),
+            pid: None,
+            pid_scope: None,
+            heartbeat: 0,
+            created_at: crate::platform::now_epoch_ms(),
+            started_at: Some(crate::platform::now_epoch_ms()),
+            ended_at: None,
+        };
+        let sess = state.sessions().join("sess_zst");
+        std::fs::create_dir_all(&sess).unwrap();
+        let nl = 0x0Au8 as char;
+        let mut body = String::from(
+            "{\"type\":\"filler\",\"pad\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+        );
+        body.push(nl);
+        let filler = "{\"type\":\"filler\",\"pad\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}";
+        while body.len() < 70 * 1024 {
+            body.push_str(filler);
+            body.push(nl);
+        }
+        body.push_str(
+            "{\"type\":\"dispatch\",\"turn\":4,\"metrics\":{\"prompt_tokens\":777,\"cached_tokens\":0}}"
+        );
+        body.push(nl);
+        let mut enc = zstd::Encoder::new(Vec::new(), 3).unwrap();
+        use std::io::Write;
+        enc.write_all(body.as_bytes()).unwrap();
+        std::fs::write(sess.join("events.jsonl.zst"), enc.finish().unwrap()).unwrap();
+
+        let line = format_live_turn_status(&state, &rec).expect("compressed ledger must yield a status line");
+        assert!(line.contains("turn=4"), "{line}");
+        assert!(line.contains("prompt_tokens=777"), "{line}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The compressed tail path: a ledger whose compressed size exceeds the
+    /// 64 KiB window still decodes and resolves the latest dispatch metrics.
+    #[test]
+    fn format_live_turn_status_reads_large_archived_ledger() {
+        let dir = std::env::temp_dir().join(format!(
+            "castor_live_zst_tail_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = StateDir::new(&dir);
+        let rec = crate::task::registry::TaskRecord {
+            id: "task_zst_tail".into(),
+            status: crate::task::registry::TaskStatus::Executing,
+            reason: None,
+            output: None,
+            prompt: "p".into(),
+            cwd: "/tmp".into(),
+            session_id: "sess_zst_tail".into(),
+            pid: None,
+            pid_scope: None,
+            heartbeat: 0,
+            created_at: crate::platform::now_epoch_ms(),
+            started_at: Some(crate::platform::now_epoch_ms()),
+            ended_at: None,
+        };
+        let sess = state.sessions().join("sess_zst_tail");
+        std::fs::create_dir_all(&sess).unwrap();
+        // Randomly-padded JSONL filler keeps every line parseable while
+        // making the compressed form incompressible enough to exceed the
+        // 64 KiB tail window on disk.
+        let mut ledger = String::new();
+        let mut seed: u32 = 0x9e3779b9;
+        while ledger.len() < 400 * 1024 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ledger.push_str("{\"type\":\"filler\",\"pad\":\"");
+            for _ in 0..32 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                ledger.push(char::from(b'a' + (seed % 26) as u8));
+            }
+            ledger.push_str("}\n");
+        }
+        let dispatch = b"{\"type\":\"dispatch\",\"turn\":7,\"metrics\":{\"prompt_tokens\":31415,\"cached_tokens\":0}}\n";
+        ledger.push_str(std::str::from_utf8(dispatch).unwrap());
+        let mut enc = zstd::Encoder::new(Vec::new(), 3).unwrap();
+        use std::io::Write;
+        enc.write_all(ledger.as_bytes()).unwrap();
+        let compressed = enc.finish().unwrap();
+        assert!(compressed.len() > 64 * 1024, "fixture must exceed the tail window: {}", compressed.len());
+        std::fs::write(sess.join("events.jsonl.zst"), compressed).unwrap();
+
+        let line = format_live_turn_status(&state, &rec)
+            .expect("large compressed ledger must yield a status line");
+        assert!(line.contains("turn=7"), "{line}");
+        assert!(line.contains("prompt_tokens=31415"), "{line}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -84,6 +84,22 @@ pub enum Command {
         #[arg(long)]
         check: bool,
     },
+    /// Archive idle session ledgers as verified zstd blobs
+    /// (removing empty session dirs along the way)
+    Gc {
+        /// Archive ledgers idle for more than N days (default: config)
+        #[arg(long)]
+        days: Option<u32>,
+        /// zstd compression level 1..=22 (default: config)
+        #[arg(long)]
+        level: Option<i32>,
+        /// Report what would be archived without writing or deleting
+        #[arg(long)]
+        dry_run: bool,
+        /// Override the state dir root
+        #[arg(long)]
+        state_dir: Option<String>,
+    },
     /// View telemetry and operational statistics
     Stats {
         /// Print machine-readable JSON
@@ -648,6 +664,33 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(1);
             }
         },
+        Command::Gc {
+            days,
+            level,
+            dry_run,
+            state_dir,
+        } => {
+            let loaded = config::load().map_err(|e| format!("config: {e}"))?;
+            let state = match state_dir {
+                Some(dir) => state::StateDir::new(crate::platform::to_host_path(dir)),
+                None => state::StateDir::from_config(&loaded.config),
+            };
+            let days = days.unwrap_or(loaded.config.session_archive_after_days);
+            let level = level.unwrap_or(loaded.config.session_compression_level);
+            let report = crate::runner::events::archive_sessions(&state, days, level, dry_run)
+                .map_err(|e| format!("gc: {e}"))?;
+            if dry_run {
+                println!(
+                    "gc dry-run: would compress {} ledger(s), remove {} empty session dir(s)",
+                    report.compressed, report.removed_dirs
+                );
+            } else {
+                println!(
+                    "gc: compressed {} ledger(s), removed {} empty session dir(s), reclaimed {} bytes",
+                    report.compressed, report.removed_dirs, report.bytes_reclaimed
+                );
+            }
+        }
         Command::Stats {
             json,
             since,
@@ -767,9 +810,10 @@ mod tests {
 
     #[test]
     fn all_subcommands_parse() {
-        for name in ["mcp", "status", "server", "config", "install", "stats"] {
+        for name in ["mcp", "status", "server", "config", "install", "stats", "gc"] {
             let args: Vec<&str> = match name {
                 "server" => vec!["castor", "server", "status"],
+                "gc" => vec!["castor", "gc", "--days", "3", "--level", "12", "--dry-run"],
                 _ => vec!["castor", name],
             };
             let cli = Cli::parse_from(args);

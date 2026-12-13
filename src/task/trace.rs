@@ -4,8 +4,7 @@
 //! executions and session event streams. Embedded at compile-time via `include_str!`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{LazyLock, RwLock};
@@ -18,6 +17,7 @@ use axum::routing::get;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::runner::events;
 use crate::state::StateDir;
 
 /// Embedded single-file workbench frontend (compiled directly into the binary).
@@ -527,18 +527,9 @@ pub fn parse_task_trace(state: &StateDir, task_id: &str) -> Option<TaskTraceResp
         });
     };
 
-    let events_path = state.sessions().join(sess_id).join("events.jsonl");
-    if !events_path.is_file() {
-        return Some(TaskTraceResponse {
-            task: task_val,
-            session_id: Some(sess_id.clone()),
-            total_events: 0,
-            turns_count: 0,
-            turns: Vec::new(),
-        });
-    }
-
-    let Ok(file) = File::open(&events_path) else {
+    // The ledger reads transparently whether the session holds the plain
+    // `events.jsonl` or its verified `events.jsonl.zst` archival form.
+    let Some(raw) = events::read_session_ledger(&state.sessions().join(sess_id)) else {
         return Some(TaskTraceResponse {
             task: task_val,
             session_id: Some(sess_id.clone()),
@@ -548,12 +539,10 @@ pub fn parse_task_trace(state: &StateDir, task_id: &str) -> Option<TaskTraceResp
         });
     };
 
-    let reader = BufReader::new(file);
     let mut all_events = Vec::new();
     let mut has_matching_session_start = false;
 
-    for line_res in reader.lines() {
-        let Ok(line) = line_res else { continue };
+    for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -749,8 +738,10 @@ async fn poll_handler(
     if let Some(ref task) = target_task
         && let Some(ref sess_id) = task.session_id
     {
-        let ev_path = state.sessions().join(sess_id).join("events.jsonl");
-        if let Ok(meta) = ev_path.metadata() {
+        let ev_path = events::session_ledger_path(&state.sessions().join(sess_id));
+        if let Some(ev_path) = ev_path
+            && let Ok(meta) = ev_path.metadata()
+        {
             size = meta.len();
             if let Some(ev_mtime) = mtime_ms(&meta) {
                 mtime = mtime.max(ev_mtime);
@@ -2042,6 +2033,52 @@ mod tests {
         assert!(find_task_file(&state, "fresh_stem").is_some());
         // The record id differs from the stem, so id-based lookup must fail.
         assert!(find_task_file(&state, "fresh_id").is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An archived (zstd-only) session yields the exact same trace as its
+    /// plain form: same events, same turn grouping, same counts.
+    #[test]
+    fn test_parse_task_trace_reads_archived_ledger() {
+        let root = std::env::temp_dir().join(format!("castor_trace_zst_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = StateDir::new(&root);
+        std::fs::create_dir_all(state.tasks()).unwrap();
+
+        write_task(&state, "zst", "completed", None);
+        let sess = state.sessions().join("sess_zst");
+        std::fs::create_dir_all(&sess).unwrap();
+        let body = concat!(
+            r#"{"type": "session_start", "taskId": "zst"}"#,
+            "
+",
+            r#"{"type": "dispatch", "turn": 1, "timestamp": "2026-10-01T12:00:00.000Z"}"#,
+            "
+",
+            r#"{"type": "tool_result", "turn": 1, "name": "bash"}"#,
+            "
+",
+        );
+        std::fs::write(sess.join("events.jsonl"), body).unwrap();
+        let plain_trace = parse_task_trace(&state, "zst").expect("plain trace");
+
+        // Archive the ledger, then re-read: byte-identical projection.
+        std::fs::write(sess.join("events.jsonl.zst.tmp"), {
+            use std::io::Write;
+            let mut enc = zstd::Encoder::new(Vec::new(), 3).unwrap();
+            enc.write_all(body.as_bytes()).unwrap();
+            enc.finish().unwrap()
+        })
+        .unwrap();
+        std::fs::rename(sess.join("events.jsonl.zst.tmp"), sess.join("events.jsonl.zst")).unwrap();
+        std::fs::remove_file(sess.join("events.jsonl")).unwrap();
+
+        let zst_trace = parse_task_trace(&state, "zst").expect("archived trace");
+        assert_eq!(plain_trace.total_events, zst_trace.total_events);
+        assert_eq!(plain_trace.turns_count, zst_trace.turns_count);
+        assert_eq!(plain_trace.turns.len(), zst_trace.turns.len());
+        assert!(zst_trace.total_events > 0);
 
         let _ = std::fs::remove_dir_all(&root);
     }

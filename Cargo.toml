@@ -85,6 +85,10 @@ similar = "2.6"
 # recursion-depth fix. Default features disabled to keep the dep lightweight.
 lopdf = { version = "0.42", default-features = false }
 mimalloc = { version = "0.1", default-features = false }
+# zstd for `events.jsonl.zst` archival. Default features only: the binding
+# links the system zstd library, and dict-training/legacy-format extras stay
+# out. The level-19 archive path never touches the optional C build features.
+zstd = { version = "0.13", default-features = false, features = ["arrays"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Kernel-level filesystem confinement for the sandboxed shell child.

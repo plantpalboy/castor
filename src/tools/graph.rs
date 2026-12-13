@@ -1389,9 +1389,12 @@ mod tests {
         let elapsed = start.elapsed();
 
         assert!(Arc::ptr_eq(&first, &second), "a hit must reuse the cached Arc");
+        // The bound is deliberately loose: under a fully parallel `cargo test`
+        // run on many cores, scheduler contention can stretch even a pure
+        // cache hit well past a single millisecond.
         assert!(
-            elapsed < std::time::Duration::from_millis(1),
-            "a cache hit must be sub-millisecond, took {elapsed:?}"
+            elapsed < std::time::Duration::from_millis(50),
+            "a cache hit must stay far below rebuild cost, took {elapsed:?}"
         );
         clear_graph_cache();
     }

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::rollup::{CachedSession, SessionRollup, add_session_to_rollup};
 use super::{StatsOptions, V2_DECODE_P95_MIN_TOKENS, V2_ENGINE_CUTOFF};
+use crate::runner::events::{self, session_ledger_path};
 
 /// Per-UTC-day event aggregates for one session (the per-session half of a
 /// daily bucket; the session-level fields are merged in by `derive_stats`).
@@ -434,6 +435,15 @@ pub(super) fn get_file_meta(p: &Path) -> Option<(u64, u64)> {
     Some((size, mtime))
 }
 
+/// The ledger bytes that validate a cached projection: `(size, mtime)` of the
+/// ledger file actually on disk (plain or compressed). The projection cache
+/// keys on exactly this pair, so a session archived between two derivations
+/// can never serve a stale cached aggregate.
+pub(super) fn ledger_identity(dir: &Path) -> Option<(u64, u64)> {
+    let path = session_ledger_path(dir)?;
+    get_file_meta(&path)
+}
+
 pub(super) type SessionParseResult = (PathBuf, Option<(u64, u64)>, SessionAgg);
 
 pub(super) fn parse_chunk_of_sessions(paths: &[PathBuf]) -> Vec<SessionParseResult> {
@@ -442,9 +452,8 @@ pub(super) fn parse_chunk_of_sessions(paths: &[PathBuf]) -> Vec<SessionParseResu
         if !path.is_dir() {
             continue;
         }
-        let events_path = path.join("events.jsonl");
-        let meta = get_file_meta(&events_path);
-        let Ok(raw) = fs::read_to_string(&events_path) else {
+        let meta = ledger_identity(path);
+        let Some(raw) = events::read_session_ledger(path) else {
             continue;
         };
         if let Some(agg) = parse_session_events(&raw, None) {
@@ -494,11 +503,10 @@ pub(super) fn fold_session_with_window(
             (Some(f), _) if f >= cutoff => add_session_to_rollup(rollup, agg, opts),
             (Some(_), Some(l)) if l < cutoff => {}
             (Some(_), Some(_)) => {
-                let events_path = dir.join("events.jsonl");
-                if let Some(filtered) = fs::read_to_string(events_path)
-                    .ok()
-                    .and_then(|raw| parse_session_events(&raw, opts.since_ms))
-                {
+                let Some(raw) = events::read_session_ledger(dir) else {
+                    return;
+                };
+                if let Some(filtered) = parse_session_events(&raw, opts.since_ms) {
                     add_session_to_rollup(rollup, &filtered, opts);
                 }
             }
@@ -523,6 +531,10 @@ pub(super) fn process_session_dirs_and_update(
             .and_then(|n| n.to_str())
             .unwrap_or_default()
             .to_string();
+        // A session archived mid-walk keeps its identity on the on-disk
+        // (possibly compressed) ledger; re-reading it before caching prevents
+        // a later run from serving the stale plain-ledger projection.
+        let meta = meta.or_else(|| ledger_identity(&dir));
         cache_session_projection(&name, meta, &agg, cache_sessions, cache_dirty);
         fold_session_with_window(&dir, &agg, opts, &mut rollup);
     }

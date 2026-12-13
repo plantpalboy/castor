@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::derive::{
-    FastTask, SessionAgg, get_file_meta, parse_chunk_of_sessions,
+    FastTask, SessionAgg, get_file_meta, ledger_identity, parse_chunk_of_sessions,
     process_session_dirs_and_update, read_dir_or_empty, utc_day,
 };
 use super::*;
@@ -270,11 +270,13 @@ pub(super) fn load_session_rollups_cached(
             .unwrap_or_default();
         if let Some(cached) = cache_sessions.get(name) {
             // A cached projection is reusable only when the ledger bytes are
-            // unchanged. Terminal sessions are re-validated like any other:
+            // unchanged. The identity covers whichever ledger representation
+            // is on disk (plain or compressed), so a session archived
+            // between derivations re-parses instead of serving a stale
+            // projection. Terminal sessions are re-validated like any other:
             // resumed dispatches append after `final`, and a `final` event is
             // not proof that the file will never grow again.
-            let events_path = path.join("events.jsonl");
-            if get_file_meta(&events_path) == Some((cached.file_size, cached.mtime_ms)) {
+            if ledger_identity(path) == Some((cached.file_size, cached.mtime_ms)) {
                 if let Some(cutoff) = opts.since_ms {
                     match (cached.agg.first_ms, cached.agg.last_ms) {
                         (Some(f), _) if f >= cutoff => {
@@ -1677,6 +1679,53 @@ mod tests {
         // 110k prompt @ $2/M + 55k completion @ $10/M = 0.22 + 0.55 = 0.77
         assert!((s.estimated_cost_saved_usd - 0.77).abs() < 1e-9);
         assert_eq!(s.benchmark_model, BENCHMARK_MODEL);
+
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    /// Archiving a session's ledger must not move a single derived number:
+    /// the stats projection is identical before and after compression (cold
+    /// and cached paths alike).
+    #[test]
+    fn stats_are_identical_before_and_after_archival() {
+        let (state, _guard) = tmp_state();
+        write(
+            &state.join("sessions/sa/events.jsonl"),
+            concat!(
+                "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-09-05T03:58:07.228Z\",\"metrics\":{\"prompt_tokens\":60000,\"completion_tokens\":20000}}
+",
+                "{\"type\":\"tool_result\",\"turn\":1,\"name\":\"bash\",\"is_error\":false,\"timestamp\":\"2026-09-05T03:58:07.500Z\"}
+",
+                "{\"type\":\"final\",\"status\":\"completed\",\"duration_ms\":1000,\"timestamp\":\"2026-09-05T03:58:09.000Z\"}
+"
+            ),
+        );
+        let before = derive_stats(&state, &Default::default());
+
+        crate::runner::events::archive_sessions(&crate::state::StateDir::new(&state), 0, 3, false)
+            .unwrap();
+        assert!(state.join("sessions/sa/events.jsonl.zst").is_file());
+
+        let after = derive_stats(&state, &Default::default());
+        let mut a = before;
+        let mut b = after.clone();
+        a.last_updated.clear();
+        b.last_updated.clear();
+        assert_eq!(a, b, "archival must not move any derived stat");
+
+        // The cold derivation (cache disabled) agrees too.
+        let cold = derive_stats(
+            &state,
+            &StatsOptions {
+                no_cache: true,
+                ..Default::default()
+            },
+        );
+        let mut c = cold;
+        let mut d = after;
+        c.last_updated.clear();
+        d.last_updated.clear();
+        assert_eq!(c, d);
 
         let _ = fs::remove_dir_all(&state);
     }
