@@ -1085,7 +1085,7 @@ mod tests {
         }
 
         /// SHA-256 of the prompt UTF-8 bytes as lowercase hex (the `sha2`
-        /// dev-dependency; the anchor pins were computed with this digest).
+        /// dependency; the anchor pins were computed with this digest).
         fn sha256_hex(prompt: &str) -> String {
             use sha2::{Digest, Sha256};
             let digest = Sha256::digest(prompt.as_bytes());

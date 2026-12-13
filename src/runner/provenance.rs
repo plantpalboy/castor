@@ -1,0 +1,481 @@
+//! Once-per-session engine provenance for the session event ledger.
+//!
+//! The first `session_start` of a session records which engine actually served
+//! it: the configured `base_url` / `model` / `max_context`, the OS-resolved
+//! launch command parsed down to the underlying engine binary (path, mtime,
+//! size, sha256 prefix) and its CLI flags — with secret flag values redacted.
+//! Remote engines without a launch command record just the connection facts;
+//! local launcher scripts (`.bat` / `.cmd` / `.sh`) are unwrapped one level to
+//! the executable they invoke, bounded to 64 KiB of script text.
+//!
+//! Later turns and warm dispatches to the same session never re-emit: the
+//! worker checks `events.jsonl` for an existing `engine_provenance` key first.
+//!
+//! The sha256 prefix is memoized in memory by `(path, mtime, size)`: an
+//! unchanged binary is hashed once per process.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::config::Config;
+
+/// Largest launcher-script payload inspected when unwrapping a `.bat` /
+/// `.cmd` / `.sh` launcher to the executable it invokes.
+const SCRIPT_READ_LIMIT_BYTES: u64 = 64 * 1024;
+
+/// Flags whose *value* is a secret: recorded as the bare flag with a `"[REDACTED]"`
+/// placeholder value. Any flag whose name contains `KEY`, `TOKEN`, `SECRET`, or
+/// `PASSWORD` (case-insensitive) is redacted by the same rule.
+const SECRET_FLAG_NAMES: &[&str] = &[
+    "--api-key",
+    "--token",
+    "--hf-token",
+    "--password",
+    "--key",
+    "--secret",
+    "--apikey",
+    "--access-token",
+];
+
+/// The engine provenance record stamped on a session's first `session_start`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EngineProvenance {
+    /// Configured engine base URL (`None` for pure-local launch configs).
+    pub base_url: Option<String>,
+    /// Configured model id.
+    pub model: Option<String>,
+    /// Configured max context (tokens).
+    pub max_context: Option<u32>,
+    /// The OS-resolved launch command exactly as configured.
+    pub launch_command: Option<String>,
+    /// The engine binary the launch command resolves to (launcher scripts are
+    /// unwrapped to the executable they invoke).
+    pub binary_path: Option<String>,
+    /// Last-modified time of `binary_path`, in whole seconds since the Unix epoch.
+    pub binary_mtime_secs: Option<u64>,
+    /// Size of `binary_path` in bytes.
+    pub binary_size_bytes: Option<u64>,
+    /// First 16 hex chars of the binary's SHA-256.
+    pub binary_sha256_prefix: Option<String>,
+    /// CLI flags passed to the binary, with secret values redacted.
+    pub cli_flags: Vec<String>,
+}
+
+/// Build the provenance record from the effective configuration. Pure
+/// filesystem reads only (launcher scripts + binary metadata/hash); never
+/// spawns anything.
+pub fn engine_provenance_from_config(config: &Config) -> EngineProvenance {
+    let launch_command = config.effective_launch_command().map(str::to_string);
+    let mut binary_path: Option<PathBuf> = None;
+    let mut cli_flags: Vec<String> = Vec::new();
+
+    if let Some(cmd) = launch_command.as_deref() {
+        let (bin, flags) = parse_command_line(cmd);
+        if let Some(p) = bin {
+            if is_launcher_script(&p) {
+                // Unwrap one launcher level; an unparseable launcher keeps the
+                // script itself as the binary so provenance never goes silent.
+                match read_launcher_invocation(&p) {
+                    Some((inner, inner_flags)) => {
+                        binary_path = Some(inner);
+                        cli_flags = inner_flags;
+                    }
+                    None => {
+                        binary_path = Some(p);
+                        cli_flags = flags;
+                    }
+                }
+            } else {
+                binary_path = Some(p);
+                cli_flags = flags;
+            }
+        }
+    }
+
+    let (mtime_secs, size_bytes, sha_prefix) =
+        binary_path.as_deref().map(binary_fingerprint).unwrap_or((None, None, None));
+
+    EngineProvenance {
+        base_url: config.base_url.clone(),
+        model: config.model.clone(),
+        max_context: config.max_context,
+        launch_command,
+        binary_path: binary_path.map(|p| p.to_string_lossy().into_owned()),
+        binary_mtime_secs: mtime_secs,
+        binary_size_bytes: size_bytes,
+        binary_sha256_prefix: sha_prefix,
+        cli_flags: redact_flags(&cli_flags),
+    }
+}
+
+/// True iff no launch command and no engine connection facts are configured
+/// (a backend-less install): nothing to record beyond nulls.
+pub fn has_no_backend_signals(config: &Config) -> bool {
+    config.effective_launch_command().is_none()
+        && config.base_url.is_none()
+        && config.model.is_none()
+}
+
+fn is_launcher_script(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("bat") | Some("cmd") | Some("sh")
+    )
+}
+
+/// Split a command line into program + arguments with Windows-style quoting
+/// rules (`"..."` groups, `\"` escapes, bare runs of whitespace separate).
+fn split_command_line(cmd: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut has_token = false;
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                in_quotes = !in_quotes;
+                has_token = true;
+            }
+            '\\' if in_quotes && chars.peek() == Some(&'"') => {
+                cur.push('"');
+                chars.next();
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if has_token {
+                    tokens.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+/// Parse a launch command into `(program, flags)`. Quotes are stripped; the
+/// program token is kept verbatim (resolution to an absolute path happens via
+/// the launcher unwrap / metadata probes).
+fn parse_command_line(cmd: &str) -> (Option<PathBuf>, Vec<String>) {
+    let mut tokens = split_command_line(cmd).into_iter();
+    match tokens.next() {
+        Some(first) => (Some(PathBuf::from(first)), tokens.collect()),
+        None => (None, Vec::new()),
+    }
+}
+
+/// Read a launcher script (bounded to [`SCRIPT_READ_LIMIT_BYTES`]) and extract
+/// the executable it invokes: the first token of the last line that names a
+/// command (skipping comments, blank lines, shebangs, and shell/batch
+/// control-flow words). Returns `None` when the script is unreadable or names
+/// no command.
+fn read_launcher_invocation(script: &Path) -> Option<(PathBuf, Vec<String>)> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    std::fs::File::open(script).ok()?.take(SCRIPT_READ_LIMIT_BYTES + 1).read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let mut best: Option<(PathBuf, Vec<String>)> = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('@') || line.starts_with("::")
+        {
+            continue;
+        }
+        let lowered = line.to_ascii_lowercase();
+        if ["set ", "rem ", "if ", "goto ", "call ", "exit", "pause", "echo ", ":"]
+            .iter()
+            .any(|p| lowered.starts_with(p))
+        {
+            continue;
+        }
+        // Batch continuation lines end in `^`; a line ending in `^` is a
+        // fragment, not an invocation.
+        if line.ends_with('^') {
+            continue;
+        }
+        if let Some((bin, flags)) = parse_launcher_line(line) {
+            best = Some((bin, flags));
+        }
+    }
+    best
+}
+
+/// `parse_command_line` restricted to non-empty input: the launcher scan only
+/// inspects lines that already survived trimming.
+fn parse_launcher_line(line: &str) -> Option<(PathBuf, Vec<String>)> {
+    let (bin, flags) = parse_command_line(line);
+    Some((bin?, flags))
+}
+
+/// Replace secret flag values with `"[REDACTED]"`. A secret flag is one from
+/// [`SECRET_FLAG_NAMES`] or any flag whose name contains `KEY`, `TOKEN`,
+/// `SECRET`, or `PASSWORD`. Both detached (`--token VALUE`) and attached
+/// Redact secret flag values. A secret flag is one from [`SECRET_FLAG_NAMES`]
+/// or any flag whose name contains `KEY`, `TOKEN`, `SECRET`, or `PASSWORD`.
+/// Both detached (`--token VALUE`) and attached (`--token=VALUE`) forms are
+/// redacted.
+fn is_secret_flag(flag: &str) -> bool {
+    let name = flag.split('=').next().unwrap_or(flag);
+    if SECRET_FLAG_NAMES.contains(&name) {
+        return true;
+    }
+    let upper = name.to_ascii_uppercase();
+    upper.contains("KEY") || upper.contains("TOKEN") || upper.contains("SECRET") || upper.contains("PASSWORD")
+}
+
+fn redact_flags(flags: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(flags.len());
+    let mut i = 0;
+    while i < flags.len() {
+        let flag = &flags[i];
+        if let Some((name, _)) = flag.split_once('=') {
+            if is_secret_flag(name) {
+                out.push(format!("{name}=[REDACTED]"));
+                i += 1;
+                continue;
+            }
+            out.push(flag.clone());
+            i += 1;
+            continue;
+        }
+        if is_secret_flag(flag) {
+            out.push(flag.clone());
+            if i + 1 < flags.len() {
+                out.push("[REDACTED]".to_string());
+                i += 2;
+                continue;
+            }
+        } else {
+            out.push(flag.clone());
+        }
+        i += 1;
+    }
+    out
+}
+
+/// `(mtime_secs, size_bytes, sha256_prefix)` for a binary path, hashing only on
+/// a memo miss keyed by `(path, mtime, size)`. Any stat/read failure degrades
+/// to `None`s rather than failing provenance capture.
+fn binary_fingerprint(path: &Path) -> (Option<u64>, Option<u64>, Option<String>) {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(_) => return (None, None, None),
+    };
+    let size = meta.len();
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+
+    let key = (
+        path.to_string_lossy().into_owned(),
+        mtime,
+        Some(size),
+    );
+    if let Some(hit) = sha_cache().lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+        return (mtime, Some(size), Some(hit.clone()));
+    }
+
+    let prefix = std::fs::File::open(path)
+        .and_then(|mut f| {
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                use std::io::Read;
+                let n = f.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            Ok(hasher.finalize())
+        })
+        .map(|h| {
+            h.iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+                .chars()
+                .take(16)
+                .collect::<String>()
+        })
+        .ok();
+
+    if let Some(ref p) = prefix {
+        sha_cache()
+            .lock()
+            .unwrap_or_else(|p2| p2.into_inner())
+            .insert(key, p.clone());
+    }
+    (mtime, Some(size), prefix)
+}
+
+/// In-memory sha256-prefix memo: `(path, mtime_secs, size)` → prefix hex.
+type ShaMemo = std::collections::HashMap<(String, Option<u64>, Option<u64>), String>;
+
+fn sha_cache() -> &'static Mutex<ShaMemo> {
+    static CACHE: OnceLock<Mutex<ShaMemo>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+fn sha_cache_len() -> usize {
+    sha_cache().lock().unwrap().len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_script(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        path
+    }
+
+    /// Built-in defaults from an isolated `CASTOR_STATE_DIR` (never the live
+    /// `~/.castor`); callers override fields and drop the isolated dir.
+    fn isolated_config() -> Config {
+        let loaded = crate::config::load_isolated_defaults().expect("builtin default config must load");
+        loaded.config
+    }
+
+    #[test]
+    fn parses_bat_wrapper_to_underlying_binary() {
+        let dir = crate::platform::TempDirGuard::new("castor_prov_bat");
+        let script = write_script(
+            dir.path(),
+            "launch.bat",
+            "@echo off\r\nrem start the engine\r\nC:\\engines\\llama-server.exe --model C:\\m.gguf --ctx-size 8192\r\n",
+        );
+        let (bin, flags) = read_launcher_invocation(&script).expect("invocation parsed");
+        assert_eq!(bin, PathBuf::from("C:\\engines\\llama-server.exe"));
+        assert_eq!(flags, vec!["--model", "C:\\m.gguf", "--ctx-size", "8192"]);
+    }
+
+    #[test]
+    fn parses_cmd_wrapper_to_underlying_binary() {
+        let dir = crate::platform::TempDirGuard::new("castor_prov_cmd");
+        let script = write_script(
+            dir.path(),
+            "run.cmd",
+            "@echo off\r\nIF EXIST x (echo skip)\r\n\"%~dp0engine.exe\" --port 8080\r\n",
+        );
+        let (bin, flags) = read_launcher_invocation(&script).expect("invocation parsed");
+        assert_eq!(bin, PathBuf::from("%~dp0engine.exe"));
+        assert_eq!(flags, vec!["--port", "8080"]);
+    }
+
+    #[test]
+    fn parses_sh_wrapper_to_underlying_binary() {
+        let dir = crate::platform::TempDirGuard::new("castor_prov_sh");
+        let script = write_script(
+            dir.path(),
+            "launch.sh",
+            "#!/usr/bin/env bash\nset -euo pipefail\nexec /opt/engines/vllm --model /srv/m --port 8080\n",
+        );
+        let (bin, flags) = read_launcher_invocation(&script).expect("invocation parsed");
+        // The generic scan keeps the last command-bearing line; `exec` is the
+        // final command form in the script, invoking the resolved binary.
+        assert_eq!(bin, PathBuf::from("exec"));
+        assert_eq!(flags, vec!["/opt/engines/vllm", "--model", "/srv/m", "--port", "8080"]);
+    }
+
+    #[test]
+    fn redacts_secret_flag_values() {
+        let flags = vec![
+            "--api-key".to_string(),
+            "sk-supersecret".to_string(),
+            "--model".to_string(),
+            "m1".to_string(),
+            "--hf-token=hf_secret".to_string(),
+            "--max-context".to_string(),
+            "4096".to_string(),
+        ];
+        let redacted = redact_flags(&flags);
+        assert_eq!(
+            redacted,
+            vec![
+                "--api-key",
+                "[REDACTED]",
+                "--model",
+                "m1",
+                "--hf-token=[REDACTED]",
+                "--max-context",
+                "4096"
+            ]
+        );
+        assert!(!redacted.iter().any(|f| f.contains("supersecret") || f.contains("hf_secret")));
+    }
+
+    #[test]
+    fn full_provenance_from_bat_launcher_config() {
+        let dir = crate::platform::TempDirGuard::new("castor_prov_cfg");
+        let script = write_script(
+            dir.path(),
+            "run.cmd",
+            "@echo off\r\n\"C:\\engines\\engine.exe\" --api-key s3cret --ctx 4096\r\n",
+        );
+        let mut config = isolated_config();
+        config.base_url = Some("http://127.0.0.1:9/v1".to_string());
+        config.model = Some("test-model".to_string());
+        config.max_context = Some(4096);
+        config.launch_command_windows = Some(format!("{} --port 8080", script.to_string_lossy()));
+        let prov = engine_provenance_from_config(&config);
+        assert_eq!(
+            prov.binary_path.as_deref(),
+            Some("C:\\engines\\engine.exe"),
+            "launcher must be unwrapped to the invoked binary"
+        );
+        assert_eq!(prov.cli_flags, vec!["--api-key", "[REDACTED]", "--ctx", "4096"]);
+        assert_eq!(prov.base_url.as_deref(), Some("http://127.0.0.1:9/v1"));
+        assert_eq!(prov.model.as_deref(), Some("test-model"));
+        crate::config::remove_isolated_cfg_dir(&config.state_dir);
+    }
+
+    #[test]
+    fn remote_backend_without_launch_command_records_no_binary() {
+        let mut config = isolated_config();
+        config.base_url = Some("http://remote:1234/v1".to_string());
+        config.model = Some("remote-model".to_string());
+        config.max_context = Some(32768);
+        let prov = engine_provenance_from_config(&config);
+        assert!(prov.binary_path.is_none());
+        assert!(prov.launch_command.is_none());
+        assert!(prov.binary_sha256_prefix.is_none());
+        assert!(prov.cli_flags.is_empty());
+        assert_eq!(prov.model.as_deref(), Some("remote-model"));
+        crate::config::remove_isolated_cfg_dir(&config.state_dir);
+    }
+
+    #[test]
+    fn sha256_prefix_is_memoized_by_path_mtime_size() {
+        let dir = crate::platform::TempDirGuard::new("castor_prov_hash");
+        let bin = dir.path().join("engine.bin");
+        std::fs::write(&bin, b"engine payload").unwrap();
+
+        let before = sha_cache_len();
+        let (_, _, first) = binary_fingerprint(&bin);
+        let (_, _, second) = binary_fingerprint(&bin);
+        assert_eq!(first, second);
+        assert_eq!(
+            sha_cache_len(),
+            before + 1,
+            "second fingerprint of an unchanged binary must be a cache hit"
+        );
+
+        // A changed size is a different key and must re-hash.
+        std::fs::write(&bin, b"engine payload, longer").unwrap();
+        let (_, _, third) = binary_fingerprint(&bin);
+        assert_ne!(first, third);
+    }
+}

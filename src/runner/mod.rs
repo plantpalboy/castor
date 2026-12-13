@@ -10,11 +10,13 @@
 //! - [`skeleton`] — tool output spilling and deterministic workspace skeleton generation.
 //! - [`loop_detector`] — action-hash sliding window loop breaker.
 //! - [`events`] — session JSONL event logging.
+//! - [`provenance`] — once-per-session engine provenance for the event ledger.
 
 pub mod context;
 pub mod events;
 pub mod loop_detector;
 pub mod messages;
+pub mod provenance;
 pub mod salvage;
 pub mod session;
 pub mod skeleton;

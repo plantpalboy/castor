@@ -594,9 +594,7 @@ pub async fn run_job_with_engine(
     //    created before the DGI gate (step 1), so the ledger order is
     //    session_start → dgi → dispatch/tool_result → final.
     let (base_commit, git_dirty) = probe_git_provenance(&workspace_root).await;
-    // The effective tier is recorded on session_start (null when unset) so
-    // the session ledger is self-explanatory: null = "server default applied".
-    let _ = logger.append(json!({
+    let mut session_start = json!({
         "type": "session_start",
         "sessionId": spec.session_id,
         "taskId": spec.task_id,
@@ -605,7 +603,20 @@ pub async fn run_job_with_engine(
         "reasoning_effort": spec.reasoning_effort,
         "base_commit": base_commit,
         "git_dirty": git_dirty,
-    }));
+    });
+    // Engine provenance is stamped exactly once per session: only when the
+    // ledger has no `engine_provenance` key yet, so warm dispatches to the
+    // same session never re-record (and never overwrite) the first record.
+    let ledger_has_provenance = logger
+        .read_all()
+        .iter()
+        .any(|e| e.get("engine_provenance").is_some());
+    if !ledger_has_provenance {
+        let provenance = runner::provenance::engine_provenance_from_config(config);
+        session_start["engine_provenance"] = serde_json::to_value(&provenance)
+            .unwrap_or(serde_json::Value::Null);
+    }
+    let _ = logger.append(session_start);
     if let Some(ref dgi) = dgi_telemetry {
         let _ = logger.append(json!({
             "type": "dgi",
@@ -1161,6 +1172,82 @@ mod tests {
             session_start["reasoning_effort"],
             serde_json::json!("xhigh"),
             "session_start must carry the tier string: {session_start}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn session_start_records_engine_provenance_once_per_session() {
+        let (state, dir, _guard) = tmp_state();
+        let registry = TaskRegistry::new(&state);
+        let task_id = registry
+            .create("provenance once", dir.to_str().unwrap(), "sess_prov_once")
+            .await
+            .unwrap();
+
+        let mut spec = JobSpec {
+            task_id: task_id.clone(),
+            prompt: "p".to_string(),
+            cwd: dir.to_string_lossy().to_string(),
+            session_id: "sess_prov_once".to_string(),
+            reasoning_effort: None,
+            extensions: None,
+            skills: None,
+            test_command: None,
+            timeout_ms: None,
+        };
+
+        let engine = ScriptedEngine {
+            responses: tokio::sync::Mutex::new(VecDeque::from(vec![finish_completion(
+                "ok",
+            )])),
+        };
+        let config = default_test_config(&dir);
+
+        run_job_with_engine(&spec, &state, &config, &engine).await.unwrap();
+        let logger = EventLogger::new(&state, "sess_prov_once");
+        let starts: Vec<_> = logger
+            .read_all()
+            .into_iter()
+            .filter(|e| e["type"] == "session_start")
+            .collect();
+        assert_eq!(starts.len(), 1);
+        let prov = &starts[0]["engine_provenance"];
+        assert!(
+            prov.is_object(),
+            "first session_start must carry engine_provenance: {starts:?}"
+        );
+        assert!(prov.get("base_url").is_some());
+        assert!(prov.get("cli_flags").is_some());
+
+        // Warm dispatch to the same session: `session_start` is emitted again
+        // (one per dispatch), but it must NOT carry `engine_provenance` —
+        // the ledger already recorded it on the first dispatch.
+        spec.prompt = "second turn".to_string();
+        let engine = ScriptedEngine {
+            responses: tokio::sync::Mutex::new(VecDeque::from(vec![finish_completion(
+                "ok",
+            )])),
+        };
+        run_job_with_engine(&spec, &state, &config, &engine).await.unwrap();
+        let events = logger.read_all();
+        let starts: Vec<_> = events
+            .iter()
+            .filter(|e| e["type"] == "session_start")
+            .collect();
+        assert_eq!(starts.len(), 2, "warm dispatch re-emits session_start");
+        assert!(
+            starts[1].get("engine_provenance").is_none(),
+            "warm dispatch session_start must not re-record engine_provenance: {starts:?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.get("engine_provenance").is_some())
+                .count(),
+            1,
+            "engine_provenance is recorded exactly once per session"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
