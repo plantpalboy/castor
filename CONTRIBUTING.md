@@ -6,7 +6,7 @@ clone to merged pull request.
 
 > > **Machine-readable contract:** the canonical LLM-facing contracts live in
 > the registry rendered by `castor contracts` (`src/contracts/`). This file
-> is the human workflow.-
+> is the human workflow.
 
 ## 1. Local Environment Setup
 
@@ -60,9 +60,9 @@ cargo fmt -- --check
 
 **Zero Engine Interruption Invariant:**
 By default, the `cargo test --all-features` gate runs **offline** and never
-interrupts, probes, or reboots a running serving engine. The live GPU tests
-(`tests/llama_cpp.rs`, `tests/bonsai_deep_eval.rs`) are `#[ignore]`-gated and
-additionally require the explicit `ALLOW_ENGINE_INTERRUPT=1` opt-in to execute.
+interrupts, probes, or reboots a running serving engine. The live engine tests
+(`tests/engine_protocol.rs`, `tests/live_count_tokens.rs`) are `#[ignore]`-gated
+and additionally require the explicit `ALLOW_ENGINE_INTERRUPT=1` opt-in to execute.
 
 ### Targeted Test Runs
 Run a specific module or test in isolation:
@@ -75,9 +75,6 @@ cargo test tools::ast::tests
 
 # Slot semaphore cross-process exclusion
 cargo test task::semaphore::tests
-
-# Stream proxy & SSE UTF-8 sanitizer
-cargo test proxy::sanitize::tests
 
 # Long-poll HTTP wait endpoint (:18021)
 cargo test task::wait::tests
@@ -104,9 +101,10 @@ Local Serving Engine (WSL2 / Linux, :18020)  ->  Serving Provider (Qwen3.8-27B d
 
 ### Module Layout
 
-Feature flags (`Cargo.toml`): `default = ["mcp"]`; `mcp`, `evals`,
-`evo` (= `evals`), `ast` (structural AST surgery), `paper` (OpenAlex
-`paper_lookup`), `full` (= `mcp` + `evo` + `evals` + `ast` + `paper`).
+Feature flags (`Cargo.toml`): `default = ["mcp", "ast"]`; `mcp` (stdio MCP
+server), `ast` (structural AST surgery via ast-grep), and
+`castor-test-support` (exposes `platform::TempDirGuard` and test-only HTTP
+hooks to integration tests).
 
 ```
 Cargo.toml               # Single root crate manifest (dual-target: lib + bin)
@@ -119,10 +117,18 @@ src/
   config.rs              # Configuration loader (env > config.json > defaults)
   platform.rs            # Cross-OS path translation and process tree management
   skills.rs              # agentskills.io SKILL.md indexer
-  telemetry.rs           # JSONL event ledger & derived statistics
-  pruner.rs              # State dir retention pruner
+  contracts/
+    mod.rs               # Contract registry root (rendered by `castor contracts`)
+    local.rs             # Local-audience contracts (canonical containment spec)
+    cloud.rs             # Cloud-audience contracts
+    render.rs            # Contract rendering for CLI output
+  telemetry/
+    mod.rs               # JSONL event ledger root
+    emit.rs              # Event emission
+    derive.rs            # Statistics derived from the ledger
+    rollup.rs            # Ledger rollup
   state/
-    mod.rs               # State dir layout, locks, and session persistence
+    mod.rs               # State dir layout, locks, wedge counters, session persistence
   mcp/
     mod.rs               # rmcp stdio transport, tool schemas, and server
     dgi.rs               # Decomposition Granularity Index (DGI) 1-forward pass logit probe
@@ -130,42 +136,47 @@ src/
   task/
     mod.rs               # Task management subsystem
     registry.rs          # Task lifecycle, disk mirror synchronization, and persistence
-    wait.rs              # Long-poll HTTP wait endpoint (:18021)
+    wait.rs              # Long-poll HTTP wait endpoint (:18021) + status server
+    trace.rs             # Trace visualizer web server (:18030)
     semaphore.rs         # File-backed cross-process slot semaphore
-  proxy/
-    mod.rs               # Stream proxy server (:18022)
-    sanitize.rs          # SSE UTF-8 reassembly, repetition detector, error frame translation
   engine/
     mod.rs               # Provider interface and HTTP client
     backend.rs           # Serving backend capability matrix (llama.cpp / vLLM / OpenAI)
     lifecycle.rs         # Engine boot, canary verification, and auto-heal
     provider.rs          # OpenAI / vLLM streaming chat client
-    supervisor.rs        # Engine supervisor (start/stop/status, auto-heal supervision)
-    detached.rs          # Detached engine process supervision
+    sanitize.rs          # Engine response sanitization
   runner/
     mod.rs               # Multi-turn autonomous agent loop
+    context.rs           # Prompt/context assembly
     events.rs            # Session event ledger writer and replayer
     loop_detector.rs     # Action-hash sliding window loop breaker
+    messages.rs          # Message shaping for the model loop
+    provenance.rs        # Tool-output provenance tracking
+    salvage.rs           # Best-effort recovery from failed turns
+    session.rs           # Session persistence
+    skeleton.rs          # Turn skeleton scaffolding
+    watchdog.rs          # Progress watchdog
   tools/
-    mod.rs               # Composite tool executor (lean 8-tool core + feature-gated ast/paper) implementing runner::ToolExecutor
-    fs.rs                # Filesystem tools (read, write, edit, list, search)
-    sandbox.rs           # Zero-trust path containment and workspace security policy
-    shell.rs             # Safe bash executor and command AST validator (git ops and Python run here)
-    ast.rs               # [feature: ast] Structural AST search and replace via native ast-grep
-    web.rs               # Web search (SearXNG -> Brave) and fetch (markdown conversion)
-    paper.rs             # [feature: paper] Academic paper lookup via OpenAlex (metadata, affiliations, OA PDFs)
+    mod.rs               # Composite tool executor implementing runner::ToolExecutor
+    codemode.rs          # Code-mode execution support
     extensions.rs        # MCP extension bridges (rmcp child processes)
-  evals/
-    mod.rs               # Eval harness root
-    fixture.rs           # Deterministic fixture engine for offline replay
-    replay.rs            # Session replay for Tier A offline evals
-    runner.rs            # Batch eval runner against task suites
-  evo/
-    mod.rs               # Offline evolutionary optimizer subsystem
-    lineage.rs           # DAG of scored commits and parent pointers
-    optimizer.rs         # Reflective batch evaluation against task suites
-    watchdog.rs          # Lineage stagnation and health detector
-evals/                   # Tier A offline replay, golden test tasks, and DGI benchmark datasets
+    fs.rs                # Filesystem tools (read, write, edit, list, search) + atomic writes
+    graph.rs             # Code-property-graph construction
+    web.rs               # Web search (SearXNG -> Brave) and fetch (markdown conversion)
+    sandbox/             # Zero-trust path containment and workspace security policy
+      mod.rs
+      path.rs
+      binary.rs
+      tests.rs
+    shell/               # Safe bash executor and command AST validator
+      mod.rs
+      process.rs
+      jobs.rs
+      readonly.rs
+      scanner.rs
+      tests.rs
+    ast.rs               # [feature: ast] Structural AST search and replace via native ast-grep
+evals/                   # Golden test tasks and DGI benchmark datasets
 skills/                  # Reusable SKILL.md workflow recipes
 ```
 
@@ -201,7 +212,7 @@ Before requesting review, confirm:
 **Do not open a public issue for a security vulnerability.** Report it
 privately per [`SECURITY.md`](SECURITY.md), which lists the supported
 versions, the private reporting channel, and our response SLA. The sandbox
-containment suite (`src/tools/sandbox.rs`) is the regression net for the
+containment suite (`src/tools/sandbox/`) is the regression net for the
 zero-trust boundary.
 
 ---

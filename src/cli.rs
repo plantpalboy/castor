@@ -166,6 +166,9 @@ fn now_epoch_ms() -> u64 {
     crate::platform::now_epoch_ms()
 }
 
+/// Default listen port of the `castor trace` visualizer web server.
+const TRACE_PORT: u16 = 18030;
+
 /// Dispatch `castor config`: effective-config rendering, JSON rendering, or
 /// one key read/write against `<state_dir>/config.json`.
 fn run_config(args: &ConfigArgs) -> Result<(), String> {
@@ -313,7 +316,7 @@ pub async fn run_server(
 /// Default config file location for a client (mirrors the JS reference:
 /// Antigravity uses `~/.gemini/config/mcp_config.json`, Claude Code uses
 /// `~/.claude.json`).
-fn default_config_path(client: &str) -> std::path::PathBuf {
+fn default_config_path(client: &str) -> Result<std::path::PathBuf, String> {
     let home = if cfg!(windows) {
         std::env::var_os("USERPROFILE").map(std::path::PathBuf::from)
     } else {
@@ -321,9 +324,9 @@ fn default_config_path(client: &str) -> std::path::PathBuf {
     }
     .unwrap_or_else(|| std::path::PathBuf::from("."));
     match client {
-        "claude" => home.join(".claude.json"),
-        "antigravity" => home.join(".gemini").join("config").join("mcp_config.json"),
-        _ => unreachable!("client is validated before this is called"),
+        "claude" => Ok(home.join(".claude.json")),
+        "antigravity" => Ok(home.join(".gemini").join("config").join("mcp_config.json")),
+        other => Err(format!("install: unknown client '{other}'")),
     }
 }
 
@@ -461,9 +464,10 @@ pub fn run_install(
 
     let mut out = String::new();
     for t in targets {
-        let path = config_path_override
-            .map(std::path::Path::to_path_buf)
-            .unwrap_or_else(|| default_config_path(t));
+        let path = match config_path_override {
+            Some(p) => p.to_path_buf(),
+            None => default_config_path(t)?,
+        };
         let line = merge_into_config(&path)?;
         out.push_str(&line);
         out.push('\n');
@@ -541,11 +545,17 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Mcp => {
             let loaded = config::load().map_err(|e| format!("config: {e}"))?;
             let state = state::StateDir::from_config(&loaded.config);
-            let _ = state.ensure();
+            state
+                .ensure()
+                .map_err(|e| format!("state dir {}: {e}", state.root().display()))?;
             // Boot reaper (lock-guarded, runs once): reconcile orphans left by a
             // reboot/crash and reclaim stale slots before anything else serves.
             task::wait::boot_reap(&state).await;
-            let disable_daemons = std::env::var("CASTOR_DISABLE_DAEMONS").as_deref() == Ok("1");
+            let disable_daemons = match std::env::var("CASTOR_DISABLE_DAEMONS") {
+                Ok(v) => config::parse_bool(&v)
+                    .map_err(|e| format!("CASTOR_DISABLE_DAEMONS: {e}"))?,
+                Err(_) => false,
+            };
             let supervisor = if disable_daemons {
                 None
             } else {
@@ -590,7 +600,9 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 Some(dir) => state::StateDir::new(crate::platform::to_host_path(dir)),
                 None => state::StateDir::from_config(&loaded.config),
             };
-            let _ = state.ensure();
+            state
+                .ensure()
+                .map_err(|e| format!("state dir {}: {e}", state.root().display()))?;
             let port = port.unwrap_or(loaded.config.ports.status);
             let server = task::wait::StatusServer::new(&state);
             if !server.try_acquire_lock_with_retry(20, 50).await {
@@ -615,6 +627,9 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 Some(dir) => state::StateDir::new(crate::platform::to_host_path(dir)),
                 None => state::StateDir::from_config(&loaded.config),
             };
+            state
+                .ensure()
+                .map_err(|e| format!("state dir {}: {e}", state.root().display()))?;
             // The wait CLI anchors its candidate walk on the
             // operator-configured status port (overridable via `--port`).
             let body = task::wait::run_wait_cli(
@@ -633,14 +648,18 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 Some(dir) => state::StateDir::new(crate::platform::to_host_path(dir)),
                 None => state::StateDir::from_config(&loaded.config),
             };
-            let _ = state.ensure();
-            let port = port.unwrap_or(18030);
+            state
+                .ensure()
+                .map_err(|e| format!("state dir {}: {e}", state.root().display()))?;
+            let port = port.unwrap_or(TRACE_PORT);
             task::trace::serve_trace(&state, port).await?;
         }
         Command::Server { action, force } => {
             let loaded = config::load().map_err(|e| format!("config: {e}"))?;
             let state = state::StateDir::from_config(&loaded.config);
-            let _ = state.ensure();
+            state
+                .ensure()
+                .map_err(|e| format!("state dir {}: {e}", state.root().display()))?;
             match run_server(&action, &loaded.config, &state, force).await {
                 Ok((text, ok)) => {
                     println!("{text}");
@@ -730,7 +749,7 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                          (expected a duration like 24h, 7d, 30m)"
                     )
                 })?;
-                let since_ms = now_epoch_ms() as i128 - duration.as_secs_f64() as i128 * 1000;
+                let since_ms = now_epoch_ms() as i128 - duration.as_millis() as i128;
                 opts.since_ms = Some(since_ms);
             }
             if verify {
@@ -802,9 +821,13 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             hold_secs,
         } => {
             let state = state::StateDir::new(state_dir);
-            let _ = state.ensure();
+            state
+                .ensure()
+                .map_err(|e| format!("state dir {}: {e}", state.root().display()))?;
             let gate = task::semaphore::TaskGate::new(&state, max_slots);
-            let guard = gate.acquire(&task_id).await.expect("slot acquire");
+            let guard = gate.acquire(&task_id).await.map_err(|e| {
+                format!("__sem_child: could not acquire a slot for '{task_id}': {e}")
+            })?;
             println!("HELD");
             tokio::time::sleep(std::time::Duration::from_secs(hold_secs)).await;
             guard.release();
@@ -826,10 +849,12 @@ mod tests {
     #[test]
     fn all_subcommands_parse() {
         for name in [
-            "mcp", "status", "server", "config", "install", "stats", "gc",
+            "mcp", "status", "wait", "trace", "server", "config", "install",
+            "stats", "gc", "contracts",
         ] {
             let args: Vec<&str> = match name {
                 "server" => vec!["castor", "server", "status"],
+                "wait" => vec!["castor", "wait", "some-task-id"],
                 "gc" => vec!["castor", "gc", "--days", "3", "--level", "12", "--dry-run"],
                 _ => vec!["castor", name],
             };
@@ -1418,16 +1443,20 @@ mod tests {
         assert!(res.is_ok(), "wait on a terminal task must succeed: {res:?}");
     }
 
-    /// Serializes tests that mutate process-global environment variables
-    /// (`CASTOR_STATE_DIR` pins) so they never race each other.
-    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    /// Serializes tests that mutate the process environment
+    /// (`CASTOR_STATE_DIR` pins): the same lock `config::tests` pins under,
+    /// so env-mutating tests in either module can never race each other.
+    use crate::config::ENV_LOCK as SHARED_ENV_LOCK;
 
     #[tokio::test]
     async fn run_with_config_prints_effective_config() {
         // The `config` subcommand renders the effective config; with a
         // pinned (empty) state dir it succeeds from built-in defaults.
         let (dir, _guard) = clean_tmp_dir();
-        let _lock = ENV_LOCK.lock().await;
+        // Scoped so the std guard drops before any await point; the shared
+        // lock still serializes every env-mutating test in the crate.
+        {
+        let _lock = SHARED_ENV_LOCK.lock().await;
         // SAFETY: the lock above serializes every env-mutating test;
         // no other thread reads the environment concurrently.
         let prev = std::env::var("CASTOR_STATE_DIR").ok();
@@ -1438,6 +1467,7 @@ mod tests {
             None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
         }
         assert!(res.is_ok(), "config must render from defaults: {res:?}");
+        }
     }
 
     #[tokio::test]
@@ -1530,7 +1560,10 @@ mod tests {
         // projection as JSON. The state dir is pinned via the environment
         // (the stats arm reads `config::load()`).
         let (dir, _guard) = clean_tmp_dir();
-        let _lock = ENV_LOCK.lock().await;
+        // Scoped so the std guard drops before any await point; the shared
+        // lock still serializes every env-mutating test in the crate.
+        {
+        let _lock = SHARED_ENV_LOCK.lock().await;
         // SAFETY: the lock serializes env-mutating tests; no concurrent
         // thread reads the environment while the pin is held.
         let prev = std::env::var("CASTOR_STATE_DIR").ok();
@@ -1541,13 +1574,17 @@ mod tests {
             None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
         }
         assert!(res.is_ok(), "stats --json must run on empty state");
+        }
     }
 
     #[tokio::test]
     async fn run_with_stats_since_filter_parses() {
         // `--since 24h` parses into a `since_ms` bound and still renders.
         let (dir, _guard) = clean_tmp_dir();
-        let _lock = ENV_LOCK.lock().await;
+        // Scoped so the std guard drops before any await point; the shared
+        // lock still serializes every env-mutating test in the crate.
+        {
+        let _lock = SHARED_ENV_LOCK.lock().await;
         // SAFETY: serialized env mutation, see the sibling test.
         let prev = std::env::var("CASTOR_STATE_DIR").ok();
         unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
@@ -1565,13 +1602,17 @@ mod tests {
             None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
         }
         assert!(res.is_ok(), "stats --since must run");
+        }
     }
 
     #[tokio::test]
     async fn run_with_stats_since_invalid_is_typed_error() {
         // An unparseable `--since` duration is a typed error, not a panic.
         let (dir, _guard) = clean_tmp_dir();
-        let _lock = ENV_LOCK.lock().await;
+        // Scoped so the std guard drops before any await point; the shared
+        // lock still serializes every env-mutating test in the crate.
+        {
+        let _lock = SHARED_ENV_LOCK.lock().await;
         // SAFETY: serialized env mutation, see the sibling test.
         let prev = std::env::var("CASTOR_STATE_DIR").ok();
         unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
@@ -1588,6 +1629,7 @@ mod tests {
         }
         let err = res.unwrap_err().to_string();
         assert!(err.contains("--since"), "{err}");
+        }
     }
 
     #[tokio::test]
@@ -1617,9 +1659,9 @@ mod tests {
     fn default_config_path_maps_clients_to_home_locations() {
         // The home-derived default paths for both known clients (the
         // override-based install tests never exercise this resolution).
-        let claude = default_config_path("claude");
+        let claude = default_config_path("claude").unwrap();
         assert!(claude.ends_with(".claude.json"), "{}", claude.display());
-        let anti = default_config_path("antigravity");
+        let anti = default_config_path("antigravity").unwrap();
         assert!(
             anti.ends_with(
                 std::path::Path::new(".gemini")
@@ -1679,7 +1721,10 @@ mod tests {
         // `stats --verify` re-derives cold and cached and compares: on an
         // empty state dir both derivations agree, so the verify prints OK.
         let (dir, _guard) = clean_tmp_dir();
-        let _lock = ENV_LOCK.lock().await;
+        // Scoped so the std guard drops before any await point; the shared
+        // lock still serializes every env-mutating test in the crate.
+        {
+        let _lock = SHARED_ENV_LOCK.lock().await;
         // SAFETY: the lock serializes env-mutating tests; no concurrent
         // thread reads the environment while the pin is held.
         let prev = std::env::var("CASTOR_STATE_DIR").ok();
@@ -1690,6 +1735,7 @@ mod tests {
             None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
         }
         assert!(res.is_ok(), "stats --verify must pass on empty state");
+        }
     }
 
     #[tokio::test]
@@ -1697,7 +1743,10 @@ mod tests {
         // The `--by-day` and `--extremes` flags flow into the derivation
         // and still render the card (text mode, color disabled).
         let (dir, _guard) = clean_tmp_dir();
-        let _lock = ENV_LOCK.lock().await;
+        // Scoped so the std guard drops before any await point; the shared
+        // lock still serializes every env-mutating test in the crate.
+        {
+        let _lock = SHARED_ENV_LOCK.lock().await;
         // SAFETY: serialized env mutation, see the sibling test.
         let prev = std::env::var("CASTOR_STATE_DIR").ok();
         unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
@@ -1715,6 +1764,7 @@ mod tests {
             None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
         }
         assert!(res.is_ok(), "stats card must render: {res:?}");
+        }
     }
 
     #[tokio::test]
@@ -1748,7 +1798,10 @@ mod tests {
         )
         .unwrap();
 
-        let _lock = ENV_LOCK.lock().await;
+        // Scoped so the std guard drops before any await point; the shared
+        // lock still serializes every env-mutating test in the crate.
+        {
+        let _lock = SHARED_ENV_LOCK.lock().await;
         // SAFETY: serialized env mutation, see the sibling test.
         let prev = std::env::var("CASTOR_STATE_DIR").ok();
         unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
@@ -1768,6 +1821,7 @@ mod tests {
             res.is_ok(),
             "wait via config state dir must succeed: {res:?}"
         );
+        }
     }
 
     #[cfg(feature = "mcp")]

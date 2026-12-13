@@ -204,17 +204,12 @@ mod tests {
     use super::*;
     use std::fs;
     use std::path::Path;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    /// A fresh, unique temp dir (created). Caller is responsible for cleanup.
-    fn fresh_temp_dir() -> PathBuf {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let p =
-            std::env::temp_dir().join(format!("castor_skills_test_{}_{}", std::process::id(), n));
-        let _ = fs::create_dir_all(&p);
-        p
+    /// A fresh, unique temp dir guarded by RAII: removed on drop even if the
+    /// test panics.
+    fn fresh_temp_dir() -> (std::path::PathBuf, crate::platform::TempDirGuard) {
+        let guard = crate::platform::TempDirGuard::new("castor_skills_test");
+        (guard.path().to_path_buf(), guard)
     }
 
     /// Write `<root>/<name>/SKILL.md` with the given frontmatter + body.
@@ -226,7 +221,7 @@ mod tests {
 
     #[test]
     fn index_has_one_line_per_skill_in_name_order() {
-        let root = fresh_temp_dir();
+        let (root, _guard) = fresh_temp_dir();
         // Create 3 skills whose dir names are NOT in alphabetical order, to
         // prove the index sorts by name.
         write_skill(
@@ -259,12 +254,11 @@ mod tests {
         assert!(lines[1].contains("alpha"), "line 1: {}", lines[1]);
         assert!(lines[2].contains("mid"), "line 2: {}", lines[2]);
         assert!(lines[3].contains("zeta"), "line 3: {}", lines[3]);
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn missing_description_is_skipped() {
-        let root = fresh_temp_dir();
+        let (root, _guard) = fresh_temp_dir();
         write_skill(&root, "good", "name: good\ndescription: Fine\n", "body\n");
         // No description key at all.
         write_skill(&root, "nobody", "name: nobody\n", "body\n");
@@ -279,7 +273,6 @@ mod tests {
         let skills = load_skills(std::slice::from_ref(&root));
         assert_eq!(skills.len(), 1, "only the well-formed skill should load");
         assert_eq!(skills[0].name, "good");
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -290,16 +283,15 @@ mod tests {
         assert!(skills.is_empty());
 
         // Existing but empty dir.
-        let root = fresh_temp_dir();
+        let (root, _guard) = fresh_temp_dir();
         let skills = load_skills(std::slice::from_ref(&root));
         assert!(skills.is_empty());
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn duplicate_names_first_dir_wins() {
-        let root1 = fresh_temp_dir();
-        let root2 = fresh_temp_dir();
+        let (root1, _g1) = fresh_temp_dir();
+        let (root2, _g2) = fresh_temp_dir();
         write_skill(
             &root1,
             "dup",
@@ -316,13 +308,11 @@ mod tests {
         let skills = load_skills(&[root1.clone(), root2.clone()]);
         assert_eq!(skills.len(), 1, "duplicate name should collapse to one");
         assert_eq!(skills[0].description, "from dir1", "first dir wins");
-        let _ = fs::remove_dir_all(&root1);
-        let _ = fs::remove_dir_all(&root2);
     }
 
     #[test]
     fn index_is_byte_stable_across_calls() {
-        let root = fresh_temp_dir();
+        let (root, _guard) = fresh_temp_dir();
         write_skill(&root, "b", "name: b\ndescription: B\n", "body\n");
         write_skill(&root, "a", "name: a\ndescription: A\n", "body\n");
         let skills = load_skills(std::slice::from_ref(&root));
@@ -331,14 +321,13 @@ mod tests {
         let second = render_index(&skills);
         assert_eq!(first, second);
         assert_eq!(first.as_bytes(), second.as_bytes());
-        let _ = fs::remove_dir_all(&root);
     }
 
     /// A UTF-8 BOM before the frontmatter delimiter must not hide the `---`
     /// open marker: the skill is still parsed.
     #[test]
     fn bom_prefixed_frontmatter_is_parsed() {
-        let root = fresh_temp_dir();
+        let (root, _guard) = fresh_temp_dir();
         let d = root.join("bommed");
         fs::create_dir_all(&d).unwrap();
         fs::write(
@@ -350,6 +339,5 @@ mod tests {
         assert_eq!(skills.len(), 1, "BOM must not break frontmatter parsing");
         assert_eq!(skills[0].name, "bommed");
         assert_eq!(skills[0].description, "B skill");
-        let _ = fs::remove_dir_all(&root);
     }
 }

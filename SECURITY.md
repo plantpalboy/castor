@@ -45,9 +45,11 @@ File edits in `fs.rs` use atomic fsync writes via `NamedTempFile` to prevent tor
 Structural mutations via `ast_replace` validate syntax in-memory before writing to disk,
 atomically rolling back if parsing fails.
 
-ThThe canonical specification of the containment pipeline is the local-audience
+The canonical specification of the containment pipeline is the local-audience
 contract registry (`src/contracts/local.rs`, rendered by `castor contracts`).
-To report a vulnerability, follow this document; never open a public issue. Reporting a Vulnerability
+To report a vulnerability, follow this document; never open a public issue.
+
+## Reporting a Vulnerability
 
 **Please do NOT open a public GitHub issue for a security vulnerability.**
 Public issues are visible to everyone, including the people who would exploit

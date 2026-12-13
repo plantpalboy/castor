@@ -269,6 +269,12 @@ pub fn clear_std_handle_inherit() {
 }
 
 /// Terminate a process and its whole process group.
+///
+/// Unix: signals the `-pid` process group first — effective when the child
+/// was spawned as its own group leader (`process_group(0)` / `setsid`), since
+/// the group id then equals the child pid — and then signals the pid itself,
+/// so a child that was never group-leader is still terminated directly.
+/// Windows: `taskkill /F /T` walks the process tree.
 pub fn kill_process_tree(pid: u32) {
     if pid == 0 {
         return;

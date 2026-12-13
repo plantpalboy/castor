@@ -26,13 +26,17 @@ set -e
 # --- Kill stale servers and settle GPU/port teardown (tolerant, never fatal).
 pkill -9 -f 'vllm serve' 2>/dev/null || true
 pkill -9 -f EngineCore 2>/dev/null || true
-pkill -9 -f 'castor.* proxy' 2>/dev/null || true
 sleep 3
 
 # --- Resolve the serving directory and enter it so the upstream entrypoint
-# (`single-user/start_qwen.sh`) resolves relative to it.
+# (`single-user/start_qwen.sh`, expected to exist inside it) resolves relative
+# to it.
 SERVING_DIR="${SERVING_DIR:-$HOME/qwen-serving}"
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+if [ ! -f "$SERVING_DIR/single-user/start_qwen.sh" ]; then
+  echo "serving entrypoint not found: $SERVING_DIR/single-user/start_qwen.sh" >&2
+  echo "set SERVING_DIR to the directory containing single-user/start_qwen.sh" >&2
+  exit 1
+fi
 cd "$SERVING_DIR"
 
 # --- Profile defaults (CTX preset selects the tuning block).

@@ -42,17 +42,16 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Build all targets
-        shell: bash
-        run: cargo build --all-targets
-
       - name: Run clippy (-D warnings, all features)
         shell: bash
         run: cargo clippy --all-targets --all-features -- -D warnings
 
-      - name: Verify slim feature gate compiles (no-default + mcp)
+      - name: Verify feature gates compile (no-default-features)
         shell: bash
-        run: cargo check --no-default-features --features mcp
+        run: |
+          cargo check --no-default-features
+          cargo check --no-default-features --features mcp
+          cargo check --no-default-features --features ast
 
       - name: Run tests (authoritative gate, all features)
         shell: bash

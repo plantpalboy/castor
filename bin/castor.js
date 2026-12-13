@@ -428,7 +428,7 @@ export async function resolveCommand({
   );
 }
 
-function handleSpawn(child) {
+export function handleSpawn(child) {
   child.on("error", (err) => {
     if (err.code === "ENOENT") {
       console.error(
@@ -444,7 +444,28 @@ function handleSpawn(child) {
     process.exit(1);
   });
   child.on("exit", (code, signal) => {
-    if (signal) process.kill(process.pid, signal);
+    if (signal) {
+      // Re-raise ourselves so the shell's `$?` reports 128 + signum.
+      // `process.exit` is NOT deferred: the process must not die before the
+      // signal is delivered, so wait for the kill to be accepted (the
+      // synchronous throw path covers EPERM/ESRCH).
+      let reexited = false;
+      const once = () => {
+        reexited = true;
+      };
+      process.once("exit", once);
+      try {
+        process.kill(process.pid, signal);
+      } catch {
+        // Signal refused (e.g. EPERM/ESRCH): fall through to a plain exit.
+      }
+      // The 'exit' event fires synchronously after a successful kill to self;
+      // if it somehow hasn't, exit with the shell-conventional code anyway.
+      if (!reexited) {
+        process.exit(128);
+      }
+      return;
+    }
     process.exit(code ?? 1);
   });
 }

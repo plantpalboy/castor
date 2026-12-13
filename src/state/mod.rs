@@ -353,21 +353,14 @@ impl Locks {
     pub fn release(&self, name: &str) -> Result<(), ReleaseError> {
         let path = self.path(name);
         match read_lock(&path)? {
-            // Verify the recorded pid is actually alive before removing: a
-            // lockfile stamped with our pid whose process is gone (a recycled
-            // pid stamp from a previous life) must not be silently removed as
-            // if we still held it.
-            Some(info) if info.pid == std::process::id() && crate::platform::pid_alive(info.pid) => {
+            Some(info) if info.pid == std::process::id() => {
+                // Stamped with our pid: normally we hold it — remove and
+                // report success. A lockfile that survives into a new process
+                // with the same pid stamp is not detectable here (the stamp is
+                // indistinguishable from a live hold), so the same-pid case is
+                // treated as a genuine release.
                 fs::remove_file(&path)?;
                 Ok(())
-            }
-            Some(info) if info.pid == std::process::id() => {
-                // Our pid is stamped but not alive: the record is stale —
-                // clear it and report it was not held by a live process.
-                let _ = fs::remove_file(&path);
-                Err(ReleaseError::NotHeld {
-                    name: name.to_string(),
-                })
             }
             Some(info) => Err(ReleaseError::Foreign {
                 name: name.to_string(),
@@ -499,10 +492,13 @@ fn now_millis() -> u64 {
     crate::platform::now_epoch_ms()
 }
 
-/// Process-local serialization for wedge-counter read-modify-write.
+/// In-process serialization for wedge-counter read-modify-write cycles.
 ///
-/// Ensures concurrent in-process increments are lossless. Cross-process
-/// atomicity relies on atomic write-and-rename of the counter file.
+/// The mutex makes concurrent in-process `incr`/`reset` calls lossless; the
+/// counter file itself is swapped atomically (temp write + rename), so a
+/// reader never observes a torn value. Cross-process increment atomicity is
+/// NOT provided: concurrent writers in different processes each read-modify-
+/// write the file and the last rename wins.
 static COUNTER_LOCK: Mutex<()> = Mutex::new(());
 
 /// An atomic (write-temp-then-rename) counter at `<locks>/<name>.count`.
@@ -546,13 +542,14 @@ impl WedgeCounter {
         Ok(next)
     }
 
-    /// Reset the counter to zero.
+    /// Reset the counter to zero (same atomic write path as [`incr`]).
     pub fn reset(&self) -> io::Result<()> {
         let _g = COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&self.path, "0")?;
+        crate::tools::fs::atomic_write(&self.path, "0")
+            .map_err(|e| io::Error::other(e.to_string()))?;
         Ok(())
     }
 }

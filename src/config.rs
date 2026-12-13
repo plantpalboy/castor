@@ -538,7 +538,7 @@ fn read_layer_file(path: &std::path::Path) -> Result<Option<FileConfig>, ConfigE
         })
 }
 
-fn parse_bool(v: &str) -> Result<bool, String> {
+pub(crate) fn parse_bool(v: &str) -> Result<bool, String> {
     match v {
         "1" | "true" | "yes" | "on" => Ok(true),
         "0" | "false" | "no" | "off" => Ok(false),
@@ -554,12 +554,32 @@ fn parse_ast_gate_mode(v: &str) -> Result<AstGateMode, String> {
     }
 }
 
-/// Load with an injectable env getter (test seam).
-pub fn load_with(get_env: impl Fn(&str) -> Option<String>) -> Result<LoadedConfig, ConfigError> {
-    let (state_dir, state_dir_src) = match get_env("CASTOR_STATE_DIR") {
+/// Resolve the effective state dir for an env getter: the non-empty
+/// `CASTOR_STATE_DIR` override wins, else the home-derived default.
+fn resolve_state_dir_for(
+    get_env: &dyn Fn(&str) -> Option<String>,
+) -> (PathBuf, Source) {
+    match get_env("CASTOR_STATE_DIR") {
         Some(v) if !v.is_empty() => (crate::platform::to_host_path(PathBuf::from(v)), Source::Env),
         _ => (default_state_dir(), Source::Default),
-    };
+    }
+}
+
+/// Load with an injectable env getter (test seam).
+pub fn load_with(get_env: impl Fn(&str) -> Option<String>) -> Result<LoadedConfig, ConfigError> {
+    load_with_rest(&get_env)
+}
+
+/// The effective state dir for the real environment (env override when set,
+/// else the home-derived default), with its provenance.
+pub fn resolve_state_dir() -> (PathBuf, Source) {
+    resolve_state_dir_for(&|key| std::env::var(key).ok())
+}
+
+/// The remaining loader body, split out so the state-dir resolution is a
+/// separately callable seam.
+fn load_with_rest(get_env: &dyn Fn(&str) -> Option<String>) -> Result<LoadedConfig, ConfigError> {
+    let (state_dir, state_dir_src) = resolve_state_dir_for(get_env);
 
     let file_path = state_dir.join("config.json");
     let file = read_layer_file(&file_path)?;
@@ -1198,7 +1218,9 @@ pub fn format_json(loaded: &LoadedConfig) -> serde_json::Value {
                 "engine": { "value": c.ports.engine, "source": s.port_engine },
                 "status": { "value": c.ports.status, "source": s.port_status },
             },
-            "source": s.port_engine,
+            // No outer `source`: the two ports resolve independently, so a
+            // single provenance would misattribute one leaf's layer to the
+            // other. Each leaf carries its own `source`.
         }),
     );
     map.insert("max_concurrent_tasks".into(), kv(c.max_concurrent_tasks, s.max_concurrent_tasks));
@@ -1310,15 +1332,13 @@ fn read_json_file(path: &std::path::Path) -> Result<serde_json::Map<String, serd
 /// in the same directory, then rename over the target so readers never
 /// observe a partial file and concurrent writers never share a temp name.
 fn write_json_atomic(path: &std::path::Path, doc: &serde_json::Value) -> std::io::Result<()> {
-    use std::io::Write;
-    let parent = path.parent().unwrap_or(std::path::Path::new("."));
-    let file = tempfile::NamedTempFile::new_in(parent)?;
-    let mut content = serde_json::to_string_pretty(doc).unwrap();
+    // One atomic-write implementation (`tempfile` + fsync + rename); a fresh
+    // file lands with the tempfile's 0600 mode.
+    let mut content =
+        serde_json::to_string_pretty(doc).map_err(|e| std::io::Error::other(e.to_string()))?;
     content.push('\n');
-    file.as_file().write_all(content.as_bytes())?;
-    file.as_file().sync_all()?;
-    file.persist(path)?;
-    Ok(())
+    crate::tools::fs::atomic_write(path, &content)
+        .map_err(|e| std::io::Error::other(e.to_string()))
 }
 
 /// Validate one `key`/`value` pair against the config schema. Returns the
@@ -1377,6 +1397,9 @@ pub fn parse_config_value(key: &str, value: &str) -> Result<serde_json::Value, C
         }
         "session_compression_level" => {
             let n: i32 = value.parse().map_err(|_| invalid("not a valid i32"))?;
+            if !(1..=22).contains(&n) {
+                return Err(invalid("must be within 1..=22 (zstd range)"));
+            }
             Ok(serde_json::json!(n))
         }
         "dgi_reject_margin" => {
@@ -1404,7 +1427,7 @@ pub fn parse_config_value(key: &str, value: &str) -> Result<serde_json::Value, C
         }
         "ast_gate_mode" => {
             let m = parse_ast_gate_mode(value).map_err(|e| invalid(&e))?;
-            Ok(serde_json::to_value(m).unwrap())
+            Ok(serde_json::to_value(m).map_err(|e| invalid(&e.to_string()))?)
         }
         "ports.engine" | "ports.status" => {
             let n: u16 = value.parse().map_err(|_| invalid("not a valid u16"))?;
@@ -1424,7 +1447,9 @@ pub fn parse_config_value(key: &str, value: &str) -> Result<serde_json::Value, C
 
 /// Read one key from the effective config: its value plus provenance.
 pub fn config_get(key: &str) -> Result<(serde_json::Value, Source), ConfigError> {
-    if file_field_for(key).is_none() && key != "ports.engine" && key != "ports.status" {
+    if file_field_for(key).is_none()
+        && !matches!(key, "ports.engine" | "ports.status" | "state_dir")
+    {
         return Err(ConfigError::InvalidValue {
             key: key.to_string(),
             value: String::new(),
@@ -1433,9 +1458,12 @@ pub fn config_get(key: &str) -> Result<(serde_json::Value, Source), ConfigError>
     }
     let loaded = load()?;
     let json = format_json(&loaded);
+    // `state_dir` is a read-only leaf: it exists in the JSON envelope but is
+    // not a `config.json` key (the dir is chosen before the file is read).
     let lookup = match key {
         "ports.engine" => json["ports"]["value"]["engine"]["value"].clone(),
         "ports.status" => json["ports"]["value"]["status"]["value"].clone(),
+        "state_dir" => json["state_dir"]["value"].clone(),
         other => json[other]["value"].clone(),
     };
     let source = match key {
@@ -1450,6 +1478,10 @@ pub fn config_get(key: &str) -> Result<(serde_json::Value, Source), ConfigError>
 /// state dir when needed. Returns the value as written.
 pub fn config_set(key: &str, value: &str) -> Result<serde_json::Value, ConfigError> {
     let parsed = parse_config_value(key, value)?;
+    // Serialize concurrent `castor config set` invocations against the same
+    // state dir: the read-modify-write below must never lose a sibling's
+    // update to a stale document.
+    let _lock = config_file_lock()?;
     let loaded = load()?;
     let path = loaded.config.state_dir.join("config.json");
     if let Some(parent) = path.parent() {
@@ -1465,6 +1497,12 @@ pub fn config_set(key: &str, value: &str) -> Result<serde_json::Value, ConfigErr
     };
     match key {
         "ports.engine" | "ports.status" => {
+            let leaf = ports_leaf(key)
+                .ok_or_else(|| ConfigError::InvalidValue {
+                    key: key.to_string(),
+                    value: parsed.to_string(),
+                    reason: "dotted ports key has no leaf segment".to_string(),
+                })?;
             let ports = doc
                 .entry("ports")
                 .or_insert_with(|| serde_json::json!({}));
@@ -1473,7 +1511,7 @@ pub fn config_set(key: &str, value: &str) -> Result<serde_json::Value, ConfigErr
                 value: parsed.to_string(),
                 reason: "`ports` must be an object".to_string(),
             })?;
-            ports.insert(key.split('.').nth(1).unwrap().to_string(), parsed.clone());
+            ports.insert(leaf.to_string(), parsed.clone());
         }
         other => {
             doc.insert(other.to_string(), parsed.clone());
@@ -1484,16 +1522,48 @@ pub fn config_set(key: &str, value: &str) -> Result<serde_json::Value, ConfigErr
     Ok(parsed)
 }
 
+/// The leaf segment of a dotted `ports.<leaf>` key, or `None` when the key
+/// has no second segment.
+fn ports_leaf(key: &str) -> Option<&str> {
+    key.split('.').nth(1)
+}
+
+/// Acquire the cross-process lock guarding `config.json` mutations. A live
+/// holder within the TTL means another `config set`/`unset` is mid-write;
+/// the error names the holder pid instead of racing its read-modify-write.
+fn config_file_lock() -> Result<crate::state::Locks, ConfigError> {
+    let (state_dir, _) = resolve_state_dir();
+    let locks = crate::state::Locks::from_state(&crate::state::StateDir::new(state_dir));
+    match locks.acquire("config-write", 10_000) {
+        Ok(crate::state::AcquireResult::Acquired) => Ok(locks),
+        Ok(crate::state::AcquireResult::HeldBy { pid }) => Err(ConfigError::InvalidValue {
+            key: "config.json".to_string(),
+            value: String::new(),
+            reason: format!("another config write is in progress (pid {pid})"),
+        }),
+        Err(e) => Err(ConfigError::InvalidValue {
+            key: "config.json".to_string(),
+            value: String::new(),
+            reason: format!("cannot acquire the config write lock: {e}"),
+        }),
+    }
+}
+
 /// Remove one key from `<state_dir>/config.json` (atomic write); a no-op
 /// when the file or the key is absent.
 pub fn config_unset(key: &str) -> Result<bool, ConfigError> {
-    if file_field_for(key).is_none() && key != "ports.engine" && key != "ports.status" {
+    if file_field_for(key).is_none()
+        && !matches!(key, "ports.engine" | "ports.status" | "state_dir")
+    {
         return Err(ConfigError::InvalidValue {
             key: key.to_string(),
             value: String::new(),
             reason: "unknown config key".to_string(),
         });
     }
+    // Same cross-process guard as `config_set`: never mutate the document
+    // while another writer holds a stale copy.
+    let _lock = config_file_lock()?;
     let loaded = load()?;
     let path = loaded.config.state_dir.join("config.json");
     if !path.is_file() {
@@ -1502,7 +1572,9 @@ pub fn config_unset(key: &str) -> Result<bool, ConfigError> {
     let mut doc = read_json_file(&path)?;
     let removed = match key {
         "ports.engine" | "ports.status" => {
-            let leaf = key.split('.').nth(1).unwrap();
+            let Some(leaf) = ports_leaf(key) else {
+                return Ok(false);
+            };
             let Some(ports) = doc.get_mut("ports") else {
                 return Ok(false);
             };
@@ -1634,16 +1706,99 @@ pub(crate) fn cleanup_isolated_cfg_dirs() {
 }
 
 #[cfg(test)]
+/// Process-wide lock serializing every test that pins `CASTOR_STATE_DIR`
+/// through the real environment: one lock shared by `cli::tests` and
+/// `config::tests` so no two env-mutating tests can ever race. An async
+/// mutex so async tests can hold it across `.await` points without tripping
+/// clippy's `await_holding_lock`.
+pub(crate) static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Test-only helper: write `config.json` into an explicit state dir and
+/// reload through the injectable seam (the `config_set` mutation path).
+#[cfg(test)]
+pub(crate) fn set_key_in_dir(
+    dir: &std::path::Path,
+    key: &str,
+    value: &str,
+) -> Result<serde_json::Value, ConfigError> {
+    let parsed = parse_config_value(key, value)?;
+    let path = dir.join("config.json");
+    let mut doc = if path.is_file() {
+        read_json_file(&path)?
+    } else {
+        serde_json::Map::new()
+    };
+    match key {
+        "ports.engine" | "ports.status" => {
+            let leaf = match ports_leaf(key) {
+                Some(leaf) => leaf,
+                None => {
+                    return Err(ConfigError::InvalidValue {
+                        key: key.to_string(),
+                        value: parsed.to_string(),
+                        reason: "dotted ports key has no leaf segment".to_string(),
+                    })
+                }
+            };
+            let entry = doc
+                .entry("ports".to_string())
+                .or_insert_with(|| serde_json::json!({}));
+            let ports = entry.as_object_mut().ok_or(ConfigError::InvalidValue {
+                key: "ports".to_string(),
+                value: parsed.to_string(),
+                reason: "`ports` must be an object".to_string(),
+            })?;
+            ports.insert(leaf.to_string(), parsed.clone());
+        }
+        other => {
+            doc.insert(other.to_string(), parsed.clone());
+        }
+    }
+    write_json_atomic(&path, &serde_json::Value::Object(doc))
+        .map_err(|e| ConfigError::Read { path, source: e })?;
+    Ok(parsed)
+}
+
+/// Test-only helper: remove one key from `config.json` in an explicit state
+/// dir (the `config_unset` mutation path).
+#[cfg(test)]
+pub(crate) fn unset_key_in_dir(
+    dir: &std::path::Path,
+    key: &str,
+) -> Result<bool, ConfigError> {
+    let path = dir.join("config.json");
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let mut doc = read_json_file(&path)?;
+    let removed = match key {
+        "ports.engine" | "ports.status" => {
+            let Some(leaf) = ports_leaf(key) else {
+                return Ok(false);
+            };
+            let Some(ports) = doc.get_mut("ports") else {
+                return Ok(false);
+            };
+            let Some(obj) = ports.as_object_mut() else {
+                return Ok(false);
+            };
+            obj.remove(leaf).is_some()
+        }
+        other => doc.remove(other).is_some(),
+    };
+    if removed {
+        write_json_atomic(&path, &serde_json::Value::Object(doc))
+            .map_err(|e| ConfigError::Read { path, source: e })?;
+    }
+    Ok(removed)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-    /// Serializes tests that mutate `CASTOR_STATE_DIR`: the `load()` memo
-    /// keys on process env, so a concurrent test could observe the wrong
-    /// config.
-    static CONFIG_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn tmp_dir() -> (PathBuf, crate::platform::TempDirGuard) {
         let n = TMP_COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -2697,24 +2852,77 @@ mod tests {
 
     /// `config_get` indexes the nested provenance envelope: the dotted port
     /// keys read `ports.value.<leaf>.value`, not a literal `ports.<key>`.
-    /// Serialized against every other config test (the `load()` memo keys
-    /// on process env).
+    /// Driven through a shared process-env lock: `config_get` loads from the
+    /// real environment, and the same lock serializes every `CASTOR_STATE_DIR`
+    /// pin in `cli::tests` against this one, so no two tests ever observe
+    /// each other's state dir.
     #[test]
     fn config_get_dotted_port_keys_index_the_leaf() {
-        let _guard = CONFIG_ENV_LOCK.lock().unwrap();
         let (dir, _guard_dir) = tmp_dir();
         std::fs::write(dir.join("config.json"), "{\"ports\": {\"engine\": 19091}}").unwrap();
-        // SAFETY: `set_var`/`remove_var` are `unsafe` in edition 2024; the
-        // lock above serializes every env mutation, so no concurrent test
-        // observes the pin.
+        let _lock = ENV_LOCK.blocking_lock();
+        // SAFETY: the shared lock serializes every env mutation across the
+        // crate's test suites, so no concurrent test observes the pin.
+        let prev = std::env::var("CASTOR_STATE_DIR").ok();
         unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
-        let (engine, src) = config_get("ports.engine").unwrap();
-        assert_eq!(engine, serde_json::json!(19091));
-        assert_eq!(src, Source::File);
-        // `ports.status` keeps the default when not overridden.
-        let (status, _) = config_get("ports.status").unwrap();
-        assert!(status.is_u64(), "status must resolve to the default port number");
-        unsafe { std::env::remove_var("CASTOR_STATE_DIR") };
+    let (engine, src) = config_get("ports.engine").unwrap();
+    assert_eq!(engine, serde_json::json!(19091));
+    assert_eq!(src, Source::File);
+    // `ports.status` keeps the default when not overridden.
+    let (status, _) = config_get("ports.status").unwrap();
+    assert!(
+        status.is_u64(),
+        "status must resolve to the default port number"
+    );
+        match prev {
+            Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
+            None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
+        }
+    }
+
+    #[test]
+    fn parse_config_value_session_compression_level_is_bounded() {
+        assert_eq!(
+            parse_config_value("session_compression_level", "1").unwrap(),
+            serde_json::json!(1)
+        );
+        assert_eq!(
+            parse_config_value("session_compression_level", "22").unwrap(),
+            serde_json::json!(22)
+        );
+        assert!(parse_config_value("session_compression_level", "0").is_err());
+        assert!(parse_config_value("session_compression_level", "99").is_err());
+        assert!(parse_config_value("session_compression_level", "-1").is_err());
+    }
+
+    /// `config_get` resolves the read-only `state_dir` leaf: every field
+    /// `format_json` renders is gettable, and `state_dir` reports its own
+    /// provenance rather than failing as an unknown key.
+    #[test]
+    fn config_get_state_dir_is_a_readable_leaf() {
+        let (dir, _guard) = tmp_dir();
+        let loaded = load_with(|k| (k == "CASTOR_STATE_DIR").then(|| dir.display().to_string()))
+            .unwrap();
+        let json = format_json(&loaded);
+        assert_eq!(
+            json["state_dir"]["value"],
+            serde_json::json!(dir.display().to_string())
+        );
+        assert_eq!(json["state_dir"]["source"], serde_json::json!("env"));
+    }
+
+    /// The `ports` envelope carries no outer `source`: the engine and status
+    /// ports resolve independently, so only the leaf-level `source` fields
+    /// claim provenance.
+    #[test]
+    fn ports_envelope_has_no_outer_source() {
+        let (dir, _guard) = tmp_dir();
+        let loaded = load_with(|k| (k == "CASTOR_STATE_DIR").then(|| dir.display().to_string()))
+            .unwrap();
+        let json = format_json(&loaded);
+        assert!(json["ports"].get("source").is_none());
+        assert_eq!(json["ports"]["value"]["engine"]["source"], serde_json::json!("default"));
+        assert_eq!(json["ports"]["value"]["status"]["source"], serde_json::json!("default"));
     }
 
     /// The mutation commands write and remove keys atomically: set validates
@@ -2723,8 +2931,8 @@ mod tests {
     #[test]
     fn config_set_then_unset_round_trips() {
         let (dir, _guard) = tmp_dir();
-        let set = |key: &str, value: &str| set_key_in(&dir, key, value);
-        let unset = |key: &str| unset_key_in(&dir, key);
+        let set = |key: &str, value: &str| set_key_in_dir(&dir, key, value);
+        let unset = |key: &str| unset_key_in_dir(&dir, key);
 
         assert!(matches!(
             set("bash_timeout_ms", "not-a-number"),
@@ -2768,56 +2976,5 @@ mod tests {
         assert!(raw.get("bash_timeout_ms").is_none());
         // The nested port edit survives the unset.
         assert_eq!(raw["ports"]["engine"], serde_json::json!(19091));
-    }
-
-    /// `config_set` against an explicit state dir (the command path resolves
-    /// the dir through `load()`; the test pins it directly).
-    fn set_key_in(
-        dir: &std::path::Path,
-        key: &str,
-        value: &str,
-    ) -> Result<serde_json::Value, ConfigError> {
-        let parsed = parse_config_value(key, value)?;
-        let path = dir.join("config.json");
-        let mut doc = if path.is_file() {
-            read_json_file(&path)?
-        } else {
-            serde_json::Map::new()
-        };
-        match key {
-            "ports.engine" | "ports.status" => {
-                let leaf = key.split('.').nth(1).unwrap();
-                let entry = doc
-                    .entry("ports".to_string())
-                    .or_insert_with(|| serde_json::json!({}));
-                let ports = entry.as_object_mut().ok_or(ConfigError::InvalidValue {
-                    key: "ports".to_string(),
-                    value: parsed.to_string(),
-                    reason: "`ports` must be an object".to_string(),
-                })?;
-                ports.insert(leaf.to_string(), parsed.clone());
-            }
-            other => {
-                doc.insert(other.to_string(), parsed.clone());
-            }
-        }
-        write_json_atomic(&path, &serde_json::Value::Object(doc))
-            .map_err(|e| ConfigError::Read { path, source: e })?;
-        Ok(parsed)
-    }
-
-    /// `config_unset` against an explicit state dir.
-    fn unset_key_in(dir: &std::path::Path, key: &str) -> Result<bool, ConfigError> {
-        let path = dir.join("config.json");
-        if !path.is_file() {
-            return Ok(false);
-        }
-        let mut doc = read_json_file(&path)?;
-        let removed = doc.remove(key).is_some();
-        if removed {
-            write_json_atomic(&path, &serde_json::Value::Object(doc))
-                .map_err(|e| ConfigError::Read { path, source: e })?;
-        }
-        Ok(removed)
     }
 }

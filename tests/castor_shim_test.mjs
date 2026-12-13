@@ -57,10 +57,20 @@ test("cacheBinaryPath places versioned binaries under <state_dir>/bin/v<version>
     cacheBinaryPath({ version: "1.5.0", stateDir, platform: "linux" }),
     path.join(stateDir, "bin", "v1.5.0", "castor")
   );
+  // Default resolution uses the real homedir unless `CASTOR_STATE_DIR`
+  // overrides it (the env takes precedence by design).
+  const expectedDefault = process.env.CASTOR_STATE_DIR
+    ? path.join(process.env.CASTOR_STATE_DIR, "bin")
+    : path.join(os.homedir(), ".castor", "bin");
+  assert.equal(
+    cacheBinaryPath({ version: "1.5.0", platform: "linux" }),
+    path.join(expectedDefault, "v1.5.0", "castor")
+  );
+  // An explicit `cacheRoot` always wins.
   assert.equal(
     cacheBinaryPath({
       version: "1.5.0",
-      homedir: path.join(os.tmpdir(), "alice"),
+      cacheRoot: path.join(os.tmpdir(), "alice", ".castor", "bin"),
       platform: "linux",
     }),
     path.join(os.tmpdir(), "alice", ".castor", "bin", "v1.5.0", "castor")

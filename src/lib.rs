@@ -11,7 +11,7 @@
 /// The single source of truth for the Castor version string. Every
 /// user-facing surface (HTML reports, MCP server info, trace badges) reads
 /// from here; `Cargo.toml` and `package.json` versions are asserted in sync
-/// by `contracts::tests::package_json_version_matches_cargo_pkg_version`.
+/// by `contracts::tests::version_single_source_of_truth_holds`.
 pub const CASTOR_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod cli;
@@ -27,5 +27,3 @@ pub mod state;
 pub mod task;
 pub mod telemetry;
 pub mod tools;
-
-pub use cli::{run_install, run_server};

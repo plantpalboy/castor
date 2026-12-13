@@ -839,7 +839,7 @@ impl CastorMcpServer {
             ))]);
         }
 
-        match crate::run_server(
+        match crate::cli::run_server(
             &params.action,
             &loaded.config,
             &state,

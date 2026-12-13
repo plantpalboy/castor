@@ -1,6 +1,6 @@
 @echo off
-REM One parameterized Windows serving launcher — replaces the per-profile
-REM matrix in scripts\main\ (start*.bat) and scripts\uncensored\.
+REM One parameterized Windows serving launcher: hands every knob to
+REM scripts\wsl\start_server.sh, which runs the vLLM serving stack in WSL.
 REM
 REM Every knob is an environment variable with a sane default:
 REM   SERVE_MODEL   model dir            (default: %USERPROFILE%\qwen-serving\model)
@@ -39,5 +39,27 @@ if not "%REASONING_EFFORT%"=="none" if not defined EXTRA_ARGS (
 )
 
 REM Delegate to the WSL launcher so both platforms share one implementation.
-wsl.exe -e bash -lc "SERVE_MODEL='$SERVE_MODEL' SERVE_CTX='$CTX' SPEC='$SPEC' MAX_SEQS='$MAX_SEQS' REASONING_EFFORT='$REASONING_EFFORT' VISION='${VISION}' REQ_METRICS='${REQ_METRICS}' EXTRA_ARGS='${EXTRA_ARGS}' bash %~dp0wsl\start_server.sh"
+REM Each value is escaped for a POSIX single-quoted literal: embedded '
+REM becomes '\'' (close quote, escaped quote, reopen).
+call :sqesc "%SERVE_MODEL%"     Q_SERVE_MODEL
+call :sqesc "%CTX%"             Q_CTX
+call :sqesc "%SPEC%"            Q_SPEC
+call :sqesc "%MAX_SEQS%"        Q_MAX_SEQS
+call :sqesc "%REASONING_EFFORT%" Q_REASONING_EFFORT
+call :sqesc "%VISION%"          Q_VISION
+call :sqesc "%REQ_METRICS%"     Q_REQ_METRICS
+call :sqesc "%EXTRA_ARGS%"      Q_EXTRA_ARGS
+REM The whole command line is one double-quoted cmd string; inner quotes are
+REM escaped as \" for the Windows argument parser.
+wsl.exe -e bash -lc \"SERVE_MODEL='%Q_SERVE_MODEL%' SERVE_CTX='%Q_CTX%' SPEC='%Q_SPEC%' MAX_SEQS='%Q_MAX_SEQS%' REASONING_EFFORT='%Q_REASONING_EFFORT%' VISION='%Q_VISION%' REQ_METRICS='%Q_REQ_METRICS%' EXTRA_ARGS='%Q_EXTRA_ARGS%' bash '%~dp0wsl\start_server.sh'\"
 endlocal
+exit /b %errorlevel%
+
+REM :sqesc <quoted-value> <result-var>
+REM Sets <result-var> to <quoted-value> with every ' replaced by '\''.
+:sqesc
+setlocal EnableDelayedExpansion
+set "__sqesc_val=%~1"
+set "__sqesc_val=!__sqesc_val:'='\' '!
+endlocal & set "%~2=%__sqesc_val%"
+exit /b 0

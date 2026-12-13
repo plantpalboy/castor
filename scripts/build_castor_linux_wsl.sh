@@ -6,9 +6,9 @@
 # Compiles into ext4 (fast target dir), then copies the artifact across 9p once.
 set -euo pipefail
 
-SRC=/mnt/d/usecastor/castor
-OUT=/mnt/d/usecastor/castor/target/release/castor
-TDIR=${CARGO_TARGET_DIR:-/home/apath/.castor-build-target}
+SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+OUT="$SRC/target/release/castor"
+TDIR=${CARGO_TARGET_DIR:-$HOME/.castor-build-target}
 
 # Non-login shells (`wsl -e bash scripts/build_castor_linux_wsl.sh`) do not
 # source ~/.profile, so cargo's default location is not on PATH.

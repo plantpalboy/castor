@@ -74,9 +74,12 @@ castor contracts --check             # CI gate: fail on contract drift
 
 ## Configuration
 
-Precedence iPrecedence is env > `~/.castor/config.json` > defaults. The config file is strict: unknown keys fail fast. `launch_command` / `stop_command` are optional managed lifecycle hooks — with neither set, Castor connects to an already-running engine at `base_url`. The canonical operating contracts live in the registry rendered by `castor contracts` (`src/contracts/`).ti## Documentation
+Precedence is env > `~/.castor/config.json` > defaults. The config file is strict: unknown keys fail fast. `launch_command` / `stop_command` are optional managed lifecycle hooks — with neither set, Castor connects to an already-running engine at `base_url`. The canonical operating contracts live in the registry rendered by `castor contracts` (`src/contracts/`).
 
-- [SECURITY.md](SECURITY.md) — containment model and vulnerability reportingd](CONTRIBUTING.md) — development workflow and PR requirements
+## Documentation
+
+- [SECURITY.md](SECURITY.md) — containment model and vulnerability reporting
+- [CONTRIBUTING.md](CONTRIBUTING.md) — development workflow and PR requirements
 - [LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md) — commercial licensing terms
 
 ## License
