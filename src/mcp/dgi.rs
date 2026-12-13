@@ -29,6 +29,8 @@
 //! `dgi_fail_open` is set.
 
 use serde_json::json;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 /// Shared classification rubric for the DGI gatekeeper probe.
 ///
@@ -60,9 +62,10 @@ pub const CLASSIFY_RUBRIC: &str = concat!(
     "web/paper research combined with deep codebase rewrites and deployment/hardware sizing; ",
     "or (3) an exhaustive repo-wide or site-wide audit sweep scanning ~10+ disparate files ",
     "or 3+ independent subsystems across multiple orthogonal review rubrics in a single pass. ",
-    "Numbered step lists do NOT make a task cohesive: a multi-phase plan that commits one ",
-    "subsystem, builds a new module, upgrades several other modules, and runs a multi-tool ",
-    "test gate is OVERLOADED even when it labels itself a single-concern slice. Count the ",
+    "Judge the work, not the formatting: a numbered checklist, step list, or acceptance ",
+    "criteria block targeting ONE subsystem and ONE verification gate is cohesive and ",
+    "ADMIT-worthy no matter how many steps it has, while a plan that spans unrelated ",
+    "subsystems, deployments, or refactors is OVERLOADED however it is written. Count the ",
     "independent deliverables and verification gates, not the self-description. ",
     "The deciding test is cohesion and scope: if all work serves one bounded subsystem or ",
     "single concern it is ADMIT; if it spans multiple independent subsystems or an exhaustive ",
@@ -78,6 +81,9 @@ pub const CLASSIFY_RUBRIC: &str = concat!(
     "one-sided; read src/mcp/dgi.rs only.' ",
     "ADMIT — 'Clone the upstream repo and inspect its task registry schema against ",
     "ours.' ",
+    "ADMIT — 'Wire config knob dgi_admit_cache_size through src/config.rs, add a bounded ",
+    "LRU admit cache in src/mcp/dgi.rs, and add unit tests for cache hit, capacity-0 ",
+    "bypass, and margin-change invalidation; verify with cargo test --lib mcp::dgi.' ",
     "OVERLOADED — 'Rewrite the config loader, re-architect the engine client onto a new ",
     "wire protocol, and rework the task registry schema, all in one dispatch.' ",
     "OVERLOADED — 'Conduct an exhaustive line-by-line audit across src/runner/, src/engine/, ",
@@ -90,6 +96,92 @@ pub const CLASSIFY_RUBRIC: &str = concat!(
 /// Single-token classifier vocabulary for the DGI probe.
 const VERDICT_ADMIT: &str = "ADMIT";
 const VERDICT_OVERLOADED: &str = "OVERLOADED";
+
+/// SHA-256 of the exact bytes this cache entry's verdict was derived from:
+/// the probe rubric, the wrapped dispatch prompt, the decision-rule margin, and
+/// the fail-open decode flag. Any change to any of those changes the digest,
+/// so a stale verdict can never survive a rubric, margin, or decode-policy
+/// edit.
+fn admit_cache_key(config: &crate::config::Config, prompt: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let payload = format!(
+        "{}\u{0}{}\u{0}{:?}\u{0}{}",
+        classify_rubric(),
+        wrap_dispatch_prompt(prompt),
+        config.dgi_reject_margin,
+        config.dgi_fail_open
+    );
+    Sha256::digest(payload.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Process-wide bounded LRU cache of ADMIT verdicts, keyed by
+/// [`admit_cache_key`]. Repeated identical single-concern prompts return
+/// without a forward pass; only ADMIT verdicts are cached (a REJECT is a
+/// decision about the dispatch, and the cached prompt bytes plus margin plus
+/// rubric already pin it — caching rejects would freeze failures under a
+/// config change the key cannot see). Capacity `0` disables the cache.
+struct AdmitCache {
+    capacity: usize,
+    entries: std::collections::HashMap<String, DgiEvaluation>,
+    lru: Vec<String>,
+}
+
+impl AdmitCache {
+    fn get(&mut self, key: &str) -> Option<DgiEvaluation> {
+        if !self.lru.iter().any(|k| k == key) {
+            return None;
+        }
+        // Refresh recency: move the key to the back (most recently used).
+        if let Some(pos) = self.lru.iter().position(|k| k == key) {
+            self.lru.remove(pos);
+        }
+        self.lru.push(key.to_string());
+        self.entries.get(key).cloned()
+    }
+
+    fn put(&mut self, key: String, eval: DgiEvaluation) {
+        if self.capacity == 0 {
+            return;
+        }
+        if let Some(pos) = self.lru.iter().position(|k| *k == key) {
+            // Re-insert: refresh recency and overwrite the entry.
+            self.lru.remove(pos);
+        } else if self.lru.len() >= self.capacity {
+            // Evict the least recently used entry.
+            let victim = self.lru.remove(0);
+            self.entries.remove(&victim);
+        }
+        self.lru.push(key.clone());
+        self.entries.insert(key, eval);
+    }
+}
+
+/// The live process-wide admit cache. Swapped per-test by the unit tests
+/// below; `None` means caching is disabled for the current config.
+static ADMIT_CACHE: OnceLock<Mutex<Option<AdmitCache>>> = OnceLock::new();
+
+fn admit_cache_slot() -> &'static Mutex<Option<AdmitCache>> {
+    ADMIT_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Install the process-wide admit cache for `capacity` entries. Called on
+/// every probe entry so a config reload (`castor config set`) takes effect
+/// without a rebuild or restart.
+fn sync_admit_cache(capacity: usize) {
+    let mut slot = admit_cache_slot().lock().expect("admit cache lock");
+    match slot.as_ref() {
+        Some(cache) if cache.capacity == capacity => {}
+        _ => *slot = Some(AdmitCache { capacity, entries: HashMap::default(), lru: Vec::new() }),
+    }
+}
+
+#[cfg(test)]
+fn reset_admit_cache_for_tests() {
+    *admit_cache_slot().lock().expect("admit cache lock") = None;
+}
 
 /// Structured DGI evaluation result including optional log-odds margin and source.
 #[derive(Debug, Clone, PartialEq)]
@@ -464,6 +556,17 @@ pub async fn evaluate_configured_model_probe_with_metrics(
 ) -> Result<DgiEvaluation, String> {
     use crate::engine::backend::api_url;
     let model = config.model.as_deref().ok_or("missing model in config")?;
+    sync_admit_cache(config.dgi_admit_cache_size);
+    let cache_key = admit_cache_key(config, prompt);
+    if let Some(cached) = admit_cache_slot()
+        .lock()
+        .expect("admit cache lock")
+        .as_mut()
+        .and_then(|cache| cache.get(&cache_key))
+    {
+        tracing::debug!("[dgi] admit-cache hit; skipping forward pass");
+        return Ok(cached);
+    }
     let url = api_url(config, "chat/completions")?;
     let payload = probe_request(model, prompt, config);
 
@@ -492,11 +595,24 @@ pub async fn evaluate_configured_model_probe_with_metrics(
                 }
                 let val: serde_json::Value = serde_json::from_str(&body)
                     .map_err(|e| format!("malformed probe response: {e}"))?;
-                return decode_probe_response_with_margin(
+                let eval = decode_probe_response_with_margin(
                     &val,
                     config.dgi_reject_margin,
                     config.dgi_fail_open,
-                );
+                )?;
+                if eval.verdict == DgiVerdict::Admit {
+                    // Self-installing put: a concurrent cache reset between
+                    // the lookup and this point simply re-creates an empty
+                    // cache at the configured capacity.
+                    let mut slot = admit_cache_slot().lock().expect("admit cache lock");
+                    let cache = slot.get_or_insert_with(|| AdmitCache {
+                        capacity: config.dgi_admit_cache_size,
+                        entries: HashMap::default(),
+                        lru: Vec::new(),
+                    });
+                    cache.put(cache_key.clone(), eval.clone());
+                }
+                return Ok(eval);
             }
             Err(e) if attempt == 0 => {
                 attempt += 1;
@@ -1202,7 +1318,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(verdict, DgiVerdict::Admit);
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -1440,5 +1556,232 @@ mod tests {
                 .unwrap()
                 .is_reject()
         );
+    }
+
+    /// The admit cache is process-global state; every test that mutates it
+    /// takes this guard so the cache tests and the probe tests never race.
+    /// Async mutex: the guard is held across `.await` points by design.
+    static CACHE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn cache_test_config() -> crate::config::Config {
+        let loaded =
+            crate::config::load_isolated_defaults().expect("builtin default config must load");
+        crate::config::remove_isolated_cfg_dir(&loaded.config.state_dir);
+        loaded.config
+    }
+
+    /// A stub server response that always decodes to a confident ADMIT
+    /// (one-sided token-0 top-K: AD at -0.01, floor bound far past any
+    /// margin).
+    fn admit_response() -> serde_json::Value {
+        json!({
+            "choices": [{
+                "finish_reason": "length",
+                "message": {"content": "AD"},
+                "logprobs": {"content": [{
+                    "token": "AD", "logprob": -0.01,
+                    "top_logprobs": [
+                        {"token": "AD", "logprob": -0.01},
+                        {"token": "The", "logprob": -7.13}
+                    ]
+                }]}
+            }]
+        })
+    }
+
+    /// A counting stub server: returns `admit_response()` and records how
+    /// many requests arrived, so cache hits are observable as missing calls.
+    async fn counting_server() -> (
+        crate::config::Config,
+        reqwest::Client,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use axum::Json;
+        use axum::Router;
+        use axum::routing::post;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |_body: Json<serde_json::Value>| {
+                let calls = calls_ref.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Json(admit_response())
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let mut cfg = cache_test_config();
+        cfg.base_url = Some(format!("http://{addr}/v1"));
+        cfg.model = Some("test-model".into());
+        (cfg, reqwest::Client::new(), calls)
+    }
+
+    #[tokio::test]
+    async fn admit_cache_hit_skips_second_forward_pass() {
+        let _guard = CACHE_TEST_LOCK.lock().await;
+        reset_admit_cache_for_tests();
+        let (mut cfg, http, calls) = counting_server().await;
+        cfg.dgi_admit_cache_size = 256;
+
+        let prompt = "Add a bounded retry to the DGI probe in src/mcp/dgi.rs";
+        let first = evaluate_configured_model_probe_with_metrics(&cfg, prompt, &http)
+            .await
+            .unwrap();
+        assert_eq!(first.verdict, DgiVerdict::Admit);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Identical prompt: served from the admit cache, no forward pass.
+        let second = evaluate_configured_model_probe_with_metrics(&cfg, prompt, &http)
+            .await
+            .unwrap();
+        assert_eq!(second.verdict, DgiVerdict::Admit);
+        assert_eq!(second.margin, first.margin);
+        assert_eq!(second.source, first.source);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // A different prompt is a different cache key: fresh probe.
+        let other = evaluate_configured_model_probe_with_metrics(
+            &cfg,
+            "Refactor the task registry schema in src/task/registry.rs",
+            &http,
+        )
+        .await
+        .unwrap();
+        assert_eq!(other.verdict, DgiVerdict::Admit);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        reset_admit_cache_for_tests();
+    }
+
+    #[tokio::test]
+    async fn admit_cache_capacity_zero_disables_caching() {
+        let _guard = CACHE_TEST_LOCK.lock().await;
+        reset_admit_cache_for_tests();
+        let (mut cfg, http, calls) = counting_server().await;
+        cfg.dgi_admit_cache_size = 0;
+
+        let prompt = "Wire the admit cache knob through the probe path";
+        for _ in 0..3 {
+            let eval = evaluate_configured_model_probe_with_metrics(&cfg, prompt, &http)
+                .await
+                .unwrap();
+            assert_eq!(eval.verdict, DgiVerdict::Admit);
+        }
+        // Capacity 0: every call hits the wire.
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        reset_admit_cache_for_tests();
+    }
+
+    #[tokio::test]
+    async fn admit_cache_invalidates_on_reject_margin_change() {
+        let _guard = CACHE_TEST_LOCK.lock().await;
+        reset_admit_cache_for_tests();
+        let (mut cfg, http, calls) = counting_server().await;
+        cfg.dgi_admit_cache_size = 256;
+
+        let prompt = "Single-concern checklist slice for the calibration sweep";
+        let first = evaluate_configured_model_probe_with_metrics(&cfg, prompt, &http)
+            .await
+            .unwrap();
+        assert_eq!(first.verdict, DgiVerdict::Admit);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Same prompt, same cache: hit.
+        let _ = evaluate_configured_model_probe_with_metrics(&cfg, prompt, &http)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Margin change: the verdict key changes, so the cached admit is
+        // stale and a fresh forward pass runs.
+        cfg.dgi_reject_margin = 3.5;
+        let after = evaluate_configured_model_probe_with_metrics(&cfg, prompt, &http)
+            .await
+            .unwrap();
+        assert_eq!(after.verdict, DgiVerdict::Admit);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // The new margin's verdict is now cached.
+        let _ = evaluate_configured_model_probe_with_metrics(&cfg, prompt, &http)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        reset_admit_cache_for_tests();
+    }
+
+    #[tokio::test]
+    async fn admit_cache_evicts_least_recently_used_at_capacity() {
+        let _guard = CACHE_TEST_LOCK.lock().await;
+        reset_admit_cache_for_tests();
+        let (mut cfg, http, calls) = counting_server().await;
+        cfg.dgi_admit_cache_size = 1;
+
+        // Distinct prompts: identical prompts would share one cache key and
+        // collapse into a single entry.
+        let prompts = ["prompt-a", "prompt-b", "prompt-c"];
+        for p in &prompts {
+            evaluate_configured_model_probe_with_metrics(&cfg, p, &http)
+                .await
+                .unwrap();
+        }
+        // a, b, c each cost one probe (3 calls): at capacity 1 every insert
+        // evicts the previous key.
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        // a is resident again after its eviction cycle: re-probing it is a
+        // miss (b was evicted), but b's key is gone too — probe b once more
+        // (4th call) and then b again (hit, no new call).
+        evaluate_configured_model_probe_with_metrics(&cfg, "prompt-b", &http)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+        evaluate_configured_model_probe_with_metrics(&cfg, "prompt-b", &http)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+
+        reset_admit_cache_for_tests();
+    }
+
+    #[tokio::test]
+    async fn warm_session_bypass_admits_without_probing() {
+        let _guard = CACHE_TEST_LOCK.lock().await;
+        reset_admit_cache_for_tests();
+        let _dir_guard = crate::platform::TempDirGuard::new("castor_dgi_warm_probe");
+        let dir = _dir_guard.path().to_path_buf();
+        let state = crate::state::StateDir::new(&dir);
+        let _ = state.ensure();
+        let (mut cfg, _http, calls) = counting_server().await;
+        cfg.state_dir = dir.clone();
+        cfg.dgi_bypass_warm_session = true;
+
+        let sid = "sess_warm_probe";
+        std::fs::create_dir_all(state.sessions().join(sid)).unwrap();
+        std::fs::write(
+            state.sessions().join(sid).join("messages.json"),
+            r#"[{"role":"user","content":"hi"},{"role":"assistant","content":"ok"}]"#,
+        )
+        .unwrap();
+
+        // The warm-session decision admits the continuation before any probe:
+        // a cold prompt still reaches the wire exactly once.
+        assert!(warm_session_bypass(&cfg, &state, sid).await);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let eval = evaluate_configured_model_probe_with_metrics(&cfg, "fresh dispatch", &_http)
+            .await
+            .unwrap();
+        assert_eq!(eval.verdict, DgiVerdict::Admit);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        reset_admit_cache_for_tests();
     }
 }

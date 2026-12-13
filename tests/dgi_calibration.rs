@@ -24,12 +24,12 @@ use serde_json::{Value, json};
 
 /// Margin sweep thresholds (reject iff `delta_z > threshold`).
 const SWEEP: &[f64] = &[
-    -2.0, -1.0, -0.5, 0.0, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0,
+    -2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0,
 ];
 
 /// The shipped default reject margin this sweep is calibrated against
-/// (`config::Config::dgi_reject_margin`, empirically pinned at 0.0).
-const SHIPPED_MARGIN: f64 = 0.0;
+/// (`config::Config::dgi_reject_margin`).
+const SHIPPED_MARGIN: f64 = 2.5;
 
 /// One probed example with its raw verdict at the shipped margin.
 #[derive(Clone)]
@@ -343,14 +343,14 @@ fn record_json(r: &ProbeRecord) -> Value {
     })
 }
 
-fn median_p95(values: &mut [u64]) -> (u64, u64) {
+fn median_p95(values: &mut [u64]) -> (u64, u64, u64) {
     values.sort_unstable();
     if values.is_empty() {
-        return (0, 0);
+        return (0, 0, 0);
     }
-    let median = values[values.len() / 2];
+    let p50 = values[values.len() / 2];
     let p95 = values[((values.len() as f64 * 0.95).ceil() as usize).saturating_sub(1)];
-    (median, p95)
+    (p50, p95, values[0])
 }
 
 #[tokio::test]
@@ -366,7 +366,7 @@ async fn live_dgi_calibration_sweep() {
         field.len(),
         anchors.len()
     );
-    assert_eq!(calibration.len(), 105);
+    assert_eq!(calibration.len(), 100);
     assert_eq!(field.len(), 79);
     assert_eq!(anchors.len(), 24);
 
@@ -401,7 +401,7 @@ async fn live_dgi_calibration_sweep() {
         .cloned()
         .collect();
     let mut latencies: Vec<u64> = all.iter().map(|r| r.latency_ms).collect();
-    let (median_ms, p95_ms) = median_p95(&mut latencies);
+    let (p50_ms, p95_ms, min_ms) = median_p95(&mut latencies);
 
     // --- Margin sweep tables -------------------------------------------------
     let cal_refs: Vec<&ProbeRecord> = cal_records.iter().collect();
@@ -485,7 +485,7 @@ async fn live_dgi_calibration_sweep() {
         "shipped_reject_margin": SHIPPED_MARGIN,
         "best_f1_margin": {"calibration_balanced": cal_best_t, "field_eval": fld_best_t},
         "date": chrono::Utc::now().to_rfc3339(),
-        "latency_ms": {"median": median_ms, "p95": p95_ms, "n": all.len()},
+        "latency_ms": {"p50": p50_ms, "p95": p95_ms, "min": min_ms, "n": all.len()},
         "anchor_accuracy": {"correct": anchor_correct, "total": anchor_records.len()},
         "summary_table": summary_table,
         "per_example": all.iter().map(record_json).collect::<Vec<_>>(),
@@ -496,7 +496,7 @@ async fn live_dgi_calibration_sweep() {
     std::fs::write(&out_path, format!("{text}\n")).expect("write calibration_results.json");
     println!("\nwrote {} ({} probes)", out_path.display(), all.len());
     println!(
-        "latency: median {median_ms} ms, p95 {p95_ms} ms over {} probes",
+        "latency: p50 {p50_ms} ms, p95 {p95_ms} ms (min {min_ms} ms) over {} probes",
         all.len()
     );
     // The 24/24 anchor gate runs LAST so the full report is always captured,

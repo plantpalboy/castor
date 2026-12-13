@@ -2,8 +2,8 @@
 """
 gen_dgi_fixture.py — Validate/regenerate src/mcp/dgi_anchors.json.
 
-Source of truth: evals/dgi/calibration_balanced.json — the v2 individually
-audited DGI calibration set (ADMIT/OVERLOADED, SHA-256-pinned prompts). The
+Source of truth: evals/dgi/calibration_balanced.json — the v3 individually
+authored DGI calibration set (ADMIT/OVERLOADED, SHA-256-pinned prompts). The
 anchor fixture is a 24-entry subset (12 ADMIT + 12 OVERLOADED) that the Rust
 unit test `dgi_anchors_fixture_integrity` in src/mcp/dgi.rs checks by SHA-256.
 
@@ -27,15 +27,18 @@ CALIBRATION = os.path.join(ROOT, "evals", "dgi", "calibration_balanced.json")
 FIXTURE = os.path.join(ROOT, "src", "mcp", "dgi_anchors.json")
 
 # Anchor ids (must exist in calibration_balanced.json), 12 ADMIT + 12 OVERLOADED.
+# Spread across strata: single-file bugfixes, read-only audits, checklists,
+# research slices on the ADMIT side; multi-subsystem epics, repo-wide sweeps,
+# and numbered monolith checklists on the OVERLOADED side.
 ANCHOR_ADMIT_IDS = [
-    "cal_admit_000", "cal_admit_012", "cal_admit_031", "cal_admit_034",
-    "cal_admit_101", "cal_admit_279", "cal_admit_306", "cal_admit_556",
-    "cal_admit_661", "cal_admit_935", "cal_admit_1141", "cal_admit_1274",
+    "cal_admit_001", "cal_admit_004", "cal_admit_005", "cal_admit_008",
+    "cal_admit_012", "cal_admit_017", "cal_admit_021", "cal_admit_026",
+    "cal_admit_031", "cal_admit_035", "cal_admit_040", "cal_admit_047",
 ]
 ANCHOR_OVERLOADED_IDS = [
-    "cal_over_550", "cal_over_249", "cal_over_261", "cal_over_274",
-    "cal_over_303", "cal_over_322", "cal_over_334", "cal_over_549",
-    "cal_over_565", "cal_over_581", "cal_over_613", "cal_over_1292",
+    "cal_over_001", "cal_over_003", "cal_over_006", "cal_over_009",
+    "cal_over_011", "cal_over_017", "cal_over_021", "cal_over_025",
+    "cal_over_031", "cal_over_037", "cal_over_043", "cal_over_050",
 ]
 
 

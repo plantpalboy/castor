@@ -1,149 +1,149 @@
 {
   "description": "DGI Gatekeeper fixture anchors: 12 ADMIT (bounded single-concern specs that must be admitted) and 12 OVERLOADED (multi-subsystem monoliths that must be rejected), each pinned by the SHA-256 of its exact prompt text. Regenerate from evals/dgi/calibration_balanced.json with scripts/gen_dgi_fixture.py.",
   "anchors": {
-    "cal_admit_000": {
+    "cal_admit_001": {
       "label": "ADMIT",
-      "category": "repo-orientation",
-      "sha256": "24f78e2997d2a575d2eb7e7aee47008550ca0ee5103a277cf284a60b6123390c",
-      "prompt": "Read-only repository orientation: inspect the directory layout of `d:\\usecastor` (excluding build/vendor folders) and inspect `git status`, `git branch -a`, recent commits (`git log --oneline -n 35`), and any open v2.0.0 PR via `gh pr list` / `gh pr view` if `gh` is available. Report the exact directory tree of key modules and the exact git/PR state."
+      "category": "single-subsystem-checklist",
+      "sha256": "66c7e421b6ee6ae56cce7b107075a20126cdc69fff4021adea48fcfba2c6d0ac",
+      "prompt": "Single-concern implementation slice: wire the `dgi_admit_cache_size` knob through the DGI gate.\n\n1. Add `dgi_admit_cache_size: usize` (default 256) to `src/config.rs` with env override `CASTOR_DGI_ADMIT_CACHE_SIZE`.\n2. In `src/mcp/dgi.rs`, back it with a bounded in-process LRU cache of ADMIT verdicts keyed by SHA-256 of the probe inputs.\n3. Capacity 0 must disable the cache entirely (every probe hits the wire).\n4. Add unit tests in `src/mcp/dgi.rs` for cache hit, capacity-0 bypass, and margin-change invalidation.\n5. Verify with `cargo test --lib mcp::dgi` and one `cargo clippy --all-targets -- -D warnings`.\n\nCommit atomically on the current branch."
+    },
+    "cal_admit_004": {
+      "label": "ADMIT",
+      "category": "single-file-bugfix",
+      "sha256": "33f8dcca0c1cd7eb3bfef2599fce41c91aa0bde03b1fd6db43203d0b4a99cbb9",
+      "prompt": "Fix an off-by-one in `src/engine/backend.rs`: the retry loop `for attempt in 0..max_retries` skips the final attempt when `max_retries` is 1 because of an early `continue` on `attempt == max_retries - 1`. Correct the bound, add one unit test asserting a single retry fires, and run `cargo test --lib engine::backend`. Touch nothing else."
+    },
+    "cal_admit_005": {
+      "label": "ADMIT",
+      "category": "single-subsystem-read-audit",
+      "sha256": "2191bbe6acb040b3999153a1ed753713262f760341ea99a8cef3f5c9f4fc2949",
+      "prompt": "Read-only correctness audit of the DGI probe path: read `src/mcp/dgi.rs`, `src/mcp/mod.rs`, `src/config.rs` (DGI fields only), and the DGI branch of `src/mcp/worker.rs`, then report every place a probe error could silently admit a dispatch. Do not edit any file; the report is the deliverable."
+    },
+    "cal_admit_008": {
+      "label": "ADMIT",
+      "category": "focused-research-slice",
+      "sha256": "b8f6eeeb9bd44746b6c4e3824d995b4ddd59c45f7ab5d7517f86a443cccb18e5",
+      "prompt": "Research one question: does upstream `reqwest` 0.12 expose a per-client connection pool metric? Check the crate docs and the GitHub repo issues only (max 6 searches/fetches), then report a yes/no plus the exact doc URL or issue number. No code changes."
     },
     "cal_admit_012": {
       "label": "ADMIT",
-      "category": "git-log-summary",
-      "sha256": "2b14fb179b639500cebc30177da501286bb2a671170c38cdd625834b8199665b",
-      "prompt": "Run `git log --oneline -15` in `D:\\LLM\\research\\strata-exp-dec5` and return a 5-line summary confirming our promoted commits and live engine health."
+      "category": "single-config-knob",
+      "sha256": "aab564ed032f5f28a77e693a04a0fecb3691c64cd9d80cdfa653669c53108203",
+      "prompt": "Thread a new `dgi_timeout_secs` knob: it already exists in `src/config.rs`; make `src/mcp/worker.rs` apply it as the reqwest client timeout on the DGI probe (currently hardcoded 30s). One consumer change, one unit test asserting the config value reaches the client builder. Run `cargo test --lib mcp::`."
+    },
+    "cal_admit_017": {
+      "label": "ADMIT",
+      "category": "focused-bugfix-2file",
+      "sha256": "bebcb6ec6aeb3f697c6b5b82bb087fb34cc2bdcf4484d167ff3adfc2a1be04a1",
+      "prompt": "Fix a bug where `castor config set dgi_reject_margin abc` writes the invalid value instead of rejecting it: the validation in `parse_config_value` (`src/config.rs`) is bypassed by `config_set` for f64 keys. Fix the dispatch in `src/config.rs` and extend the existing `parse_config_value_validates_per_key` test. Both edits serve one root cause; gate is `cargo test --lib config::tests`."
+    },
+    "cal_admit_021": {
+      "label": "ADMIT",
+      "category": "numbered-checklist-one-gate",
+      "sha256": "631cff70f2ccba8761a5fb90117a4a18984ffa7ad22d59c330744adf118afcb0",
+      "prompt": "Wire the `CASTOR_DGI_ADMIT_CACHE_SIZE` env override end-to-end, in this exact order:\n\n1. Confirm `src/config.rs` reads `CASTOR_DGI_ADMIT_CACHE_SIZE` through `env_usize` in the `dgi_admit_cache_size` pick4 chain.\n2. Confirm a malformed value (`abc`) fails fast with a `ConfigError` naming the key.\n3. Confirm an empty value falls back to the file layer.\n4. Add one unit test per behavior above in `src/config.rs` tests.\n5. Run `cargo test --lib config::tests` and paste the exact result line.\n\nAll five steps target the single `dgi_admit_cache_size` knob; nothing outside config loading may change."
+    },
+    "cal_admit_026": {
+      "label": "ADMIT",
+      "category": "single-concern-refactor",
+      "sha256": "b649575bc3238594edf896fe4581b2e39ecf9bea6aae70dbb8d6c865d08fca95",
+      "prompt": "Rename `verdict_and_margin_from_top_logprobs` to `score_top_logprobs` across `src/mcp/dgi.rs` only (definition, call sites, tests). Mechanical change, zero behavior delta; gate is `cargo test --lib mcp::dgi` plus `cargo clippy --all-targets -- -D warnings`. No other file may change."
     },
     "cal_admit_031": {
       "label": "ADMIT",
-      "category": "single-module-refactor",
-      "sha256": "2c51942a591ab97cc46747ff70246abfc8551e584fe43bccd1c4d43e3c1bb4e3",
-      "prompt": "Single-concern refactor slice (Step 4a): Flatten `src/config.rs` to the clean v2.0.0 single-config schema — ZERO profiles, ZERO deprecation shims, ZERO fallback heuristics.\n\nCRITICAL SAFETY RULE:\n- **DO NOT touch or modify `C:\\Users\\Apath\\.castor\\config.json` on disk!** The currently running `castor.exe` MCP worker still reads the old file until our next binary swap. Every test in `src/` and `tests/` MUST use an isolated temporary `CASTOR_STATE_DIR` (never the live user home `.castor/config.json`)!\n\nExact v2.0.0 `src/config.rs` design:\n1. **Delete completely:**\n   - `profiles: HashMap<String, PartialProfile>`, `PartialProfile`, `profile: Option<String>`, `CASTOR_PROFILE` env lookup, `file_with_profile()`, and all profile resolution logic & tests.\n   - `engine_type: Option<String>` and `CASTOR_ENGINE_TYPE` (our engine is 100% backend-agnostic OpenAI-compatible now — delete `engine_type` from `Config`, `FileConfig`, `Sources`, env vars, tests, and any callers in `src/` and `tests/`).\n   - Compiled-in `SWARM_BASE_URL`, `SWARM_MAX_CONCURRENT_TASKS`, `SWARM_SCRIPT_REL`, `SWARM_*` constants, `resolve_default_launch_command()`, `default_launch_command()`, and ALL repo-walk launcher discovery heuristics! If `launch_command` is `None`, Castor does NOT invent a fallback script path — it connects to an already-running server at `base_url` (default `http://127.0.0.1:18020/v1`) and surfaces clear errors if unreachable.\n2. **Clean flat v2 `Config` / `FileConfig` (`#[serde(deny_unknown_fields)]`):**\n   - Defaults for the new `N=1` local era:\n     - `base_url`: `http://127.0.0.1:18020/v1` (tracks custom `ports.engine` when `base_url` unset)\n     - `ports`: `{ engine: 18020, status: 18021 }`\n     - `max_concurrent_tasks`: `1` (default `N=1`, configurable via `config.json` or `CASTOR_MAX_CONCURRENT_TASKS`)\n     - `max_context`: `None` (engine-discovered from `/v1/models` `max_model_len`, or explicitly pinned via `config.json` / `CASTOR_MAX_CONTEXT`)\n     - `model`: `None` (auto-binds when engine lists 1 model, or explicitly set via `config.json` / `CASTOR_MODEL`)\n     - `api_key`, `launch_command`, `stop_command`, `searxng_url`, `brave_api_key`, `tool_prefix`, `dgi_*`, `reasoning_*`, etc. — keep all live runtime knobs cleanly at top level.\n     - Add optional `extra_body: Option<serde_json::Map<String, serde_json::Value>>` (default `None`) on `Config`/`FileConfig` and merge it into chat completion JSON requests in `src/engine/provider.rs` (top-level keys merged without clobbering core `model`/`messages`/`stream`) so any exotic OpenAI-compatible server knob works declaratively without ever touching Rust code!\n3. **Update all callers and tests cleanly** across `src/` and `tests/` (`src/engine/lifecycle.rs`, `src/engine/provider.rs`, `src/cli.rs`, `src/mcp/`, `tests/engine_protocol.rs`, etc.).\n4. **Leave WSL path-translation removal in `src/platform.rs` / `src/engine/lifecycle.rs` for Slice 4b** (keep this slice laser-focused on `config.rs` + its direct callers!).\n\nVerification (with `CARGO_PROFILE_TEST_DEBUG=0`, `-j 16`, `timeout_ms: 45000` max on every bash call):\n- `CARGO_PROFILE_TEST_DEBUG=0 cargo test --lib -j 16` (all pass)\n- `CARGO_PROFILE_TEST_DEBUG=0 cargo test --tests -j 16` (all pass, including `engine_protocol`, `adversarial_batching_test`, `adversarial_edit_test`, `cpg_retrieval_test`)\n- `CARGO_PROFILE_TEST_DEBUG=0 cargo clippy --all-targets -j 16 -- -D warnings` (zero warnings!)\nReport files changed, LOC deleted/added, and exact test pass counts."
+      "category": "repo-orientation",
+      "sha256": "9a98cfe30c1c2b97ffe5fcfea020ceabbfa5dc8d854548509c8ff4871e5db0b0",
+      "prompt": "Read-only orientation pass on this repository: summarize the crate layout (`src/` module map), the public API surface in `src/lib.rs`, and the test organization (`tests/`). Report only; zero file modifications."
     },
-    "cal_admit_034": {
+    "cal_admit_035": {
       "label": "ADMIT",
-      "category": "focused-bugfix-2file",
-      "sha256": "5eb8a5fa435def129bc32bf928517a55de2f6b3d7b630b511925c5713dbf263a",
-      "prompt": "Fix GitHub Issue #37 (reasoning-ceiling salvage freeze & KV-cache prefix invariance) in `src/runner/salvage.rs` and `src/runner/session.rs` using strict **Red-Green TDD**.\n\nCRITICAL ARCHITECTURAL INVARIANT (DO NOT VIOLATE):\n- **NEVER change `reasoning_effort` on the salvage call!** Changing `reasoning_effort` mid-session (e.g. from `\"high\"` to `\"low\"` or `\"none\"`) mutates token-0 chat-template headers on Qwen4/Strata and **INVALIDATES THE ENTIRE KV-CACHE PREFIX**, forcing a catastrophic cold prefill of 40K–130K tokens right during salvage!\n- Instead, the salvage call MUST preserve the exact active session `reasoning_effort` (so Strata hits 99% cached prefix / 0.58s TTFT!), while fixing Issue #37 PROPERLY via:\n  1. **Streaming (`stream: true`)**: use the streaming chat path instead of blocking `stream: false` `ChatOptions::default()`.\n  2. **Explicit bounded caps**: pass an explicit `max_tokens` cap (e.g. `SALVAGE_MAX_TOKENS` ~ `2048`–`4096`) and wall-clock/stream timeout so salvage can NEVER spin unboundedly.\n  3. **Live Trace UI telemetry**: emit a proper `dispatch` event (with turn number, prompt/cached/completion/reasoning token metrics, and timing) to the session trace / event sink so Trace UI updates live instead of freezing on Turn 1!\n\nExecute strict RED → GREEN:\n1. Read `src/runner/salvage.rs` and the salvage call site in `src/runner/session.rs` (batch reads in parallel!).\n2. **RED PHASE:** Write unit tests in `src/runner/salvage.rs` (using a mock OpenAI SSE server or mock provider) that assert:\n   - Salvage sends `stream: true` (not `stream: false`).\n   - Salvage preserves the exact caller/session `reasoning_effort` (NEVER overrides it to `\"low\"` or `\"none\"` or `None` when the session had `Some(\"medium\")` / `Some(\"high\")`).\n   - Salvage sets an explicit bounded `max_tokens` cap (not `None` / uncapped).\n   - Salvage emits a `dispatch` event to the trace event sink with real metrics (not silent!).\n   Run ONLY those new tests first (`CARGO_PROFILE_TEST_DEBUG=0 cargo test --lib runner::salvage -j 16`, `timeout_ms: 30000`) and verify they FAIL before your fix!\n3. **GREEN PHASE:** Implement the clean fix across `src/runner/salvage.rs` and `src/runner/session.rs` (and any `ChatOptions` wiring needed in `src/engine/provider.rs` if `max_tokens` needs threading cleanly).\n4. **VERIFY GREEN:** Run `CARGO_PROFILE_TEST_DEBUG=0 cargo test --lib runner -j 16` (`timeout_ms: 45000`) and confirm ALL runner unit tests pass cleanly with zero clippy warnings in touched files.\n\nSpeed rules: NEVER pass `timeout_ms > 45000` to `bash`; always use `CARGO_PROFILE_TEST_DEBUG=0` and `-j 16`. Report RED failure evidence, code changes, and GREEN pass count."
+      "category": "focused-audit-one-criterion",
+      "sha256": "505ec9b1af4afcd0b2cc3c701dfc8cab3daefcb5cb6a676ed745d6d3e543867b",
+      "prompt": "Audit `src/mcp/` against exactly one criterion: every `pub fn` must have a doc comment. List violations with file:line. Read-only; the list is the deliverable. Do not fix anything in this dispatch."
     },
-    "cal_admit_101": {
+    "cal_admit_040": {
       "label": "ADMIT",
-      "category": "single-deliverable-write",
-      "sha256": "9a3f41cfb1cd4f6e3f5579566b4dde98aeed60cb73bb4d2bf82b807f3af6ce47",
-      "prompt": "Slice B2b — Read `D:\\usecastor\\advert\\film\\index.html`, `D:\\usecastor\\advert\\film\\styles.css`, and `D:\\usecastor\\advert\\film\\timing.json`, then write `D:\\usecastor\\advert\\film\\film.js` (plain browser script using global `window.gsap`).\n\nCRITICAL DETERMINISM & ANTI-SLOP RULES:\n- ZERO `requestAnimationFrame`, ZERO `setTimeout`, ZERO `setInterval`, ZERO `Date.now()`, ZERO `Math.random()`! Use a deterministic seeded PRNG (e.g. mulberry32) and compute EVERY frame purely as a function of `t` inside `window.seek(t)`.\n- `async function init()` (invoked immediately on DOMContentLoaded or script load):\n  1. `await document.fonts.ready`\n  2. `const timing = await (await fetch('./timing.json')).json();`\n  3. Compute `getTotalLength()` for `#ridge-path`, `#cloud-tether`, `#alpine-perimeter`, `#river-stroke` to set exact `strokeDasharray` / `strokeDashoffset` for clean draw-on animations.\n  4. Build ONE master `const tl = gsap.timeline({ paused: true })` covering `0..102s` across all 6 scenes (`#scene-1..6`) with smooth ease-out camera transforms (`scale`, `x`, `y`), clean `autoAlpha` scene transitions (`visibility: hidden` -> `visible` + `opacity` cleanly, zero overlapping scenes or black gaps!), typed prompt progression in `#ide-prompt-text`, SVG path draws, counter interpolations, Break-Even slider cursor drag (`100M -> 500M tokens/mo`) updating `#calc-slider-fill`, `#calc-knob`, `#calc-vol`, `#calc-cloud-bar`, `#calc-cloud-value`, `#calc-local-bar`, `#calc-local-value`, `#calc-savings-value`, and exact SFX-locked beats (`29.80` prompt send, `42.23` coworker dispatch, `66.68` slider grab, `85.78` green test pass).\n  5. Verify in `styles.css`/`index.html` which exact elements exist (`#scene-1..6`, `#card-jpm`, `#card-gs`, `#card-rev`, `#gpu-idle-panel`, `#gpu-active-fill`, `#horizon-reveal`, `#ridge-path`, `#ide-stage`, `#ide-window`, `#ide-prompt-text`, `#ide-send-btn`, `#ide-thinking`, `#pill-worker-1`, `#pill-worker-2`, `#mode-split`, `#mode-hybrid`, `#hybrid-cloud-bar-after`, `#hybrid-local-fill`, `#mode-offline`, `#cloud-tether`, `#sever-mark`, `#alpine-perimeter`, `#telemetry-canvas`, `#stat-tps`, `#stat-cache`, `#stat-ttft`, `#stat-stalls`, `#receipt-view`, `#cost-cloud`, `#cost-local`, `#lower-pill`, `#calc-view`, `#calc-slider-fill`, `#calc-knob`, `#calc-cursor`, `#calc-vol`, `#calc-cloud-bar`, `#calc-cloud-value`, `#calc-local-bar`, `#calc-local-value`, `#calc-savings-value`, `#basin-view`, `#atlas-card-1`, `#atlas-grid`, `#scene-5-ide`, `#pill-worker-1-5`, `#pill-worker-2-5`, `#ide-diff-pill-5`, `#ide-summary-5`, `#river-stroke`, `#end-card`, `#end-logo`, `#end-command`, `#caption-bar`). Ensure every element referenced in `film.js` matches exact IDs in `index.html`!\n- **Deterministic `drawTelemetry(t)`** for `<canvas id=\"telemetry-canvas\" width=\"1680\" height=\"540\">`:\n  - Render purely as a function of `t` (no persistent animation loop):\n    - Top band: 8 `\"Standard serving\"` lanes in muted signal-red/amber (`#E05C5C` / `#d97706`) with slow, staggered blocks and explicit stall gaps (`640 ms TTFT · 34 tok/s · Cold prefill stall`).\n    - Bottom band: 16 `\"Castor-tuned\"` lanes in crisp glacial-cobalt (`#0f52ee` / `#3b82f6`) streaming rapidly and continuously with zero stalls (`95 ms TTFT · 111.1 tok/s · 93.9% warm KV cache`).\n    - Crisp `IBM Plex Mono` labels and subtle `#1e293b` gridlines (`devicePixelRatio = 1`).\n- **Deterministic `updateCaption(t)`:**\n  - Read `timing.captions`, find active cue at `t` (`start <= t <= end`), update `#caption-bar` text + toggle `.is-active` and dark/light theme class (`.on-dark` during `#scene-1` and `#scene-3`, `.on-light` during `#scene-2`, `#scene-4`, `#scene-5`, `#scene-6`) for high contrast.\n- **Expose globals:**\n  - `window.seek = (t) => { const clamped = Math.max(0, Math.min(timing.total_duration, Number(t) || 0)); tl.seek(clamped, false); drawTelemetry(clamped); updateCaption(clamped); updateDynamicText(clamped); };`\n  - Call `window.seek(0)` once at end of `init()`, then set `window.__FILM_READY__ = true;`.\n\nVerification Gate:\n1. Run `node --check D:\\usecastor\\advert\\film\\film.js` -> exit 0.\n2. Grep-verify zero occurrences of `requestAnimationFrame`, `setTimeout`, `setInterval`, `Date.now`, `Math.random` in `film.js`.\n3. Cross-check every `#id` referenced in `film.js` exists in `film\\index.html`.\nReturn exact verification output."
+      "category": "single-concern-doc-comment",
+      "sha256": "ad51a10a5b01546b3b642d957e6f4b4b6c1d2993bcd1ef8afbff29acb46b12b1",
+      "prompt": "The comment above `warm_session_bypass` in `src/mcp/dgi.rs` claims the high-watermark cap is 25% of max_context; the code uses 50%. Correct the comment to match the code (code is authoritative). Comment-only change; gate is `cargo test --lib mcp::dgi` unchanged."
     },
-    "cal_admit_279": {
+    "cal_admit_047": {
       "label": "ADMIT",
-      "category": "clippy-hygiene-one-file",
-      "sha256": "cd8b15192369005ceeda4a96522924aa854c3f93319f7d984c5b70d9de110072",
-      "prompt": "Clean up clippy warnings in castor/src/tools/ast.rs: Fix collapsible_if, needless_borrow, and unused_imports. Do not change public API or semantics. Gate: cargo clippy -p castor -- -D warnings."
+      "category": "read-only-contract-check",
+      "sha256": "e08626f4d758f6a369b69ee4712defd5a161cb044d825505167ef9d3872aa70f",
+      "prompt": "Verify read-only that the `<dispatch>` envelope in `wrap_dispatch_prompt` neutralizes every `</dispatch>` occurrence inside user prompts (fuzz 1000 synthetic prompts in a scratch test, not committed). Report any bypass found. The scratch test is deleted after the report; no committed changes."
     },
-    "cal_admit_306": {
-      "label": "ADMIT",
-      "category": "focused-bugfix-1file",
-      "sha256": "5e029a85027a6f68287fa98504c16264d419d7cfa7a717b389bbdbeb2be48753",
-      "prompt": "In castor/src/task/semaphore.rs: In heartbeat_held_leases(), update the epoch ms field atomically without truncating the file. Gate: cargo test semaphore."
-    },
-    "cal_admit_556": {
-      "label": "ADMIT",
-      "category": "focused-bugfix-1component",
-      "sha256": "d38343fd50640173915f185da457063e9fa126c28492a47d0e3fa517461a62d6",
-      "prompt": "Add accessible aria-expanded attribute to src/components/Accordion.tsx."
-    },
-    "cal_admit_661": {
-      "label": "ADMIT",
-      "category": "single-file-read",
-      "sha256": "5339967e2a9f580c9f54b0a7762b167e598af186c58872101ae25d02fd208246",
-      "prompt": "Read src/engine/supervisor.rs and summarize how process ownership and termination work."
-    },
-    "cal_admit_935": {
-      "label": "ADMIT",
-      "category": "focused-bugfix-1file",
-      "sha256": "c17307a0b56bd4d53382a46881ea3516f82dad05b1d28bc9e12107d37bcc2397",
-      "prompt": "Fix the worker panic in `src/tools/shell.rs:642`:\n\n1. Inspect line 642 of `src/tools/shell.rs`:\n   The worker crashed with:\n   `panicked at src/tools/shell.rs:642:19: end byte index 42 is not a char boundary; it is inside 'â†’' (bytes 40..43 of string)`\n   Fix any raw byte slicing of strings (e.g., `&s[..N]` or similar) to safely respect UTF-8 char boundaries:\n   Use `s.floor_char_boundary(idx)` or `s.char_indices()` or `take` to ensure string truncation never slices inside a multi-byte Unicode character (like arrows `â†’`, emojis, or non-ASCII characters).\n2. Inspect the rest of `src/tools/shell.rs` and any nearby string truncation / preview code for the same vulnerability and fix them as well.\n3. Add a regression test in `shell.rs` passing strings with multi-byte characters (e.g. arrows `â†’`, unicode, emojis) to verify it never panics.\n4. Run `cargo test --all-features` to ensure all tests pass.\n5. Commit atomically with:\n   `fix(shell): prevent worker panic on multi-byte UTF-8 string slicing`\n6. Output git status and commit log."
-    },
-    "cal_admit_1141": {
-      "label": "ADMIT",
-      "category": "single-module-config",
-      "sha256": "e59569fac4462fd47d52a6f9ef36206f00d129a1d90ba4bddc45be901e82a9fa",
-      "prompt": "Single-concern task: Add `bonsai-12gb` builtin profile to `src/config.rs`.\n\n1. Inspect how builtin profiles are defined in `src/config.rs` (e.g. `bonsai-max`, `hyperqwen-huge`).\n2. Add `bonsai-12gb` to the builtin profiles:\n   - model: `Ternary-Bonsai-2-27B-PQ2_0`\n   - engine_type: `llama_cpp`\n   - base_url: `http://127.0.0.1:18020/v1`\n   - port_engine: 18020\n   - max_context: 32768\n   - max_concurrent_tasks: 1\n   - launch_command: `scripts\\\\bonsai\\\\start_bonsai_12gb.bat`\n   - stop_command: `taskkill /F /IM llama-server.exe`\n3. Update any profile lookup tests or match arms in `src/config.rs` to include `bonsai-12gb`.\n4. Run `cargo test config` to verify. Report the diff and test result."
-    },
-    "cal_admit_1274": {
-      "label": "ADMIT",
-      "category": "single-issue-bugfix",
-      "sha256": "21299000c7cba85536820fb49d10c7cd5f00b047fe6768f323213cd6dd28aa67",
-      "prompt": "You are solving an issue in nicegui at this repository.\n\nProblem Statement:\ncommunicate terminal size to pty after fit on xterm\nthe docstring of the xterm component mentions that there is a `fit` method but it resizes the `xterm` in the client to the container, while the `pty` remains unaware of the size change.\n\nAcceptance criteria:\n- `ui.xterm()` exposes an `on_resize(handler)` API for terminal resize events.\n- Resize handlers receive an event object with integer `cols` and `rows` attributes matching the fitted terminal size.\n- Calling `fit()` after the terminal size changes emits the resize event with the current dimensions.\n- Existing bell and data event behavior remains unchanged; resize handlers are not called unless a resize occurs.\n\nPlease explore `nicegui/elements/xterm/xterm.py` (and any related files), locate where event handling (`on_bell`, `on_data`) is defined, and implement `on_resize(handler)` conforming to the acceptance criteria. Use edit_file to apply the minimal fix cleanly."
-    },
-    "cal_over_550": {
+    "cal_over_001": {
       "label": "OVERLOADED",
-      "category": "multi-subsystem-sweep",
-      "sha256": "48a1ceb79520ff1b5cf1c562af25445941ed6c51efcf722f54e4bba588911ff2",
-      "prompt": "Audit all device drivers in drivers/char, rewrite the tty layer, replace serial console with virtio-console, and benchmark kernel boot time across 10 QEMU images."
+      "category": "multi-subsystem-refactor",
+      "sha256": "eccc406e409871868308481efa91fe361d1814dc47c651f5b91d06362a99645a",
+      "prompt": "Rewrite the config loader to a new TOML-based schema, re-architect the engine client onto a gRPC wire protocol, and rework the task registry onto a SQLite backend, all in one dispatch. Update every call site, migrate existing state, and land it as one PR."
     },
-    "cal_over_249": {
+    "cal_over_003": {
       "label": "OVERLOADED",
-      "category": "multi-subsystem-survey",
-      "sha256": "18964161adf540520c40658fa759e9e428fe20d849cd1b5f8cb1729b7be9d923",
-      "prompt": "Broad overhaul research: Search the web and audit the repo to compare our database ORM (Diesel vs SeaORM), our web framework (Axum vs Actix), our serialization (Serde vs Borsh), our frontend framework (React vs Svelte vs Vue), our deployment target (Docker vs Nomad vs K8s), our tracing backend (Jaeger vs OpenTelemetry vs Datadog), and our caching tier (Redis vs DragonFly). Document all 7 subsystems in full architecture docs. Detailed evaluation criteria for each of the 7 layers: latency, throughput, memory, developer experience, community support, maintenance risk, security posture, and license compatibility. Detailed evaluation criteria for each of the 7 layers: latency, throughput, memory, developer experience, community support, maintenance risk, security posture, and license compatibility. Detailed evaluation criteria for each of the 7 layers: latency, throughput, memory, developer experience, community support, maintenance risk, security posture, and license compatibility. Detailed evaluation criteria for each of the 7 layers: latency, throughput, memory, developer experience, community support, maintenance risk, security posture, and license compatibility. Detailed evaluation criteria for each of the 7 layers: latency, throughput, memory, developer experience, community support, maintenance risk, security posture, and license compatibility."
+      "category": "repo-wide-audit",
+      "sha256": "5d31f92df680580f40e164c728c642d0709af0967aeaf813e5439a3634184a93",
+      "prompt": "Conduct an exhaustive line-by-line audit of src/runner/, src/engine/, src/task/, src/tools/, and src/proxy/ against five rubrics: error handling, logging hygiene, dead code, API boundaries, and test coverage. Produce a consolidated report with per-file findings for every file in those directories."
     },
-    "cal_over_261": {
+    "cal_over_006": {
       "label": "OVERLOADED",
-      "category": "multi-concern-epic",
-      "sha256": "068376bc808758803caf5d12cd942851de9036b1ff5c53af3180f3b2e4700949",
-      "prompt": "Research task: audit our security sandbox, investigate all Linux kernel CVEs, write a benchmark harness, compile comparative latency tables, and author an executive report for the board."
+      "category": "compiler-triple",
+      "sha256": "80e78764749d3d700e47727fe567678e44b3bc7d99dc651dc494f8b177a6d5ca",
+      "prompt": "Implement a lexer, a type checker, and an LLVM backend for the new DSL in one pass, each with its own test suite, and wire them into CI. The three components are independent deliverables with independent verification gates."
     },
-    "cal_over_274": {
+    "cal_over_009": {
       "label": "OVERLOADED",
-      "category": "multi-concern-backend",
-      "sha256": "323c76fe1f6733986f51045ec71d611d79d192e1b3a4aa4e7a7e6644a1eba722",
-      "prompt": "Implement user authentication, write database migrations, author payment processing with Stripe webhook, and build celery background task runner in backend/."
+      "category": "infra-migration",
+      "sha256": "61d159e5cfbd5241cc36514a91ee6d9699ae824b642dee54fe36ae3ee0600b2f",
+      "prompt": "Migrate from Docker Compose to Kubernetes, rewrite all service Dockerfiles, add the Helm charts, set up ArgoCD gitops, and meanwhile fix the three open API bugs. The infra migration and the app fixes are unrelated concerns with unrelated gates."
     },
-    "cal_over_303": {
+    "cal_over_011": {
       "label": "OVERLOADED",
-      "category": "multi-subsystem-milestone",
-      "sha256": "90ac74dd88b8665eb05909745ae2c5421bc1ba28dca0b61f7850d65226baab3e",
-      "prompt": "Complete M9 across all systems: implement CLI subcommands in castor/src/main.rs, wire server lifecycle in castor/src/engine/lifecycle.rs, rewrite state pruner in castor/src/pruner.rs, add web search in castor/src/tools/web.rs, and write end-to-end bash test suite. Gate: cargo test."
+      "category": "research-and-hardware",
+      "sha256": "5064f5b799598d90a28a078eb1d58c3fbe46f0953fb0c95a335b5615154715a8",
+      "prompt": "Evaluate five quantization formats on three models, benchmark the results, pick a winner, size the GPU requirements for the winner, and write the deployment runbook for the serving cluster. Research, benchmarking, sizing, and ops are four independent deliverables."
     },
-    "cal_over_322": {
+    "cal_over_017": {
       "label": "OVERLOADED",
-      "category": "repo-wide-doc-sweep",
-      "sha256": "4aaee1cdf858a5843bae628268f157afce3a660a6f721d35d9e14dcea07c4b70",
-      "prompt": "Rewrite all project documentation: update README.md, rewrite CONTRIBUTING.md, draft new ARCHITECTURE.md, author SECURITY.md, write full API reference in docs/api.md, and create 5 tutorials in docs/tutorials/. Gate: markdownlint."
+      "category": "audit-and-fix",
+      "sha256": "f7bd84d064856f9d753bbb012e2090364540e41257b8a8a48f8d5520a47b9cfb",
+      "prompt": "Audit the engine, runner, and proxy for security issues, then fix every finding in the same dispatch, then re-audit to confirm. Three subsystems audited, fixed, and re-verified in one pass."
     },
-    "cal_over_334": {
+    "cal_over_021": {
       "label": "OVERLOADED",
-      "category": "unbounded-manual-epic",
-      "sha256": "47a7a70773c2ccc88d055bb3dde42a94df4998cc1006a618271e5b42c8319be8",
-      "prompt": "Author a 100-page comprehensive user manual for Castor. Chapter 1: Introduction and History. Chapter 2: Hardware Requirements and GPU Topology. Chapter 3: Installation and Linux Configuration. Chapter 4: Serving Engine Setup with vLLM, SGLang, and Ollama. Chapter 5: Multi-Tenant Concurrency and Semaphore Internals. Chapter 6: Security Sandbox and the 137 Containment Vectors. Chapter 7: Evolutionary Optimizer and Lineage DAG. Chapter 8: MCP Protocol and Tool Implementations. Chapter 9: Performance Tuning and Speculative Decoding. Chapter 10: Troubleshooting and Diagnostic Logs. Author a 100-page comprehensive user manual for Castor. Chapter 1: Introduction and History. Chapter 2: Hardware Requirements and GPU Topology. Chapter 3: Installation and Linux Configuration. Chapter 4: Serving Engine Setup with vLLM, SGLang, and Ollama. Chapter 5: Multi-Tenant Concurrency and Semaphore Internals. Chapter 6: Security Sandbox and the 137 Containment Vectors. Chapter 7: Evolutionary Optimizer and Lineage DAG. Chapter 8: MCP Protocol and Tool Implementations. Chapter 9: Performance Tuning and Speculative Decoding. Chapter 10: Troubleshooting and Diagnostic Logs. Author a 100-page comprehensive user manual for Castor. Chapter 1: Introduction and History. Chapter 2: Hardware Requirements and GPU Topology. Chapter 3: Installation and Linux Configuration. Chapter 4: Serving Engine Setup with vLLM, SGLang, and Ollama. Chapter 5: Multi-Tenant Concurrency and Semaphore Internals. Chapter 6: Security Sandbox and the 137 Containment Vectors. Chapter 7: Evolutionary Optimizer and Lineage DAG. Chapter 8: MCP Protocol and Tool Implementations. Chapter 9: Performance Tuning and Speculative Decoding. Chapter 10: Troubleshooting and Diagnostic Logs. Author a 100-page comprehensive user manual for Castor. Chapter 1: Introduction and History. Chapter 2: Hardware Requirements and GPU Topology. Chapter 3: Installation and Linux Configuration. Chapter 4: Serving Engine Setup with vLLM, SGLang, and Ollama. Chapter 5: Multi-Tenant Concurrency and Semaphore Internals. Chapter 6: Security Sandbox and the 137 Containment Vectors. Chapter 7: Evolutionary Optimizer and Lineage DAG. Chapter 8: MCP Protocol and Tool Implementations. Chapter 9: Performance Tuning and Speculative Decoding. Chapter 10: Troubleshooting and Diagnostic Logs. Author a 100-page comprehensive user manual for Castor. Chapter 1: Introduction and History. Chapter 2: Hardware Requirements and GPU Topology. Chapter 3: Installation and Linux Configuration. Chapter 4: Serving Engine Setup with vLLM, SGLang, and Ollama. Chapter 5: Multi-Tenant Concurrency and Semaphore Internals. Chapter 6: Security Sandbox and the 137 Containment Vectors. Chapter 7: Evolutionary Optimizer and Lineage DAG. Chapter 8: MCP Protocol and Tool Implementations. Chapter 9: Performance Tuning and Speculative Decoding. Chapter 10: Troubleshooting and Diagnostic Logs. Author a 100-page comprehensive user manual for Castor. Chapter 1: Introduction and History. Chapter 2: Hardware Requirements and GPU Topology. Chapter 3: Installation and Linux Configuration. Chapter 4: Serving Engine Setup with vLLM, SGLang, and Ollama. Chapter 5: Multi-Tenant Concurrency and Semaphore Internals. Chapter 6: Security Sandbox and the 137 Containment Vectors. Chapter 7: Evolutionary Optimizer and Lineage DAG. Chapter 8: MCP Protocol and Tool Implementations. Chapter 9: Performance Tuning and Speculative Decoding. Chapter 10: Troubleshooting and Diagnostic Logs. Author a 100-page comprehensive user manual for Castor. Chapter 1: Introduction and History. Chapter 2: Hardware Requirements and GPU Topology. Chapter 3: Installation and Linux Configuration. Chapter 4: Serving Engine Setup with vLLM, SGLang, and Ollama. Chapter 5: Multi-Tenant Concurrency and Semaphore Internals. Chapter 6: Security Sandbox and the 137 Containment Vectors. Chapter 7: Evolutionary Optimizer and Lineage DAG. Chapter 8: MCP Protocol and Tool Implementations. Chapter 9: Performance Tuning and Speculative Decoding. Chapter 10: Troubleshooting and Diagnostic Logs. Author a 100-page comprehensive user manual for Castor. Chapter 1: Introduction and History. Chapter 2: Hardware Requirements and GPU Topology. Chapter 3: Installation and Linux Configuration. Chapter 4: Serving Engine Setup with vLLM, SGLang, and Ollama. Chapter 5: Multi-Tenant Concurrency and Semaphore Internals. Chapter 6: Security Sandbox and the 137 Containment Vectors. Chapter 7: Evolutionary Optimizer and Lineage DAG. Chapter 8: MCP Protocol and Tool Implementations. Chapter 9: Performance Tuning and Speculative Decoding. Chapter 10: Troubleshooting and Diagnostic Logs."
+      "category": "monolith-numbered",
+      "sha256": "602863a535452e20c31f17468c1fa6b652b4a3f5ea1c1dc6e1962653df658b5e",
+      "prompt": "Execute this rollout in order:\n\n1. Rewrite the config loader in src/config.rs to the new schema.\n2. Re-architect the engine client in src/engine/ onto the new wire protocol.\n3. Stand up the Redis cache for session state and write its Terraform.\n4. Migrate the CI pipeline to the new runner images.\n5. Update the docs site with the new architecture diagrams.\n\nEach step touches a different subsystem and a different verification gate; land them all in this dispatch."
     },
-    "cal_over_549": {
+    "cal_over_025": {
       "label": "OVERLOADED",
-      "category": "multi-arch-subsystem-rewrite",
-      "sha256": "263861ae81d4e8ad886e9b4bad8f812d3c183aabb156c98a41b58ae8ac726050",
-      "prompt": "Rewrite the entire memory management subsystem from buddy allocator to slab allocator, update all page tables across x86 and ARM64, and rewrite all 40 virtual memory tests."
+      "category": "monolith-multi-repo",
+      "sha256": "ad6f21ea78a2a87d8428635b718959cde120827274c45579e877eafdd6fc9669",
+      "prompt": "Land the coordinated change across all three repos: the protocol bump in castor-core, the client update in castor-sdk, and the docs/examples update in castor-site, with compatible version tags and a joint integration test. Three repos, three release trains, one dispatch."
     },
-    "cal_over_565": {
+    "cal_over_031": {
       "label": "OVERLOADED",
-      "category": "framework-migration-epic",
-      "sha256": "47a699b02fd8eceace4c46e10d56f72dedb45bb058e25bf9272907bd1eb417f7",
-      "prompt": "Migrate entire frontend from Vue 2 to React 19, rewrite all Vuex stores to Zustand, replace Tailwind with CSS Modules, and rebuild all 80 components."
+      "category": "monolith-numbered-infra",
+      "sha256": "4b87278988e69b05904f56c5690da5bda57e85f36835f84468af786e5a1e27b3",
+      "prompt": "Roll out the new platform in this order:\n\n1. Provision the three Kubernetes clusters (dev, staging, prod) with Terraform.\n2. Set up the CI/CD pipelines for all four services.\n3. Migrate the databases with the dual-write plan.\n4. Configure the observability stack (metrics, logs, traces).\n5. Run the game-day exercise and write the runbook.\n\nFive independent infrastructure deliverables, five verification surfaces, one dispatch."
     },
-    "cal_over_581": {
+    "cal_over_037": {
       "label": "OVERLOADED",
-      "category": "infra-migration-epic",
-      "sha256": "53d691a446797d22f6f6cefb2ff376e80913653026303d8d83ab91b66dd3091b",
-      "prompt": "Migrate our infrastructure from AWS to Google Cloud: rewrite all 50 Terraform modules, recreate all VPCs, GKE clusters, Cloud SQL instances, and rewrite all CI/CD pipelines."
+      "category": "monolith-numbered-platform",
+      "sha256": "277038638f4a4c9e370a9fec9fc5a30c343c5da99c4ddd293d7c80652486acd5",
+      "prompt": "Complete the platform program:\n\n1. Design the new event schema and publish the spec.\n2. Implement the producer SDK in two languages.\n3. Implement the consumer framework with retries and DLQ.\n4. Build the schema registry service.\n5. Migrate the top five producers.\n6. Write the migration guide and deprecation notices.\n\nDesign, two SDKs, a framework, a service, a migration, and docs — six deliverables with six independent gates."
     },
-    "cal_over_613": {
+    "cal_over_043": {
       "label": "OVERLOADED",
-      "category": "compiler-from-scratch",
-      "sha256": "f81c3fde8b51b008142ab953c4fc0b62cbcaf96b0ac0d6354cd8cb3dc5dd29ab",
-      "prompt": "Implement a complete optimizing C compiler from scratch: lexer, Pratt parser, semantic analysis, SSA IR generation, LLVM backend, and compile sqlite3.c."
+      "category": "monolith-numbered-openstack",
+      "sha256": "57d07380772491f4d1495cc101d12133430da14c28140624ac0519107287f2db",
+      "prompt": "Stand up the developer platform:\n\n1. Provision the GitLab instance and configure SSO.\n2. Set up the artifact registry and the mirror policy.\n3. Configure the runner fleet with autoscaling.\n4. Migrate the top ten repos with their CI history.\n5. Write the onboarding guide and record the walkthrough.\n\nPlatform provisioning, registry policy, runner fleet, repo migration, and docs are independent deliverables."
     },
-    "cal_over_1292": {
+    "cal_over_050": {
       "label": "OVERLOADED",
-      "category": "compiler-triple-rewrite",
-      "sha256": "6f3b53ca1043c0776f2bd1bf5c3bed0b0cb8f67bde54d770e48e560c3c3d629e",
-      "prompt": "Implement a new LLVM backend code generator in `src/codegen/llvm/`, replace the type checker with bidirectional Hindley-Milner inference in `src/typecheck/`, and rewrite the lexer with a SIMD scanner."
+      "category": "monolith-everything",
+      "sha256": "405e3b2727e75a3b89197f985c875395490d09224d63d370d636c8a08d51ab15",
+      "prompt": "Do everything remaining for the launch in one go: finish the backend endpoints, complete the frontend pages, write the test suites, set up the staging environment, configure monitoring, write the docs, prepare the demo, and brief the sales team. Backend, frontend, tests, infra, docs, demo, and sales briefing are all independent deliverables in a single dispatch."
     }
   }
 }

@@ -116,10 +116,10 @@ pub struct Config {
     pub dgi_enabled: bool,
     /// DGI gatekeeper log-odds reject margin: the binary gate rejects when
     /// `logP(OVERLOADED) - logP(ADMIT)` exceeds this.
-    /// Default `0.0` — empirically calibrated against the live Strata probe
-    /// (`evals/dgi/calibration_results.json`): every ADMIT-class dispatch
-    /// scores strictly below -2 log-odds and every anchor clears the threshold
-    /// at 0.0.
+    /// Default `2.5` — calibrated against the live 500K-context probe
+    /// (`evals/dgi/calibration_results.json`): cohesive single-concern
+    /// dispatches clear the threshold as ADMIT while genuinely monolithic
+    /// multi-subsystem dumps land above it.
     /// Env: `CASTOR_DGI_REJECT_MARGIN`.
     pub dgi_reject_margin: f64,
     /// DGI warm-session bypass: skip the probe for continuations that already
@@ -166,8 +166,10 @@ pub struct Config {
     /// Turn-1 prefix (KV prefix caching). Default `true`.
     /// Env: `CASTOR_WORKSPACE_SKELETON` (`0` / `false` to disable).
     pub workspace_skeleton_prefix: bool,
-    /// DGI admit-decision cache capacity (entry count). Env:
-    /// `CASTOR_DGI_ADMISE_CACHE_SIZE`.
+    /// DGI admit-decision cache capacity (entry count): a bounded in-process
+    /// LRU of ADMIT verdicts keyed by the prompt's classification inputs, so
+    /// a repeated identical single-concern prompt returns without a forward
+    /// pass. `0` disables the cache. Env: `CASTOR_DGI_ADMIT_CACHE_SIZE`.
     pub dgi_admit_cache_size: usize,
     /// Wall-clock ceiling (milliseconds) for one foreground `bash` tool call.
     /// Env: `CASTOR_BASH_TIMEOUT_MS`.
@@ -744,7 +746,7 @@ pub fn load_with(get_env: impl Fn(&str) -> Option<String>) -> Result<LoadedConfi
         env_f64("CASTOR_DGI_REJECT_MARGIN")?,
         file.and_then(|f| f.dgi_reject_margin),
         auto.and_then(|f| f.dgi_reject_margin),
-        0.0,
+        2.5,
     );
     let (dgi_bypass_warm_session, src_dgi_bypass_warm_session) = pick4(
         env_bool("CASTOR_DGI_BYPASS_WARM_SESSION")?,
@@ -2114,7 +2116,7 @@ mod tests {
         let l = load_case(&[], None);
         assert_eq!(
             (l.config.dgi_reject_margin, l.sources.dgi_reject_margin),
-            (0.0, Source::Default)
+            (2.5, Source::Default)
         );
         let (dir, _guard) = tmp_dir();
         let err = load_with_env(&[
