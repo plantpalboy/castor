@@ -907,7 +907,7 @@ impl ServerHandler for CastorMcpServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(
-                rmcp::model::Implementation::new("castor", env!("CARGO_PKG_VERSION"))
+                rmcp::model::Implementation::new("castor", crate::CASTOR_VERSION)
                     .with_description("Castor: Rust MCP toolchain"),
             )
             .with_instructions(crate::contracts::cloud::SERVER_INSTRUCTIONS)

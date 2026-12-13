@@ -1350,8 +1350,8 @@ mod tests {
 
     #[test]
     fn profile_keys_in_file_fail() {
-        // v2.0.0 has no profiles: any profile-shaped key is rejected fail-fast
-        // by `deny_unknown_fields`.
+        // The single-config schema has no profiles: any profile-shaped key is
+        // rejected fail-fast by `deny_unknown_fields`.
         let (dir, _guard) = tmp_dir();
         std::fs::write(
             dir.join("config.json"),
@@ -1383,7 +1383,7 @@ mod tests {
     #[test]
     fn engine_type_key_in_file_fails() {
         // The engine is backend-agnostic OpenAI-compatible: `engine_type` is
-        // not a v2.0.0 key and is rejected fail-fast.
+        // not a config key and is rejected fail-fast.
         let (dir, _guard) = tmp_dir();
         std::fs::write(
             dir.join("config.json"),

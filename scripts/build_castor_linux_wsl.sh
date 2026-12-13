@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Build Castor 2.0.0 for Linux and install it where bin/castor.js looks first
-# (target/release/castor). The stale Nov-30 1.6.0 binary that the WSL-connected
-# Antigravity session was running lives at exactly that path, so this replaces it.
+# Build Castor for Linux and install it where bin/castor.js looks first
+# (target/release/castor). The WSL-connected session runs from exactly that
+# path, so this replaces it in place.
 #
 # Compiles into ext4 (fast target dir), then copies the artifact across 9p once.
 set -euo pipefail

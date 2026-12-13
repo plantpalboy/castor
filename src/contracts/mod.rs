@@ -1,4 +1,4 @@
-//! Canonical contract registry for every LLM-facing contract Castor v2.0.0 serves.
+//! Canonical contract registry for every LLM-facing contract Castor serves.
 //!
 //! Each [`ContractEntry`] records one prompt surface the runtime actually
 //! sends to a model: the Cloud-facing contracts ([`cloud`]) that the Lead
@@ -174,6 +174,69 @@ mod tests {
             violations.is_empty(),
             "comment hygiene violations (present-state comments only):\n{}",
             violations.join("\n")
+        );
+    }
+
+    /// Version single-source-of-truth gate: `package.json` must carry the
+    /// same version as `Cargo.toml` (surfaced via `CARGO_PKG_VERSION`), and
+    /// no `.rs` file under `src/` may hardcode the package version as a
+    /// literal — every surface reads `crate::CASTOR_VERSION`.
+    #[test]
+    fn version_single_source_of_truth_holds() {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let package_json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(manifest_dir.join("package.json"))
+                .expect("package.json must be readable"),
+        )
+        .expect("package.json must be valid JSON");
+        let pkg_version = package_json["version"]
+            .as_str()
+            .expect("package.json must carry a string version");
+        assert_eq!(
+            pkg_version,
+            env!("CARGO_PKG_VERSION"),
+            "package.json version drifted from Cargo.toml"
+        );
+        assert_eq!(pkg_version, crate::CASTOR_VERSION);
+
+        // Scan every Rust source under `src/` for a hardcoded copy of the
+        // version literal; this gate's own body never contains it (the needle
+        // is built at runtime), so no self-exemption is needed.
+        let needle: &str = pkg_version;
+        let mut stack = vec![manifest_dir.join("src")];
+        let mut offenders: Vec<String> = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir)
+                .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
+            {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|x| x != "rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path)
+                    .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+                for (i, line) in text.lines().enumerate() {
+                    if line.contains(needle) {
+                        offenders.push(format!(
+                            "{}:{}: {}",
+                            path.strip_prefix(manifest_dir)
+                                .unwrap_or(&path)
+                                .display(),
+                            i + 1,
+                            line.trim()
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "hardcoded version literal '{needle}' found under src/ (read crate::CASTOR_VERSION instead):\n{}",
+            offenders.join("\n")
         );
     }
 

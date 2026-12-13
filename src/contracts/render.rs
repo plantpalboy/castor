@@ -149,7 +149,10 @@ pub fn render_html(entries: &[super::ContractEntry]) -> String {
         </style>\n</head>\n<body>\n",
     );
     out.push_str("<header>\n<h1>Castor Contract Audit</h1>\n");
-    out.push_str("<span class=\"sub\">Every byte shown to the Cloud and Local models &mdash; v2.0.0</span>\n");
+    out.push_str(&format!(
+        "<span class=\"sub\">Every byte shown to the Cloud and Local models &mdash; v{}</span>\n",
+        crate::CASTOR_VERSION
+    ));
     out.push_str(
         "<button id=\"theme\" onclick=\"toggleTheme()\">Alpine Night</button>\n</header>\n",
     );

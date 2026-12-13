@@ -1,4 +1,4 @@
-//! Local-facing LLM contracts (v2.0.0): the prompt surfaces the worker
+//! Local-facing LLM contracts: the prompt surfaces the worker
 //! runtime composes for the sandboxed peer engineer — the system prompt, the
 //! local tool schemas, the workspace-skeleton/CPG context blocks, and every
 //! runtime directive injected mid-session.

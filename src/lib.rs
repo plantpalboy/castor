@@ -8,6 +8,12 @@
 //! they can own temp dirs with RAII cleanup and reach local mock servers; it
 //! is never needed by consumers.
 
+/// The single source of truth for the Castor version string. Every
+/// user-facing surface (HTML reports, MCP server info, trace badges) reads
+/// from here; `Cargo.toml` and `package.json` versions are asserted in sync
+/// by `contracts::tests::package_json_version_matches_cargo_pkg_version`.
+pub const CASTOR_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub mod cli;
 pub mod config;
 pub mod contracts;

@@ -21,16 +21,15 @@ use serde_json::Value;
 use crate::state::StateDir;
 
 /// Embedded single-file workbench frontend (compiled directly into the binary).
-/// The `__CASTOR_VERSION__` token is substituted with the live `CARGO_PKG_VERSION`
-/// at serve time so the header badge can never drift from the binary.
+/// The `__CASTOR_VERSION__` token is substituted with the live
+/// [`crate::CASTOR_VERSION`] at serve time so the header badge can never
+/// drift from the binary.
 pub const TRACE_HTML: &str = include_str!("trace.html");
 
-/// Frontend asset substitution: `__CASTOR_VERSION__` → live `v{CARGO_PKG_VERSION}`.
+/// Frontend asset substitution: `__CASTOR_VERSION__` → live
+/// `v{crate::CASTOR_VERSION}`.
 fn render_trace_html() -> String {
-    TRACE_HTML.replace(
-        "__CASTOR_VERSION__",
-        &format!("v{}", env!("CARGO_PKG_VERSION")),
-    )
+    TRACE_HTML.replace("__CASTOR_VERSION__", &format!("v{}", crate::CASTOR_VERSION))
 }
 
 fn mtime_ms(meta: &fs::Metadata) -> Option<u64> {
@@ -865,7 +864,7 @@ mod tests {
             "trace.html must carry the version injection token"
         );
         let rendered = render_trace_html();
-        let expected = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let expected = format!("v{}", crate::CASTOR_VERSION);
         assert!(
             rendered.contains(&expected),
             "rendered trace html must carry live version {expected}"
