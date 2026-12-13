@@ -1427,7 +1427,12 @@ fn apply_seppia_timing(
         timing.decode_tokens = Some(t.generated_tokens);
         timing.decode_ms = Some(t.decode_s * 1000.0);
     }
-    timing.source = TimingSource::Seppia;
+    // The Seppia source is marked only when at least one exact timing half
+    // (prefill or decode seconds) is non-zero; an all-zero record
+    // contributes nothing and keeps the prior source.
+    if t.prefill_s > 0.0 || t.decode_s > 0.0 {
+        timing.source = TimingSource::Seppia;
+    }
     true
 }
 

@@ -54,46 +54,65 @@ const UNIX_TERM_GRACE: Duration = Duration::from_secs(2);
 /// so back-to-back dispatches never re-probe `/v1/models` per call.
 const HEALTH_MEMO_TTL: Duration = Duration::from_secs(2);
 /// Process-local freshness memo of last-healthy readiness probes, keyed by
-/// the configured `base_url` string.
-static HEALTH_MEMO: OnceLock<SyncMutex<HashMap<String, Instant>>> = OnceLock::new();
+/// `(model, base_url)`: a healthy stamp for one endpoint/model pair never
+/// answers for another.
+static HEALTH_MEMO: OnceLock<SyncMutex<HashMap<(String, String), Instant>>> = OnceLock::new();
 
-fn health_memo() -> &'static SyncMutex<HashMap<String, Instant>> {
+fn health_memo() -> &'static SyncMutex<HashMap<(String, String), Instant>> {
     HEALTH_MEMO.get_or_init(Default::default)
 }
 
-/// A fresh memo stamp exists for `base_url` (recorded within [`HEALTH_MEMO_TTL`]).
-fn health_memo_fresh(base_url: &str) -> bool {
+/// The memo key for a lifecycle: the configured model (empty string when
+/// unset) paired with the configured `base_url` (empty string when unset).
+fn health_memo_key(model: Option<&str>, base_url: Option<&str>) -> (String, String) {
+    (
+        model.unwrap_or_default().to_string(),
+        base_url.unwrap_or_default().to_string(),
+    )
+}
+
+/// A fresh memo stamp exists for this key (recorded within
+/// [`HEALTH_MEMO_TTL`]).
+fn health_memo_fresh(key: &(String, String)) -> bool {
     health_memo()
         .lock()
         .expect("health memo lock")
-        .get(base_url)
+        .get(key)
         .is_some_and(|ts| ts.elapsed() < HEALTH_MEMO_TTL)
 }
 
-/// Record `base_url` as healthy now. An empty `base_url` (no configured base,
+/// Record `key` as healthy now. An empty `base_url` (no configured base,
 /// loopback-port readiness) is never memoized: it cannot be the sole key for
 /// a probe whose endpoint may change with the port configuration.
-fn health_memo_mark(base_url: &str) {
-    if base_url.is_empty() {
+fn health_memo_mark(key: (String, String)) {
+    if key.1.is_empty() {
         return;
     }
     health_memo()
         .lock()
         .expect("health memo lock")
-        .insert(base_url.to_string(), Instant::now());
+        .insert(key, Instant::now());
 }
 
-/// Drop every memoized health stamp (after `stop()`, a failed probe, or a
-/// test teardown).
-fn health_memo_clear() {
-    health_memo().lock().expect("health memo lock").clear();
+/// Drop one key's memo stamp: a failed or stopped probe for that endpoint/
+/// model pair must re-probe next time, while stamps for other pairs survive.
+fn health_memo_drop(key: &(String, String)) {
+    health_memo()
+        .lock()
+        .expect("health memo lock")
+        .remove(key);
 }
 
 #[cfg(test)]
 /// Test seam: reset the process-wide health memo between tests.
 pub fn clear_health_memo() {
-    health_memo_clear();
+    health_memo().lock().expect("health memo lock").clear();
 }
+
+#[cfg(test)]
+/// Serializes every test that resets or asserts on the process-wide health
+/// memo: parallel tests would otherwise clear each other's stamps mid-flight.
+static MEMO_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Debug, Error)]
 pub enum LifecycleError {
@@ -277,21 +296,26 @@ impl EngineLifecycle {
 
     /// Check engine health and the configured model identity.
     ///
-    /// A readiness success within [`HEALTH_MEMO_TTL`] for this `base_url`
-    /// counts as healthy without a probe (the memo is cleared by `stop()` and
-    /// by any failed probe).
+    /// A readiness success within [`HEALTH_MEMO_TTL`] for this
+    /// `(model, base_url)` key counts as healthy without a probe (a failed
+    /// probe drops only this key; `stop()` drops every stamp).
     ///
     /// Adaptive model resolution: when `config.model` is `None` or
     /// `"auto"`, the canary binds to the engine's single reported model;
     /// an explicitly configured model must match one the engine reports
     /// (id or alias) or the canary fails.
     pub async fn canary(&self) -> bool {
-        let key = self.config.base_url.as_deref().unwrap_or("");
         if self.readiness_cached().await.is_ok() {
-            health_memo_mark(key);
+            health_memo_mark(health_memo_key(
+                self.config.model.as_deref(),
+                self.config.base_url.as_deref(),
+            ));
             return true;
         }
-        health_memo_clear();
+        health_memo_drop(&health_memo_key(
+            self.config.model.as_deref(),
+            self.config.base_url.as_deref(),
+        ));
         false
     }
 
@@ -427,11 +451,11 @@ impl EngineLifecycle {
     }
 
     /// Readiness with the process-local TTL memo: a fresh success stamp for
-    /// this `base_url` short-circuits the probe; otherwise the full probe
-    /// runs and its outcome updates the stamp.
+    /// this `(model, base_url)` key short-circuits the probe; otherwise the
+    /// full probe runs and its outcome updates the stamp.
     async fn readiness_cached(&self) -> Result<(), LifecycleError> {
-        let key = self.config.base_url.as_deref().unwrap_or("");
-        if health_memo_fresh(key) {
+        let key = health_memo_key(self.config.model.as_deref(), self.config.base_url.as_deref());
+        if health_memo_fresh(&key) {
             return Ok(());
         }
         self.readiness().await
@@ -734,10 +758,10 @@ impl EngineLifecycle {
     /// have been spawned by any earlier invocation, not just this process.
     pub async fn stop(&self) -> Result<(), LifecycleError> {
         let result = self.stop_inner().await;
-        // A stop always invalidates the memo, including the re-mark a
-        // still-healthy port-owner probe performs mid-stop: after a stop the
-        // next caller must re-probe, never trust a stamp.
-        health_memo_clear();
+        // A stop always invalidates every memo stamp, including the re-mark
+        // a still-healthy port-owner probe performs mid-stop: after a stop
+        // the next caller must re-probe, never trust a stamp.
+        health_memo().lock().expect("health memo lock").clear();
         result
     }
 
@@ -745,7 +769,7 @@ impl EngineLifecycle {
         // A stop invalidates any memoized health stamp even when the stop
         // itself fails: a later call must re-probe, never trust a stale
         // "healthy" memo.
-        health_memo_clear();
+        health_memo().lock().expect("health memo lock").clear();
         if let Some(cmd) = self.config.effective_stop_command().map(str::to_string) {
             // A Windows-authored stop command cannot run under POSIX `sh`;
             // refuse before spawning (same guard as the launch path) unless
@@ -1604,6 +1628,7 @@ mod tests {
     #[tokio::test]
     async fn canary_healthy_when_configured_model_listed() {
         clear_health_memo();
+        let _memo_guard = MEMO_TEST_LOCK.lock().await;
         let (state, _guard) = tmp_state();
         let (_base, port) = start_mock(vec!["test-model".into()], 0).await;
         let mut cfg = test_config(&state, None, None);
@@ -1622,6 +1647,7 @@ mod tests {
     #[tokio::test]
     async fn canary_auto_binds_to_single_model_when_model_is_auto() {
         clear_health_memo();
+        let _memo_guard = MEMO_TEST_LOCK.lock().await;
         let (state, _guard) = tmp_state();
         let (_base, port) = start_mock(vec!["test-model".into()], 0).await;
 
@@ -1641,6 +1667,7 @@ mod tests {
     #[tokio::test]
     async fn canary_auto_refuses_when_multiple_models_served() {
         clear_health_memo();
+        let _memo_guard = MEMO_TEST_LOCK.lock().await;
         let (state, _guard) = tmp_state();
         let (_base, port) = start_mock(vec!["a".into(), "b".into()], 0).await;
 
@@ -1663,6 +1690,7 @@ mod tests {
     #[tokio::test]
     async fn ensure_running_reuses_healthy_memo_within_ttl() {
         clear_health_memo();
+        let _memo_guard = MEMO_TEST_LOCK.lock().await;
         let (state, _guard) = tmp_state();
         let base = start_openai_mock(vec!["test-model".into()]).await;
         let mut cfg = test_config(&state, None, None);
@@ -1675,7 +1703,7 @@ mod tests {
             .retain(|_, _| false);
         // The stamp is gone but the memo key remains covered: a fresh mark
         // lets the second call succeed with zero probes.
-        health_memo_mark(&format!("{base}/v1"));
+        health_memo_mark((String::new(), format!("{base}/v1")));
         assert!(lc.ensure_running().await.is_ok());
     }
 
@@ -1684,6 +1712,7 @@ mod tests {
     #[tokio::test]
     async fn stop_invalidates_health_memo() {
         clear_health_memo();
+        let _memo_guard = MEMO_TEST_LOCK.lock().await;
         let (state, _guard) = tmp_state();
         let base = start_openai_mock(vec!["test-model".into()]).await;
         let mut cfg = test_config(&state, None, None);
@@ -1696,14 +1725,16 @@ mod tests {
         let stamped = health_memo()
             .lock()
             .unwrap()
-            .contains_key(&format!("{base}/v1"));
-        assert!(!stamped, "stop() must invalidate the health memo");
+            .values()
+            .count();
+        assert_eq!(stamped, 0, "stop() must invalidate the health memo");
     }
 
     /// A failed probe never leaves a health stamp behind.
     #[tokio::test]
     async fn failed_probe_leaves_no_health_memo() {
         clear_health_memo();
+        let _memo_guard = MEMO_TEST_LOCK.lock().await;
         let (state, _guard) = tmp_state();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1724,6 +1755,7 @@ mod tests {
     #[tokio::test]
     async fn health_memo_is_keyed_by_base_url() {
         clear_health_memo();
+        let _memo_guard = MEMO_TEST_LOCK.lock().await;
         let (state, _guard) = tmp_state();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1731,9 +1763,61 @@ mod tests {
         let mut cfg = test_config(&state, None, None);
         cfg.ports.engine = port;
         let lc = EngineLifecycle::new(&cfg, &state);
-        health_memo_mark("http://elsewhere.example/v1");
+        health_memo_mark((String::new(), "http://elsewhere.example/v1".to_string()));
         // The stamp names a different endpoint, so the probe still runs.
         assert!(lc.ensure_running().await.is_err());
+    }
+
+    /// A failed canary drops only ITS `(model, base_url)` stamp: a fresh
+    /// stamp for a different key survives untouched. The failure is
+    /// deterministic: a base URL that fails parsing makes every probe error
+    /// before any network I/O, so no dead-port race (a reserved Windows port
+    /// resurrected by a sibling mock, a reused ephemeral port) can flip the
+    /// outcome.
+    #[tokio::test]
+    async fn failed_canary_drops_only_its_own_memo_key() {
+        clear_health_memo();
+        let _memo_guard = MEMO_TEST_LOCK.lock().await;
+        let (state, _guard) = tmp_state();
+        let base = start_openai_mock(vec!["test-model".into()]).await;
+        let mut cfg = test_config(&state, None, None);
+        cfg.base_url = Some(format!("{base}/v1"));
+        cfg.model = Some("test-model".into());
+        let lc = EngineLifecycle::new(&cfg, &state);
+        assert!(lc.canary().await, "the mock must be healthy");
+        let healthy_key = ("test-model".to_string(), format!("{base}/v1"));
+        assert!(health_memo().lock().unwrap().contains_key(&healthy_key));
+
+        // The failing key's own stamp must be gone after a failed canary.
+        // Insert it ALREADY EXPIRED (a fresh stamp would let `canary()`
+        // short-circuit with a cache hit and never run the failing probe)
+        // under a config whose base URL fails to parse, so the probe runs,
+        // errors before any network I/O, and drops exactly this key — while
+        // a fresh stamp on the healthy key survives untouched.
+        let mut dead_cfg = cfg.clone();
+        dead_cfg.model = Some("gamma".into());
+        dead_cfg.base_url = Some("not-a-url".into());
+        let dead_key = ("gamma".to_string(), "not-a-url".to_string());
+        let expired = Instant::now()
+            .checked_sub(HEALTH_MEMO_TTL + Duration::from_secs(1))
+            .expect("TTL offset must precede process start");
+        health_memo().lock().unwrap().insert(dead_key.clone(), expired);
+
+        let ok = EngineLifecycle::new(&dead_cfg, &state).canary().await;
+        assert!(!ok);
+        assert!(
+            health_memo_fresh(&healthy_key),
+            "a failed canary must not drop a healthy key's fresh stamp"
+        );
+        let memo = health_memo().lock().unwrap();
+        assert!(
+            !memo.contains_key(&dead_key),
+            "a failed canary must drop the failing key's stamp"
+        );
+        assert!(
+            memo.contains_key(&healthy_key),
+            "a failed canary must leave other keys' stamps intact"
+        );
     }
 
     /// vLLM-shaped mock: `/v1/models` (with `owned_by` + `max_model_len`)
@@ -1819,6 +1903,7 @@ mod tests {
     #[tokio::test]
     async fn boot_waits_for_concurrent_holder_instead_of_failing() {
         clear_health_memo();
+        let _memo_guard = MEMO_TEST_LOCK.lock().await;
         let (state, _guard) = tmp_state();
         let (_base, port) = start_mock(vec!["test-model".into()], 0).await;
         let mut cfg = test_config(&state, Some("sleep 30"), None);
@@ -1845,6 +1930,7 @@ mod tests {
     #[tokio::test]
     async fn boot_already_running_when_canary_healthy() {
         clear_health_memo();
+        let _memo_guard = MEMO_TEST_LOCK.lock().await;
         let (state, _guard) = tmp_state();
         let (_base, port) = start_mock(vec!["test-model".into()], 0).await;
         let mut cfg = test_config(&state, Some("sleep 30"), None);
@@ -1857,6 +1943,7 @@ mod tests {
     #[tokio::test]
     async fn ensure_running_happy_path_when_already_healthy() {
         clear_health_memo();
+        let _memo_guard = MEMO_TEST_LOCK.lock().await;
         let (state, _guard) = tmp_state();
         let (_base, port) = start_mock(vec!["test-model".into()], 0).await;
         let mut cfg = test_config(&state, None, None);
@@ -1868,6 +1955,7 @@ mod tests {
     #[tokio::test]
     async fn ensure_running_fails_when_no_launch_command() {
         clear_health_memo();
+        let _memo_guard = MEMO_TEST_LOCK.lock().await;
         let (state, _guard) = tmp_state();
         let (_base, port) = start_mock(vec!["test-model".into()], u64::MAX).await;
         let mut cfg = test_config(&state, None, None);
@@ -1883,6 +1971,7 @@ mod tests {
     #[tokio::test]
     async fn boot_spawns_when_canary_404s() {
         clear_health_memo();
+        let _memo_guard = MEMO_TEST_LOCK.lock().await;
         let (state, _guard) = tmp_state();
         let marker = state.root().join("launched.marker");
         let (_base, port) = start_mock(vec!["test-model".into()], u64::MAX).await;
@@ -1927,6 +2016,7 @@ mod tests {
     #[tokio::test]
     async fn wrapper_exit_with_healthy_engine_is_not_early_exit() {
         clear_health_memo();
+        let _memo_guard = MEMO_TEST_LOCK.lock().await;
         let (state, _guard) = tmp_state();
         let app = Router::new().route(
             "/v1/models",
@@ -1954,6 +2044,7 @@ mod tests {
 
     #[tokio::test]
     async fn wedge_threshold_triggers_heal() {
+        let _memo_guard = MEMO_TEST_LOCK.lock().await;
         let (state, _guard) = tmp_state();
         let stop_marker = state.root().join("stopped.marker");
         let (_base, port) = start_mock(vec!["test-model".into()], u64::MAX).await;
@@ -1992,6 +2083,7 @@ mod tests {
 
     #[tokio::test]
     async fn heal_resets_wedge_only_after_successful_stop_and_boot() {
+        let _memo_guard = MEMO_TEST_LOCK.lock().await;
         let (state, _guard) = tmp_state();
         let stop_marker = state.root().join("heal_stop.marker");
         let touch_cmd = test_touch(&stop_marker);
@@ -2036,6 +2128,7 @@ mod tests {
 
     #[tokio::test]
     async fn heal_failure_preserves_wedge_count() {
+        let _memo_guard = MEMO_TEST_LOCK.lock().await;
         let (state, _guard) = tmp_state();
         let stop_marker = state.root().join("heal_fail.marker");
         let touch_cmd = test_touch(&stop_marker);
@@ -2068,6 +2161,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_heal_fails_on_lock() {
+        let _memo_guard = MEMO_TEST_LOCK.lock().await;
         let (state, _guard) = tmp_state();
         let stop_marker = state.root().join("stopped2.marker");
         let (_base, port) = start_mock(vec!["test-model".into()], u64::MAX).await;
@@ -2109,6 +2203,7 @@ mod tests {
     #[tokio::test]
     async fn stop_runs_stop_command() {
         clear_health_memo();
+        let _memo_guard = MEMO_TEST_LOCK.lock().await;
         let (state, _guard) = tmp_state();
         let marker = state.root().join("stop.marker");
         let touch_cmd = test_touch(&marker);
@@ -2120,6 +2215,7 @@ mod tests {
 
     #[tokio::test]
     async fn stop_falls_through_when_stop_command_leaves_engine_alive() {
+        let _memo_guard = MEMO_TEST_LOCK.lock().await;
         // A `stop_command` that touches a marker but kills nothing (the classic
         // wrong-target `taskkill /IM` case): stop must NOT clear `engine.pid`
         // merely because the command exited 0. With the recorded pid dead and
@@ -2187,6 +2283,7 @@ mod tests {
     /// stdout bytes of its own.
     #[tokio::test]
     async fn stop_terminates_live_recorded_tree_without_leaking_child_output() {
+        let _memo_guard = MEMO_TEST_LOCK.lock().await;
         let (state, _guard) = tmp_state();
         // A live process recorded as the engine: a sleeper that outlives the
         // spawn so `kill_recorded_tree` reaches the taskkill / SIGKILL path.
@@ -2268,6 +2365,7 @@ mod tests {
     #[tokio::test]
     async fn stop_clears_pid_record_only_after_verified_death() {
         clear_health_memo();
+        let _memo_guard = MEMO_TEST_LOCK.lock().await;
         // No stop_command: the recorded tree is killed and the record removed
         // only once death is verified. The launch command stays alive (sleep)
         // while the mock engine becomes healthy, so boot succeeds with an
@@ -2293,6 +2391,7 @@ mod tests {
     #[tokio::test]
     async fn stale_boot_lock_reclaimed() {
         clear_health_memo();
+        let _memo_guard = MEMO_TEST_LOCK.lock().await;
         let (state, _guard) = tmp_state();
         let (_base, port) = start_mock(vec!["test-model".into()], u64::MAX).await;
         let sleep_cmd = test_sleep(30.0);
@@ -2323,6 +2422,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_kills_process_group_when_no_stop_command() {
+        let _memo_guard = MEMO_TEST_LOCK.lock().await;
         let (state, _guard) = tmp_state();
         // Engine becomes healthy after 2 canary requests; the launch command
         // records its own pid in a SEPARATE marker so we can verify the group
@@ -2377,6 +2477,7 @@ mod tests {
     #[tokio::test]
     async fn canary_honors_configured_base_url_without_loopback_port() {
         clear_health_memo();
+        let _memo_guard = MEMO_TEST_LOCK.lock().await;
         let (state, _guard) = tmp_state();
         let (base, _port) = start_mock(vec!["remote-model".into()], 0).await;
         let mut cfg = test_config(&state, None, None);
@@ -2565,6 +2666,7 @@ mod tests {
 
     #[tokio::test]
     async fn boot_refuses_a_windows_command_under_posix_sh() {
+        let _memo_guard = MEMO_TEST_LOCK.lock().await;
         if cfg!(windows) {
             return; // the guard only exists for the POSIX shell path
         }
@@ -2670,6 +2772,7 @@ mod tests {
 
     #[tokio::test]
     async fn foreign_scope_pid_record_is_never_probed_or_killed() {
+        let _memo_guard = MEMO_TEST_LOCK.lock().await;
         // Local-scope record with a stale (foreign) boot id: pids are only
         // reuse-proof within one Linux boot, so `kill_recorded_tree` must
         // clear the record WITHOUT probing pid_alive or signalling. Pid 1 is
@@ -2701,6 +2804,7 @@ mod tests {
     #[tokio::test]
     async fn stop_reports_a_live_engine_with_no_local_ownership() {
         clear_health_memo();
+        let _memo_guard = MEMO_TEST_LOCK.lock().await;
         // A healthy engine on the port, but no engine.pid and no stop_command:
         // stop must NOT claim success or a bare "not owned" — it must say the
         // engine is still responding with no local pid/stop_command to stop it.

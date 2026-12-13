@@ -1242,11 +1242,6 @@ pub fn format_json_effective() -> Result<serde_json::Value, ConfigError> {
 /// The `config.json` key a value belongs to (per-OS command keys resolve to
 /// their generic field for provenance reporting).
 fn file_field_for(key: &str) -> Option<&'static str> {
-    // Return the matched literal so the result outlives the input borrow.
-    fn known() -> Option<&'static str> {
-        Some("")
-    }
-    let _ = known;
     const KNOWN: &[&str] = &[
         "model",
         "base_url",
@@ -1311,12 +1306,19 @@ fn read_json_file(path: &std::path::Path) -> Result<serde_json::Map<String, serd
         })
 }
 
-/// Write `doc` to `path` atomically: serialize to a sibling temp file, then
-/// rename over the target so readers never observe a partial file.
+/// Write `doc` to `path` atomically: serialize to a uniquely-named temp file
+/// in the same directory, then rename over the target so readers never
+/// observe a partial file and concurrent writers never share a temp name.
 fn write_json_atomic(path: &std::path::Path, doc: &serde_json::Value) -> std::io::Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(doc).unwrap() + "\n")?;
-    std::fs::rename(&tmp, path)
+    use std::io::Write;
+    let parent = path.parent().unwrap_or(std::path::Path::new("."));
+    let file = tempfile::NamedTempFile::new_in(parent)?;
+    let mut content = serde_json::to_string_pretty(doc).unwrap();
+    content.push('\n');
+    file.as_file().write_all(content.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
 }
 
 /// Validate one `key`/`value` pair against the config schema. Returns the
@@ -1344,8 +1346,13 @@ pub fn parse_config_value(key: &str, value: &str) -> Result<serde_json::Value, C
         | "searxng_url"
         | "brave_api_key"
         | "dgi_reasoning_effort" => Ok(serde_json::Value::String(value.to_string())),
-        "max_context"
-        | "max_concurrent_tasks"
+        "max_context" => {
+            // `Config::max_context` is `Option<u32>`: a value beyond `u32`
+            // must be rejected at the boundary, not silently clamp later.
+            let n: u32 = value.parse().map_err(|_| invalid("not a valid u32"))?;
+            Ok(serde_json::json!(n))
+        }
+        "max_concurrent_tasks"
         | "boot_timeout_secs"
         | "dgi_timeout_secs"
         | "turn_timeout_secs"
@@ -1372,8 +1379,18 @@ pub fn parse_config_value(key: &str, value: &str) -> Result<serde_json::Value, C
             let n: i32 = value.parse().map_err(|_| invalid("not a valid i32"))?;
             Ok(serde_json::json!(n))
         }
-        "dgi_reject_margin" | "compaction_tail_share" => {
+        "dgi_reject_margin" => {
             let n: f64 = value.parse().map_err(|_| invalid("not a valid number"))?;
+            if !n.is_finite() {
+                return Err(invalid("must be a finite number"));
+            }
+            Ok(serde_json::json!(n))
+        }
+        "compaction_tail_share" => {
+            let n: f64 = value.parse().map_err(|_| invalid("not a valid number"))?;
+            if !(0.05..=0.90).contains(&n) {
+                return Err(invalid("must be within 0.05..=0.90"));
+            }
             Ok(serde_json::json!(n))
         }
         "dgi_enabled"
@@ -1417,9 +1434,8 @@ pub fn config_get(key: &str) -> Result<(serde_json::Value, Source), ConfigError>
     let loaded = load()?;
     let json = format_json(&loaded);
     let lookup = match key {
-        "ports.engine" | "ports.status" => {
-            json["ports"][key]["value"].clone()
-        }
+        "ports.engine" => json["ports"]["value"]["engine"]["value"].clone(),
+        "ports.status" => json["ports"]["value"]["status"]["value"].clone(),
         other => json[other]["value"].clone(),
     };
     let source = match key {
@@ -1623,6 +1639,11 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    /// Serializes tests that mutate `CASTOR_STATE_DIR`: the `load()` memo
+    /// keys on process env, so a concurrent test could observe the wrong
+    /// config.
+    static CONFIG_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn tmp_dir() -> (PathBuf, crate::platform::TempDirGuard) {
         let n = TMP_COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -2640,6 +2661,60 @@ mod tests {
         assert!(parse_config_value("ast_gate_mode", "loud").is_err());
         assert!(parse_config_value("extra_body", "[1,2]").is_err());
         assert!(parse_config_value("no_such_key", "1").is_err());
+    }
+
+    /// `max_context` is typed `u32` on the struct: out-of-range values are
+    /// rejected at the boundary instead of overflowing the `Option<u32>`.
+    #[test]
+    fn parse_config_value_max_context_is_u32() {
+        assert_eq!(
+            parse_config_value("max_context", "262144").unwrap(),
+            serde_json::json!(262144)
+        );
+        assert!(parse_config_value("max_context", "4294967296").is_err());
+        assert!(parse_config_value("max_context", "-1").is_err());
+    }
+
+    /// Float knobs reject non-finite values; `compaction_tail_share` is
+    /// further bounded to the admission band the swap logic assumes.
+    #[test]
+    fn parse_config_value_float_bounds() {
+        assert!(parse_config_value("dgi_reject_margin", "NaN").is_err());
+        assert!(parse_config_value("dgi_reject_margin", "inf").is_err());
+        assert!(parse_config_value("compaction_tail_share", "nan").is_err());
+        assert!(parse_config_value("compaction_tail_share", "Infinity").is_err());
+        assert!(parse_config_value("compaction_tail_share", "0.01").is_err());
+        assert!(parse_config_value("compaction_tail_share", "0.95").is_err());
+        assert_eq!(
+            parse_config_value("compaction_tail_share", "0.4").unwrap(),
+            serde_json::json!(0.4)
+        );
+        assert_eq!(
+            parse_config_value("compaction_tail_share", "0.9").unwrap(),
+            serde_json::json!(0.9)
+        );
+    }
+
+    /// `config_get` indexes the nested provenance envelope: the dotted port
+    /// keys read `ports.value.<leaf>.value`, not a literal `ports.<key>`.
+    /// Serialized against every other config test (the `load()` memo keys
+    /// on process env).
+    #[test]
+    fn config_get_dotted_port_keys_index_the_leaf() {
+        let _guard = CONFIG_ENV_LOCK.lock().unwrap();
+        let (dir, _guard_dir) = tmp_dir();
+        std::fs::write(dir.join("config.json"), "{\"ports\": {\"engine\": 19091}}").unwrap();
+        // SAFETY: `set_var`/`remove_var` are `unsafe` in edition 2024; the
+        // lock above serializes every env mutation, so no concurrent test
+        // observes the pin.
+        unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
+        let (engine, src) = config_get("ports.engine").unwrap();
+        assert_eq!(engine, serde_json::json!(19091));
+        assert_eq!(src, Source::File);
+        // `ports.status` keeps the default when not overridden.
+        let (status, _) = config_get("ports.status").unwrap();
+        assert!(status.is_u64(), "status must resolve to the default port number");
+        unsafe { std::env::remove_var("CASTOR_STATE_DIR") };
     }
 
     /// The mutation commands write and remove keys atomically: set validates

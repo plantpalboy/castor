@@ -1159,13 +1159,13 @@ fn analyze_substitutions(
     if depth >= MAX_GROUP_DEPTH {
         return Ok(());
     }
-    // Literal spans (single-quoted strings, quoted-heredoc bodies) never
+    // Literal spans (single-quoted strings and quoted-heredoc bodies) never
     // contain a live `$(...)` or backtick substitution. Double-quoted spans
     // (kind 1) DO undergo command substitution — bash expands `$(...)` and
     // backticks inside double quotes — so every span except quoted literal
-    // data is walked.
+    // data (kinds 2 and 3) is walked.
     for (span, kind) in split_scannable(cmd) {
-        if kind == 2 {
+        if kind >= 2 {
             continue;
         }
         let mut i = 0;

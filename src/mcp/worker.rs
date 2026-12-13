@@ -341,23 +341,37 @@ impl Drop for HeartbeatGuard {
     }
 }
 
-/// Execute a job specification as an in-process worker task: register the
-/// task's abort handle (cancel paths abort it by id) and run [`run_job`].
-/// The entry is removed once the job finishes, so the registry holds only
-/// live workers.
+/// Execute a job specification as an in-process worker task. The caller must
+/// have registered this task's abort handle under its task id
+/// (`register_in_process_worker`) BEFORE spawning, so cancel paths can abort
+/// it by id from the moment it is in flight.
 pub async fn run_job_spec(spec: JobSpec) -> Result<String, String> {
-    let task_id = spec.task_id.clone();
-    let result = run_job(&spec).await;
-    remove_in_process_worker(&task_id);
-    result
+    run_job(&spec).await
 }
 
-/// Spawn a [`JobSpec`] as an in-process worker task and return its
-/// `JoinHandle`. The task registers its own abort handle under the task id
-/// as its first statement (so cancel paths can abort it by id), and the
-/// registry entry is removed when the task finishes.
+/// Spawn a [`JobSpec`] as an in-process worker task. The task's own abort
+/// handle is registered under its task id synchronously — before this function
+/// returns — so a cancel racing the spawn aborts the task, and the entry is
+/// removed by a guard even when the task is aborted mid-flight.
 pub fn spawn_in_process_worker(spec: JobSpec) -> tokio::task::JoinHandle<Result<String, String>> {
-    tokio::spawn(run_job_spec(spec))
+    let task_id = spec.task_id.clone();
+    let guard_id = task_id.clone();
+    // `spawn` is synchronous: the handle exists before this function returns,
+    // so the registry entry is live before any caller can cancel.
+    let handle = tokio::spawn(async move {
+        struct RemoveOnDrop {
+            task_id: String,
+        }
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                remove_in_process_worker(&self.task_id);
+            }
+        }
+        let _registry_entry = RemoveOnDrop { task_id: guard_id };
+        run_job(&spec).await
+    });
+    register_in_process_worker(&task_id, handle.abort_handle());
+    handle
 }
 
 /// Execute a job specification against the real local engine, loading the
@@ -1506,6 +1520,67 @@ mod tests {
         assert!(rec.status.is_terminal(), "status must be terminal: {}", rec.status);
         assert!(worker_registry().lock().unwrap().get(&task_id).is_none());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `spawn_in_process_worker` registers the task's abort handle under its
+    /// task id before returning, so `abort_in_process_worker` aborts a live
+    /// in-flight worker immediately: the task is cancelled mid-run, and its
+    /// registry entry is dropped by the task's RAII guard.
+    #[tokio::test]
+    async fn spawn_in_process_worker_abort_handle_aborts_a_live_worker() {
+        let (state, dir, _guard) = tmp_state();
+        let registry = TaskRegistry::new(&state);
+        let task_id = registry
+            .create("abort-race", dir.to_str().unwrap(), "sess_abort")
+            .await
+            .unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"launch_command": null, "base_url": "http://127.0.0.1:1/v1", "dgi_enabled": false}"#,
+        )
+        .unwrap();
+        let _lock = state_dir_env_lock().lock().await;
+        // SAFETY: the lock serializes env mutation; no concurrent test reads
+        // the environment while the pin is held.
+        let prev = std::env::var("CASTOR_STATE_DIR").ok();
+        unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
+
+        let spec = JobSpec {
+            task_id: task_id.clone(),
+            prompt: "abort-race".to_string(),
+            cwd: dir.to_str().unwrap().to_string(),
+            session_id: "sess_abort".to_string(),
+            reasoning_effort: None,
+            extensions: None,
+            skills: None,
+            test_command: None,
+            timeout_ms: Some(10_000),
+        };
+
+        let handle = spawn_in_process_worker(spec);
+        // The registration is live the instant `spawn_in_process_worker`
+        // returns: cancelling by id aborts the in-flight worker.
+        assert!(
+            worker_registry().lock().unwrap().contains_key(&task_id),
+            "the spawn must register the abort handle before returning"
+        );
+        abort_in_process_worker(&task_id);
+        let join = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("the aborted worker must finish promptly")
+            .expect_err("an aborted worker surfaces as a JoinError");
+        assert!(join.is_cancelled());
+        // The task's RAII guard removed its registry entry on abort.
+        assert!(
+            worker_registry().lock().unwrap().get(&task_id).is_none(),
+            "an aborted worker must not leave a registry entry behind"
+        );
+
+        match prev {
+            Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
+            None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

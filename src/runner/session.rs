@@ -117,7 +117,6 @@ impl ChatEngine for SharedEngine<'_> {
 /// handle on exit when the summary is never consumed.
 struct PrecomputeTask {
     engine: Arc<SharedEngine<'static>>,
-    tools: Arc<[ToolSchema]>,
     messages: Vec<Message>,
     effort: Option<String>,
     open_tag: String,
@@ -133,7 +132,10 @@ impl PrecomputeTask {
         req.push(msg("user", PRECOMPUTE_COMPACTION_PROMPT));
         let result = self
             .engine
-            .chat(&req, &self.tools, false, self.effort.as_deref())
+            // The summary request never dispatches tools: an empty tool list
+            // keeps the call from spending tokens on tool definitions or
+            // attempting a tool call mid-summary.
+            .chat(&req, &[], false, self.effort.as_deref())
             .await;
         match result {
             Ok(c) => {
@@ -1007,7 +1009,10 @@ pub async fn run_session(
     let precompute_lead = options
         .map(|o| o.compaction_precompute_lead_tokens)
         .unwrap_or(0) as usize;
-    let precompute_tail_share = options.map(|o| o.compaction_tail_share).unwrap_or(0.4);
+    let precompute_tail_share = options
+        .map(|o| o.compaction_tail_share)
+        .unwrap_or(0.4)
+        .clamp(0.05, 0.90);
     let effective_lead = precompute_lead.min(compact_tokens / 2);
     // Tail-share admission: a held precompute handle is swapped in only while
     // the verbatim tail `messages[anchor..]` fits inside
@@ -1281,7 +1286,6 @@ pub async fn run_session(
                     engine: Arc::new(SharedEngine(unsafe {
                         std::mem::transmute::<&dyn ChatEngine, &'static dyn ChatEngine>(engine)
                     })),
-                    tools: Arc::from(tools.to_vec()),
                     messages: messages.clone(),
                     effort: effort.map(str::to_string),
                     open_tag: open_tag.clone(),

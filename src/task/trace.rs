@@ -1062,7 +1062,7 @@ mod tests {
     /// embedded frontend.
     #[test]
     fn test_phase5_frontend_fix_markers() {
-        // P0 #1: multi-edit `edits[]` hunks with per-edit headers.
+        // Multi-edit `edits[]` hunks carry per-edit headers.
         assert!(
             TRACE_HTML.contains("buildMultiEditDiff"),
             "multi-edit diff builder missing"
@@ -1072,7 +1072,7 @@ mod tests {
             "multi-edit hunks must carry an edit index header"
         );
 
-        // P0 #2: failed write/edit calls render an error banner, never a diff.
+        // Failed write/edit calls render an error banner, never a diff.
         assert!(
             TRACE_HTML.contains("errorBannerHtml"),
             "tool error banner helper missing"
@@ -1082,8 +1082,9 @@ mod tests {
             "tool error banner styling missing"
         );
 
-        // P0 #3: single-pass escaping; the chained-replace `&#039;` pipeline
-        // that double-escaped quotes must not exist anywhere.
+        // Escaping is a single-pass map replacement; the chained-replace
+        // `&#039;` pipeline that double-escaped quotes must not exist
+        // anywhere.
         assert!(
             !TRACE_HTML.contains("&#039;'),"),
             "chained quote replacement pipeline must be gone"
@@ -1093,13 +1094,13 @@ mod tests {
             "escaping must be a single-pass map replacement"
         );
 
-        // P1 #9: safe markdown subset for prompt/outcome drawers.
+        // Safe markdown subset for prompt/outcome drawers.
         assert!(
             TRACE_HTML.contains("renderMarkdownSafe"),
             "markdown renderer missing"
         );
 
-        // P1 #8: Wrap/Expand controls on Arguments and Raw Log panels.
+        // Wrap/Expand controls on the Arguments and Raw Log panels.
         for id in [
             "btnToggleArgsWrap",
             "btnToggleArgsExpand",
@@ -1112,7 +1113,7 @@ mod tests {
             );
         }
 
-        // P2 #12: manual turn selection always disengages Follow.
+        // Manual turn selection always disengages Follow.
         assert!(
             TRACE_HTML.contains("setFollowLive(false);\n          selectTurn(idx, 0);"),
             "manual timeline clicks must switch Follow off"
@@ -1123,7 +1124,7 @@ mod tests {
     /// fleet outcome list reconciles every status bucket without truncation.
     #[test]
     fn test_session_duration_and_fleet_reconcile_markers() {
-        // P2 #11: failed / cancelled / orphaned badges include the duration.
+        // Failed / cancelled / orphaned badges include the duration.
         let idx = TRACE_HTML
             .find("task.status === 'failed'")
             .expect("failed-status badge branch missing");
@@ -1133,8 +1134,8 @@ mod tests {
             "terminal failure badges must show the measured duration"
         );
 
-        // P2 #13: no silent truncation of the outcome buckets; totals label
-        // the reconciliation explicitly.
+        // No silent truncation of the outcome buckets; the totals label the
+        // reconciliation explicitly.
         assert!(
             !TRACE_HTML.contains("entries.slice(0, 8)"),
             "fleet outcome buckets must not be silently truncated"
@@ -1144,7 +1145,7 @@ mod tests {
             "fleet task total must state that all statuses are counted"
         );
 
-        // P2 #14: trend charts carry numeric axis ticks and units.
+        // Trend charts carry numeric axis ticks and units.
         assert!(
             TRACE_HTML.contains("yTicks"),
             "trend charts must render numeric Y-axis ticks"

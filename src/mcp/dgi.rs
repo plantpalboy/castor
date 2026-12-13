@@ -98,18 +98,21 @@ const VERDICT_ADMIT: &str = "ADMIT";
 const VERDICT_OVERLOADED: &str = "OVERLOADED";
 
 /// SHA-256 of the exact bytes this cache entry's verdict was derived from:
-/// the probe rubric, the wrapped dispatch prompt, the decision-rule margin, and
-/// the fail-open decode flag. Any change to any of those changes the digest,
-/// so a stale verdict can never survive a rubric, margin, or decode-policy
-/// edit.
+/// the probe rubric, the wrapped dispatch prompt, the decision-rule margin,
+/// the fail-open decode flag, and the serving endpoint the probe targets
+/// (`model`, `base_url`). Any change to any of those changes the digest, so
+/// a stale verdict can never survive a rubric, margin, decode-policy, or
+/// endpoint edit.
 fn admit_cache_key(config: &crate::config::Config, prompt: &str) -> String {
     use sha2::{Digest, Sha256};
     let payload = format!(
-        "{}\u{0}{}\u{0}{:?}\u{0}{}",
+        "{}\u{0}{}\u{0}{:?}\u{0}{}\u{0}{}\u{0}{}",
         classify_rubric(),
         wrap_dispatch_prompt(prompt),
         config.dgi_reject_margin,
-        config.dgi_fail_open
+        config.dgi_fail_open,
+        config.model.as_deref().unwrap_or(""),
+        config.base_url.as_deref().unwrap_or(""),
     );
     Sha256::digest(payload.as_bytes())
         .iter()
@@ -1711,6 +1714,46 @@ mod tests {
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 
         // The new margin's verdict is now cached.
+        let _ = evaluate_configured_model_probe_with_metrics(&cfg, prompt, &http)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        reset_admit_cache_for_tests();
+    }
+
+    /// The serving endpoint is part of the cache key: a verdict cached for
+    /// one `model`/`base_url` pair never serves a probe aimed at a different
+    /// endpoint.
+    #[tokio::test]
+    async fn admit_cache_invalidates_on_endpoint_change() {
+        let _guard = CACHE_TEST_LOCK.lock().await;
+        reset_admit_cache_for_tests();
+        let (mut cfg, http, calls) = counting_server().await;
+        cfg.dgi_admit_cache_size = 256;
+
+        let prompt = "Endpoint-scoped admission check";
+        let first = evaluate_configured_model_probe_with_metrics(&cfg, prompt, &http)
+            .await
+            .unwrap();
+        assert_eq!(first.verdict, DgiVerdict::Admit);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Same prompt, same endpoint: cache hit, no forward pass.
+        let _ = evaluate_configured_model_probe_with_metrics(&cfg, prompt, &http)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // A different model is a different probe target: fresh forward pass.
+        cfg.model = Some("another-model".into());
+        let _ = evaluate_configured_model_probe_with_metrics(&cfg, prompt, &http)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Restoring the original model re-hits its cached verdict.
+        cfg.model = Some("test-model".into());
         let _ = evaluate_configured_model_probe_with_metrics(&cfg, prompt, &http)
             .await
             .unwrap();

@@ -175,9 +175,9 @@ fn parse_command_line(cmd: &str) -> (Option<PathBuf>, Vec<String>) {
 
 /// Read a launcher script (bounded to [`SCRIPT_READ_LIMIT_BYTES`]) and extract
 /// the executable it invokes: the first token of the last line that names a
-/// command (skipping comments, blank lines, shebangs, and shell/batch
-/// control-flow words). Returns `None` when the script is unreadable or names
-/// no command.
+/// command (skipping comments, blank lines, shebangs, shell/batch control-flow
+/// words, and `exec`/`command`/`nohup`/`env VAR=val` prefixes). Returns `None`
+/// when the script is unreadable or names no command.
 fn read_launcher_invocation(script: &Path) -> Option<(PathBuf, Vec<String>)> {
     use std::io::Read;
     let mut buf = Vec::new();
@@ -191,10 +191,20 @@ fn read_launcher_invocation(script: &Path) -> Option<(PathBuf, Vec<String>)> {
             continue;
         }
         let lowered = line.to_ascii_lowercase();
-        if ["set ", "rem ", "if ", "goto ", "call ", "exit", "pause", "echo ", ":"]
+        if ["set ", "rem ", "goto ", "call ", "exit", "pause", "echo ", ":"]
             .iter()
             .any(|p| lowered.starts_with(p))
         {
+            continue;
+        }
+        // Shell control keywords start a compound, not an invocation: `if …`,
+        // `for …`, `fi`, `done`, and friends are skipped entirely (their inner
+        // commands are found by their own lines).
+        let mut words = lowered.split_whitespace();
+        if matches!(
+            words.next(),
+            Some("if") | Some("for") | Some("fi") | Some("done") | Some("while") | Some("until") | Some("case") | Some("esac") | Some("then") | Some("else") | Some("elif") | Some("do")
+        ) {
             continue;
         }
         // Batch continuation lines end in `^`; a line ending in `^` is a
@@ -209,16 +219,40 @@ fn read_launcher_invocation(script: &Path) -> Option<(PathBuf, Vec<String>)> {
     best
 }
 
-/// `parse_command_line` restricted to non-empty input: the launcher scan only
-/// inspects lines that already survived trimming.
+/// `parse_command_line` restricted to non-empty input, with POSIX launcher
+/// prefixes unwrapped: leading `exec` / `command` / `nohup` wrappers and
+/// `env VAR=val …` assignments are dropped so the first real command token
+/// becomes the program. The launcher scan only inspects lines that already
+/// survived trimming.
 fn parse_launcher_line(line: &str) -> Option<(PathBuf, Vec<String>)> {
-    let (bin, flags) = parse_command_line(line);
-    Some((bin?, flags))
+    let (bin, mut flags) = parse_command_line(line);
+    let mut bin = bin?;
+    // `env VAR=val ... cmd ...`: skip the assignments before the command.
+    if bin.to_string_lossy().eq_ignore_ascii_case("env") {
+        let mut idx = 0usize;
+        while let Some(tok) = flags.get(idx) {
+            let name = tok.split('=').next().unwrap_or("");
+            if tok.contains('=') && !name.is_empty() && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') {
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        bin = PathBuf::from(flags.get(idx)?);
+        flags = flags[idx + 1..].to_vec();
+    }
+    // `exec` / `command` / `nohup` prefixes: the next token is the real
+    // program (the prefix only alters how it runs).
+    while matches!(
+        bin.to_string_lossy().to_ascii_lowercase().as_str(),
+        "exec" | "command" | "nohup"
+    ) && !flags.is_empty()
+    {
+        bin = PathBuf::from(flags.remove(0));
+    }
+    Some((bin, flags))
 }
 
-/// Replace secret flag values with `"[REDACTED]"`. A secret flag is one from
-/// [`SECRET_FLAG_NAMES`] or any flag whose name contains `KEY`, `TOKEN`,
-/// `SECRET`, or `PASSWORD`. Both detached (`--token VALUE`) and attached
 /// Redact secret flag values. A secret flag is one from [`SECRET_FLAG_NAMES`]
 /// or any flag whose name contains `KEY`, `TOKEN`, `SECRET`, or `PASSWORD`.
 /// Both detached (`--token VALUE`) and attached (`--token=VALUE`) forms are
@@ -384,10 +418,10 @@ mod tests {
             "#!/usr/bin/env bash\nset -euo pipefail\nexec /opt/engines/vllm --model /srv/m --port 8080\n",
         );
         let (bin, flags) = read_launcher_invocation(&script).expect("invocation parsed");
-        // The generic scan keeps the last command-bearing line; `exec` is the
-        // final command form in the script, invoking the resolved binary.
-        assert_eq!(bin, PathBuf::from("exec"));
-        assert_eq!(flags, vec!["/opt/engines/vllm", "--model", "/srv/m", "--port", "8080"]);
+        // The generic scan keeps the last command-bearing line; the `exec`
+        // prefix is stripped so the resolved binary is the engine itself.
+        assert_eq!(bin, PathBuf::from("/opt/engines/vllm"));
+        assert_eq!(flags, vec!["--model", "/srv/m", "--port", "8080"]);
     }
 
     #[test]
