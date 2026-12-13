@@ -615,9 +615,16 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 Some(dir) => state::StateDir::new(crate::platform::to_host_path(dir)),
                 None => state::StateDir::from_config(&loaded.config),
             };
-            let body = task::wait::run_wait_cli(&state, &task_id, timeout_s, port)
-                .await
-                .map_err(|e| format!("wait: {e}"))?;
+            // The wait CLI anchors its candidate walk on the
+            // operator-configured status port (overridable via `--port`).
+            let body = task::wait::run_wait_cli(
+                &state,
+                &task_id,
+                timeout_s,
+                Some(port.unwrap_or(loaded.config.ports.status)),
+            )
+            .await
+            .map_err(|e| format!("wait: {e}"))?;
             println!("{body}");
         }
         Command::Trace { state_dir, port } => {

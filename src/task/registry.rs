@@ -210,18 +210,44 @@ pub fn generate_task_id(session_id: &str, prompt: &str) -> String {
     let seq = (TASK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0xffff) as u16;
     // chrono: one UTC civil-calendar render of the epoch instant.
     let dt = chrono::DateTime::<chrono::Utc>::from_timestamp((now_ms / 1000) as i64, 0)
-        .expect("epoch timestamp in range");
+        .unwrap_or_else(|| {
+            chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0)
+                .expect("epoch zero is representable")
+        });
     format!(
         "task_{slug}_{}_{millis:03}_{pid:04x}{seq:04x}",
         dt.format("%Y%m%d_%H%M%S"),
     )
 }
 
+/// A task record plus an optional in-memory cache timestamp. The cache slot
+/// is evicted once the record outlives [`TERMINAL_CACHE_TTL_MS`] past its
+/// terminal state, so a long-lived process never grows unboundedly.
+type CachedTask = (TaskRecord, Option<u64>);
+
+/// Terminal records older than this (ms past their terminal stamp) are
+/// evicted from the in-memory map; disk remains the durable mirror.
+const TERMINAL_CACHE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+
 struct Inner {
-    tasks: Mutex<HashMap<String, TaskRecord>>,
-    /// Per-task terminal-transition broadcast channels. A wait handler
-    /// subscribes to its task's channel to be woken on a terminal transition.
+    tasks: Arc<Mutex<HashMap<String, CachedTask>>>,
+    /// Per-task terminal-transition broadcast channels, retained only while a
+    /// receiver is subscribed; entries are pruned once the last subscriber
+    /// leaves so a long-lived status server never grows unboundedly.
     terminal_txs: Mutex<HashMap<String, broadcast::Sender<u64>>>,
+}
+
+impl Inner {
+    /// Drop memory-cache entries whose terminal stamp is older than the TTL.
+    fn evict_expired_terminal(&self, now: u64) {
+        let mut tasks = match self.tasks.try_lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        tasks.retain(|_, (rec, cached_at)| {
+            !rec.status.is_terminal() || cached_at.is_none_or(|at| now.saturating_sub(at) < TERMINAL_CACHE_TTL_MS)
+        });
+    }
 }
 
 impl TaskRegistry {
@@ -229,7 +255,7 @@ impl TaskRegistry {
         Self {
             state: state.clone(),
             inner: Arc::new(Inner {
-                tasks: Mutex::new(HashMap::new()),
+                tasks: Arc::new(Mutex::new(HashMap::new())),
                 terminal_txs: Mutex::new(HashMap::new()),
             }),
         }
@@ -243,7 +269,7 @@ impl TaskRegistry {
     ///
     /// The returned receiver is woken (a value is received) whenever that
     /// task reaches a terminal state. If the task has no channel yet, one is
-    /// created on demand.
+    /// created on demand. Dropping the last receiver prunes the channel.
     pub async fn subscribe_terminal(&self, id: &str) -> broadcast::Receiver<u64> {
         let mut map = self.inner.terminal_txs.lock().await;
         let tx = map
@@ -305,7 +331,8 @@ impl TaskRegistry {
             ended_at: None,
         };
         self.save_to_disk(&rec)?;
-        self.inner.tasks.lock().await.insert(id.clone(), rec);
+        self.inner.tasks.lock().await.insert(id.clone(), (rec, None));
+        self.inner.evict_expired_terminal(now);
         Ok(id)
     }
 
@@ -314,14 +341,10 @@ impl TaskRegistry {
         if let Ok(raw) = fs::read_to_string(self.task_path(id))
             && let Ok(rec) = serde_json::from_str::<TaskRecord>(&raw)
         {
-            self.inner
-                .tasks
-                .lock()
-                .await
-                .insert(id.to_string(), rec.clone());
+            self.inner.tasks.lock().await.insert(id.to_string(), (rec.clone(), None));
             return Some(rec);
         }
-        self.inner.tasks.lock().await.get(id).cloned()
+        self.inner.tasks.lock().await.get(id).map(|(rec, _)| rec.clone())
     }
 
     /// Read a task's disk mirror, distinguishing the three execution signals:
@@ -343,22 +366,34 @@ impl TaskRegistry {
     }
 
     /// List all known tasks (refreshed from disk mirror).
+    ///
+    /// The directory scan runs on the blocking pool so async worker threads
+    /// are never stalled by disk enumeration, and the state mutex is not
+    /// held across the scan: records are cached first, the snapshot is then
+    /// taken under a brief lock.
     pub async fn list(&self) -> Vec<TaskRecord> {
-        let mut map = self.inner.tasks.lock().await;
-        if let Ok(entries) = fs::read_dir(self.state.tasks()) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if !name.ends_with(".json") || !name.starts_with("task_") {
-                    continue;
-                }
-                if let Ok(raw) = fs::read_to_string(entry.path())
-                    && let Ok(rec) = serde_json::from_str::<TaskRecord>(&raw)
-                {
-                    map.insert(rec.id.clone(), rec);
+        let dir = self.state.tasks().clone();
+        let tasks = self.inner.tasks.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Ok(entries) = fs::read_dir(&dir) {
+                let mut cached = tasks.blocking_lock();
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if !name.ends_with(".json") || !name.starts_with("task_") {
+                        continue;
+                    }
+                    if let Ok(raw) = fs::read_to_string(entry.path())
+                        && let Ok(rec) = serde_json::from_str::<TaskRecord>(&raw)
+                    {
+                        cached.insert(rec.id.clone(), (rec, None));
+                    }
                 }
             }
-        }
-        map.values().cloned().collect()
+        })
+        .await
+        .ok();
+        let map = self.inner.tasks.lock().await;
+        map.values().map(|(rec, _)| rec.clone()).collect()
     }
 
     /// Apply a mutation to a task and mirror it to disk.
@@ -373,15 +408,18 @@ impl TaskRegistry {
         if let Ok(raw) = fs::read_to_string(self.task_path(id))
             && let Ok(rec) = serde_json::from_str::<TaskRecord>(&raw)
         {
-            map.insert(id.to_string(), rec);
+            map.insert(id.to_string(), (rec, None));
         }
-        let rec = map
+        let (rec, _) = map
             .get_mut(id)
             .ok_or_else(|| RegistryError::NotFound { id: id.to_string() })?;
         f(rec);
         let snapshot = rec.clone();
-        drop(map);
+        // Persist while still holding the state mutex: a concurrent
+        // transition must not observe the pre-write state and race the
+        // mirror rename (last rename would clobber this write).
         self.save_to_disk(&snapshot)?;
+        map.insert(id.to_string(), (snapshot.clone(), None));
         Ok(snapshot)
     }
 
@@ -404,9 +442,9 @@ impl TaskRegistry {
         if let Ok(raw) = fs::read_to_string(self.task_path(id))
             && let Ok(rec) = serde_json::from_str::<TaskRecord>(&raw)
         {
-            map.insert(id.to_string(), rec);
+            map.insert(id.to_string(), (rec, None));
         }
-        let rec = map
+        let (rec, _) = map
             .get_mut(id)
             .ok_or_else(|| RegistryError::NotFound { id: id.to_string() })?;
 
@@ -440,15 +478,21 @@ impl TaskRegistry {
             rec.ended_at = Some(now);
         }
         let snapshot = rec.clone();
-        drop(map);
+        // Persist before releasing the state mutex: a concurrent transition
+        // must never race this mirror rename and clobber the terminal state.
         self.save_to_disk(&snapshot)?;
+        map.insert(id.to_string(), (snapshot.clone(), Some(now)));
         // Wake any waiters on a terminal transition (per-task broadcast).
         if new.is_terminal() {
-            let txs = self.inner.terminal_txs.lock().await;
+            let mut txs = self.inner.terminal_txs.lock().await;
             if let Some(tx) = txs.get(id) {
                 let _ = tx.send(now);
             }
+            if txs.get(id).is_none_or(|tx| tx.receiver_count() == 0) {
+                txs.remove(id);
+            }
         }
+        self.inner.evict_expired_terminal(now);
         Ok(snapshot)
     }
 
@@ -471,9 +515,9 @@ impl TaskRegistry {
         if let Ok(raw) = fs::read_to_string(self.task_path(id))
             && let Ok(rec) = serde_json::from_str::<TaskRecord>(&raw)
         {
-            map.insert(id.to_string(), rec);
+            map.insert(id.to_string(), (rec, None));
         }
-        let rec = map
+        let (rec, _) = map
             .get_mut(id)
             .ok_or_else(|| RegistryError::NotFound { id: id.to_string() })?;
 
@@ -503,15 +547,21 @@ impl TaskRegistry {
             rec.ended_at = Some(now);
         }
         let snapshot = rec.clone();
-        drop(map);
+        // Persist before releasing the state mutex: a concurrent transition
+        // must never race this mirror rename and clobber the terminal state.
         self.save_to_disk(&snapshot)?;
+        map.insert(id.to_string(), (snapshot.clone(), Some(now)));
         // Wake any waiters on a terminal transition (per-task broadcast).
         if new.is_terminal() {
-            let txs = self.inner.terminal_txs.lock().await;
+            let mut txs = self.inner.terminal_txs.lock().await;
             if let Some(tx) = txs.get(id) {
                 let _ = tx.send(now);
             }
+            if txs.get(id).is_none_or(|tx| tx.receiver_count() == 0) {
+                txs.remove(id);
+            }
         }
+        self.inner.evict_expired_terminal(now);
         Ok(snapshot)
     }
 
@@ -524,8 +574,8 @@ impl TaskRegistry {
         let candidates: Vec<String> = {
             let map = self.inner.tasks.lock().await;
             map.values()
-                .filter(|r| r.status == TaskStatus::Executing)
-                .map(|r| r.id.clone())
+                .filter(|(r, _)| r.status == TaskStatus::Executing)
+                .map(|(r, _)| r.id.clone())
                 .collect()
         };
         let mut reaped = 0;
@@ -581,7 +631,7 @@ impl TaskRegistry {
     /// Synchronous disk scan reaping orphan task files.
     pub fn reap_orphans_disk_sync(&self) -> usize {
         const STALE_HEARTBEAT_MS: u64 = 60_000; // 60 s
-        pub const STALE_QUEUED_MS: u64 = 5 * 60 * 1000; // 5 min
+        const STALE_QUEUED_MS: u64 = 5 * 60 * 1000; // 5 min
         let now = now_ms();
         let dir = self.state.tasks();
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -651,10 +701,10 @@ impl TaskRegistry {
                 }
                 _ => continue,
             }
-            if self.save_to_disk(&rec).is_err() {
-                eprintln!("castor: failed to persist reaped task {}", rec.id);
+            match self.save_to_disk(&rec) {
+                Ok(()) => reaped += 1,
+                Err(_) => eprintln!("castor: failed to persist reaped task {}", rec.id),
             }
-            reaped += 1;
         }
         reaped
     }
@@ -700,9 +750,9 @@ impl TaskRegistry {
         if let Ok(raw) = fs::read_to_string(self.task_path(id))
             && let Ok(rec) = serde_json::from_str::<TaskRecord>(&raw)
         {
-            map.insert(id.to_string(), rec);
+            map.insert(id.to_string(), (rec, None));
         }
-        let rec = map
+        let (rec, _) = map
             .get_mut(id)
             .ok_or_else(|| RegistryError::NotFound { id: id.to_string() })?;
 
@@ -721,13 +771,19 @@ impl TaskRegistry {
         rec.heartbeat = now;
         rec.ended_at = Some(now);
         let snapshot = rec.clone();
-        drop(map);
+        // Persist before releasing the state mutex: a concurrent transition
+        // must never race this mirror rename and clobber the terminal state.
         self.save_to_disk(&snapshot)?;
+        map.insert(id.to_string(), (snapshot.clone(), Some(now)));
         // Wake any waiters on the terminal transition (per-task broadcast).
-        let txs = self.inner.terminal_txs.lock().await;
+        let mut txs = self.inner.terminal_txs.lock().await;
         if let Some(tx) = txs.get(id) {
             let _ = tx.send(now);
         }
+        if txs.get(id).is_none_or(|tx| tx.receiver_count() == 0) {
+            txs.remove(id);
+        }
+        self.inner.evict_expired_terminal(now);
         Ok(snapshot)
     }
 
@@ -1460,5 +1516,70 @@ mod tests {
             assert!(set.insert(tid), "collision detected!");
         }
         assert_eq!(set.len(), 1000);
+    }
+
+    /// Terminal-channel pruning bounds long-lived memory: once the last
+    /// receiver of a task's channel is gone, the next terminal transition of
+    /// any task prunes the dead entry, so the map cannot grow with every task
+    /// the status server ever served.
+    #[tokio::test]
+    async fn terminal_channel_prunes_when_no_receiver_remains() {
+        let (state, _guard) = tmp_state();
+        let reg = TaskRegistry::new(&state);
+
+        let id = reg.create("doomed", "/tmp", "s1").await.unwrap();
+        let rx = reg.subscribe_terminal(&id).await;
+        assert_eq!(
+            reg.inner.terminal_txs.lock().await.get(&id).unwrap().receiver_count(),
+            1
+        );
+        drop(rx);
+
+        // A later terminal transition prunes the now-receiverless entry.
+        let id2 = reg.create("doomed2", "/tmp", "s2").await.unwrap();
+
+        let _ = reg
+            .transition(&id2, TaskStatus::Failed, Some("boom".into()))
+            .await;
+
+        let txs = reg.inner.terminal_txs.lock().await;
+        assert!(
+            !txs.contains_key(&id2),
+            "the transitioning task's receiverless channel must be pruned"
+        );
+        assert!(
+            txs.contains_key(&id),
+            "another task's live-receiver channel must survive"
+        );
+    }
+
+    /// Terminal records age out of the in-memory cache: an expired terminal
+    /// stamp is evicted on the next registry activity, bounding memory in a
+    /// long-lived status server while the disk mirror stays authoritative.
+    #[tokio::test]
+    async fn terminal_cache_entries_are_evicted_after_ttl() {
+        let (state, _guard) = tmp_state();
+        let reg = TaskRegistry::new(&state);
+        let id = reg.create("old", "/tmp", "s1").await.unwrap();
+        reg.transition(&id, TaskStatus::Completed, None).await.unwrap();
+
+        // Age the cached stamp past the TTL, then touch the registry.
+        let stamp = now_ms().saturating_sub(TERMINAL_CACHE_TTL_MS + 1);
+        reg.inner
+            .tasks
+            .lock()
+            .await
+            .get_mut(&id)
+            .unwrap()
+            .1 = Some(stamp);
+        let id2 = reg.create("fresh", "/tmp", "s2").await.unwrap();
+        assert!(
+            !reg.inner.tasks.lock().await.contains_key(&id),
+            "expired terminal cache entry must be evicted"
+        );
+        assert!(reg.inner.tasks.lock().await.contains_key(&id2));
+
+        // The disk mirror is untouched by eviction.
+        assert!(matches!(reg.read_disk(&id), DiskRead::Ok(_)));
     }
 }

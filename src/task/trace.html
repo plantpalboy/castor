@@ -2396,7 +2396,14 @@
       theme: 'light', // resolved from storedTheme() || systemTheme() below
     };
 
-    const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'orphaned']);
+    const TERMINAL_STATUSES = new Set([
+      'completed',
+      'completed_with_salvage',
+      'rejected_decomposition',
+      'failed',
+      'cancelled',
+      'orphaned',
+    ]);
     function isTerminalStatus(s) { return TERMINAL_STATUSES.has(s); }
     function isLiveStatus(s) { return s === 'executing' || s === 'queued'; }
 
@@ -2777,13 +2784,6 @@
       return n === 1 ? '1 reasoning token' : `${n.toLocaleString()} reasoning tokens`;
     }
 
-    // Compact speed formatting with tabular digits: "914 tok/s", "14.6k tok/s".
-    // Raw multi-digit rates like "110966 tok/s" are never rendered.
-    function fmtSpeed(n) {
-      if (n == null || !isFinite(n) || n <= 0) return '--';
-      return `${fmtTokens(n)} tok/s`;
-    }
-
     // Filters
     function turnHasError(turn) {
       return (turn.results || []).some(r => !!r.is_error);
@@ -2973,7 +2973,7 @@
       const matchesChip = (t) => {
         if (state.sessionFilter === 'all') return true;
         if (state.sessionFilter === 'live') return isLiveStatus(t.status);
-        if (state.sessionFilter === 'done') return t.status === 'completed' || t.status === 'succeeded';
+        if (state.sessionFilter === 'done') return t.status === 'completed';
         if (state.sessionFilter === 'failed') return t.status === 'failed' || t.status === 'orphaned' || t.status === 'cancelled';
         return true;
       };
@@ -3058,10 +3058,8 @@
       const text = state.drawerMode === 'outcome'
         ? (task.reason || 'No final outcome recorded.')
         : (task.prompt || 'No prompt recorded.');
-      // Both drawers render the same safe Markdown subset: headings, bold,
-      // inline code and lists become real elements instead of raw `##` / `**`
-      // source text. escapeHtml inside renderMarkdownSafe keeps it XSS-safe.
-      drawer.innerHTML = renderMarkdownSafe(text);
+      // Rendered-markdown drawers lay out as blocks, not pre-wrap text.
+      drawer.innerHTML = `<div class="md-body">${renderMarkdownSafe(text)}</div>`;
     }
 
     function renderTimeline() {
@@ -3100,6 +3098,10 @@
         const row = document.createElement('div');
         row.id = `turn-row-${idx}`;
         row.className = `turn-row${isSelected ? ' active' : ''}${hasErr ? ' has-error' : ''}`;
+        // Keyboard-accessible: rows behave like buttons for Enter/Space.
+        row.setAttribute('role', 'button');
+        row.setAttribute('tabindex', '0');
+        row.setAttribute('aria-label', `Turn ${turn.turn}`);
 
         // Group consecutive tool calls of same name
         const grouped = [];
@@ -3176,6 +3178,14 @@
         row.addEventListener('click', () => {
           // A manual turn click always disengages Follow so the view never
           // snaps back to the latest turn on the next poll.
+          setFollowLive(false);
+          selectTurn(idx, 0);
+          if (window.innerWidth <= 980) setMobilePane('inspector');
+        });
+        row.addEventListener('keydown', (e) => {
+          if (e.key !== 'Enter' && e.key !== ' ') return;
+          e.preventDefault();
+          e.stopPropagation();
           setFollowLive(false);
           selectTurn(idx, 0);
           if (window.innerWidth <= 980) setMobilePane('inspector');
@@ -3872,7 +3882,10 @@
     async function pollCheck() {
       if (!state.autoSync) return;
       try {
-        const res = await fetch(`/api/poll?taskId=${encodeURIComponent(state.activeTaskId || '')}`);
+        // No task selected: poll without the taskId param so the server
+        // reports the fleet-latest state instead of an empty-id lookup.
+        const qs = state.activeTaskId ? `?taskId=${encodeURIComponent(state.activeTaskId)}` : '';
+        const res = await fetch(`/api/poll${qs}`);
         const data = await res.json();
 
         const listChanged = data.totalTasks !== state.tasks.length
@@ -3959,13 +3972,11 @@
       el('fleetHeroSub').textContent = `${((s.live_sessions || 0) + (s.historical_sessions || 0)).toLocaleString()} sessions and ${(s.total_turns || 0).toLocaleString()} turns run locally, consuming ${Number(s.estimated_energy_kwh || 0).toFixed(1)} kWh ($${elecCost.toFixed(2)} electricity).`;
 
       const fmtTps = (n) => (n == null || !isFinite(n) || n <= 0 ? '--' : `${fmtTokens(n)} tok/s`);
-      // Compact rate for large ingestion figures: "152k tok/s" — never raw digits.
-      const fmtCompactTps = (n) => (n == null || !isFinite(n) || n <= 0 ? '--' : `${fmtTokens(n)} tok/s`);
       const cacheKpi = v2
         ? { k: 'Cache Hit Rate', v: `${Number(v2.cache_hit_pct || 0).toFixed(1)}%`, sub: `Qwen4 · Strata · ${v2.sessions} sessions`, cls: 'emerald' }
         : { k: 'Cache Hit Rate', v: `${cachePct}%`, sub: `${fmtTokens(cachedTok)} / ${fmtTokens(promptTok)} prompt tokens`, cls: 'emerald' };
       const decodeKpi = v2
-        ? { k: 'Decode', v: `${Math.round(v2.decode_tps || 0)} tok/s`, sub: `Effective prefill ${fmtCompactTps(v2.effective_prefill_tps)}`, cls: 'cyan' }
+        ? { k: 'Decode', v: `${Math.round(v2.decode_tps || 0)} tok/s`, sub: `Effective prefill ${fmtTps(v2.effective_prefill_tps)}`, cls: 'cyan' }
         : { k: 'Decode', v: fmtTps(Number(s.headline_decode_tps || s.avg_decode_tps || 0)), sub: `Prefill ${fmtTps(Number(s.headline_prefill_tps || 0))}`, cls: 'cyan' };
 
       const kpis = [
@@ -3997,7 +4008,7 @@
       };
 
       el('fleetOutcomeBar').innerHTML = sumTasks > 0
-        ? entries.map(([k, v]) => `<div style="width:${(v / sumTasks * 100).toFixed(2)}%;background:${statusColor(k)};height:100%;" title="${k}: ${v}"></div>`).join('')
+        ? entries.map(([k, v]) => `<div style="width:${(v / sumTasks * 100).toFixed(2)}%;background:${statusColor(k)};height:100%;" title="${escapeHtml(k)}: ${v}"></div>`).join('')
         : '';
 
       el('fleetOutcomesList').innerHTML = entries.map(([k, v]) => {
@@ -4224,10 +4235,17 @@
     });
 
     const shortcutsModal = el('shortcutsModal');
+    // Focus returns to the shortcuts trigger whenever the modal closes, so
+    // keyboard users are not stranded on the body element.
+    function closeShortcuts() {
+      if (shortcutsModal.classList.contains('hidden')) return;
+      shortcutsModal.classList.add('hidden');
+      el('btnShortcuts').focus();
+    }
     el('btnShortcuts').addEventListener('click', () => shortcutsModal.classList.toggle('hidden'));
-    el('btnCloseShortcuts').addEventListener('click', () => shortcutsModal.classList.add('hidden'));
+    el('btnCloseShortcuts').addEventListener('click', closeShortcuts);
     shortcutsModal.addEventListener('click', (e) => {
-      if (e.target === shortcutsModal) shortcutsModal.classList.add('hidden');
+      if (e.target === shortcutsModal) closeShortcuts();
     });
 
     window.addEventListener('keydown', (e) => {
@@ -4241,7 +4259,7 @@
         return;
       }
 
-      if (e.key === 'Escape') { shortcutsModal.classList.add('hidden'); return; }
+      if (e.key === 'Escape') { closeShortcuts(); return; }
       if (e.key === '?') { shortcutsModal.classList.toggle('hidden'); return; }
       if (e.key === '1') switchTab('execution');
       else if (e.key === '2') switchTab('diff');

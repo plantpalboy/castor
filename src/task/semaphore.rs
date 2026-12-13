@@ -11,6 +11,9 @@
 //!   processes; `max_slots == 1` is the default single-worker gate.
 //! - **FIFO**: in-process waiters queue in arrival order; a release wakes the
 //!   head waiter. Cross-process hand-offs are picked up by a poll timeout.
+//!   A new claimant may fast-path claim any slot that is already free before
+//!   its own turn at the queue head (barging), so ordering among competing
+//!   claimants is best-effort, not a strict FIFO hand-off.
 //! - **Cancel-aware waiting**: while queued, the bound task's on-disk record
 //!   is polled; once it reaches a terminal state the waiter aborts with
 //!   [`GateError::TaskTerminal`] and never claims a slot (a cancel that lands
@@ -368,6 +371,13 @@ fn publish(path: &Path, slot: &Slot) -> bool {
         std::process::id()
     ));
     if fs::write(&tmp, &json).is_ok() && fs::rename(&tmp, path).is_err() {
+        // The atomic rename failed (a foreign holder or an AV scan window):
+        // fall back to an in-place write so the claim is not lost, and log
+        // the degraded path for diagnosis.
+        eprintln!(
+            "castor: slot publish rename failed for {}; falling back to in-place write",
+            path.display()
+        );
         let ok = fs::write(path, &json).is_ok();
         let _ = fs::remove_file(&tmp);
         return ok;
@@ -422,17 +432,33 @@ impl Drop for SlotGuard {
 impl SlotGuard {
     fn do_release(&self) {
         let me = std::process::id() as u32;
-        // Ownership check: never unlink a slot this guard does not own. A
-        // live foreign tenant covers a crash-and-reclaim; a same-pid foreign
-        // `task_id` covers pid reuse / worker restart (the old guard is stale
-        // while the recycled-pid worker holds a different live claim) —
-        // unlinking it would steal that live slot.
-        if let Some(cur) = read_slot(&self.path)
-            && (cur.tenant != me || cur.task_id != self.slot.task_id)
-            && (!crate::platform::pid_scope_is_local(cur.pid_scope.as_deref())
-                || pid_alive(cur.tenant))
-        {
-            return;
+        let my_scope = crate::platform::host_scope();
+        match read_slot(&self.path) {
+            // Exact-match ownership: this guard's own live claim still holds
+            // the slot; unlink it.
+            Some(cur)
+                if cur.tenant == me
+                    && cur.task_id == self.slot.task_id
+                    && cur.pid_scope.as_deref() == Some(my_scope) => {}
+            // A live foreign claim owns the slot now: this guard's claim was
+            // reclaimed and re-granted while it slept (a live same-pid
+            // `task_id` match covers the pid-reuse / worker-restart case), so
+            // unlinking here would steal the live holder's slot. A foreign
+            // claim whose owner is dead is a stale lease: fall through and
+            // reclaim it.
+            Some(cur)
+                if (cur.tenant != me
+                    || cur.task_id != self.slot.task_id
+                    || cur.pid_scope.as_deref() != Some(my_scope))
+                    && crate::platform::pid_scope_is_local(cur.pid_scope.as_deref())
+                    && pid_alive(cur.tenant) =>
+            {
+                return;
+            }
+            // A dead or foreign-namespace tenant: a crashed holder's stale
+            // lease, safe to unlink so the next claimant reclaims the slot.
+            // A live same-pid foreign-task claim already returned above.
+            _ => {}
         }
         let _ = fs::remove_file(&self.path);
 
@@ -687,6 +713,33 @@ mod tests {
         drop(_g);
         let entries = fs::read_dir(state.task_slots()).unwrap().count();
         assert_eq!(entries, 0, "zero leftover slot files");
+        let _ = fs::remove_dir_all(state.root());
+    }
+
+    /// A guard whose lease was reclaimed (its recorded owner pid is dead, e.g.
+    /// after pid reuse) still releases cleanly: the dead lease is unlinked so
+    /// the slot returns to the free pool instead of wedging.
+    #[tokio::test]
+    async fn release_unlinks_a_reclaimed_dead_lease() {
+        let (state, _guard) = tmp_state("dead_lease");
+        let gate = TaskGate::new(&state, 1);
+        let holder = gate.acquire("worker-x").await.unwrap();
+        let dead = spawn_and_wait_dead_pid();
+        // Same tenant + task identity as the guard (pid-reuse shape), but the
+        // recorded owner pid is dead: the lease is stale and reclaimable.
+        let reclaimed = Slot {
+            tenant: dead,
+            pid_scope: Some(crate::platform::host_scope().to_string()),
+            task_id: holder.task_id().to_string(),
+            at: now_ms(),
+        };
+        publish(&gate.slot_path(0), &reclaimed);
+        // The slot's recorded owner is dead: releasing must unlink it.
+        holder.release();
+        assert!(
+            !gate.slot_path(0).exists(),
+            "dead-lease slot must be unlinked on release"
+        );
         let _ = fs::remove_dir_all(state.root());
     }
 }

@@ -35,6 +35,10 @@ use crate::task::registry::{DiskRead, TaskRecord, TaskRegistry, TaskStatus};
 /// Disk-mirror poll interval for cross-instance waiters (500 ms).
 const DISK_POLL_MS: u64 = 500;
 
+/// Hard ceiling on a long-poll wait (24 h): an absurd `timeout_s` can never
+/// pin a server connection forever.
+const MAX_WAIT_TIMEOUT_S: u64 = 86_400;
+
 /// The status server, cheaply cloneable (all state behind `Arc`).
 #[derive(Clone)]
 pub struct StatusServer {
@@ -163,10 +167,9 @@ impl StatusServer {
         let candidate_ports = status_port_candidates(port);
         let mut bound_listener = None;
         for &p in &candidate_ports {
-            if p != 0
-                && probe_status_port(p).await
-                && !probe_status_port_for_state(&self.inner.state, p).await
-            {
+            // A single probe settles both questions: an occupied port must
+            // serve this state dir, else it belongs to a foreign instance.
+            if p != 0 && probe_status_port(p).await && !probe_status_port_for_state(&self.inner.state, p).await {
                 eprintln!(
                     "[castor-status] port {p} is serving a different state_dir, trying next candidate"
                 );
@@ -208,39 +211,38 @@ impl StatusServer {
         // a Windows server and a WSL server sharing one state dir must never
         // clobber or delete each other's record (each OS loopback is a
         // separate address space, so each keeps its own).
-        let ports_dir = self.inner.registry.state_dir().ports();
-        let _ = std::fs::create_dir_all(&ports_dir);
-        let port_file = status_port_file(self.inner.registry.state_dir());
-
-        let tmp_port_file = ports_dir.join(format!(
-            ".{}.port.tmp.{}",
-            status_port_file_name(),
-            std::process::id()
-        ));
-        if std::fs::write(&tmp_port_file, bound_port.to_string()).is_ok() {
-            if std::fs::rename(&tmp_port_file, &port_file).is_err() {
-                let _ = std::fs::remove_file(&tmp_port_file);
-                let _ = std::fs::write(&port_file, bound_port.to_string());
-            }
-        } else {
-            let _ = std::fs::write(&port_file, bound_port.to_string());
-        }
+        record_status_port(self.inner.registry.state_dir(), bound_port);
 
         let res = axum::serve(listener, self.router()).await;
         heartbeat_handle.abort();
         reaper_handle.abort();
-        let _ = std::fs::remove_file(&port_file);
+        // Remove the recorded port only if it is still this server's record:
+        // a successor server may already have written its own.
+        let port_file = status_port_file(self.inner.registry.state_dir());
+        if std::fs::read_to_string(&port_file).ok().as_deref() == Some(bound_port.to_string().as_str()) {
+            let _ = std::fs::remove_file(&port_file);
+        }
         res
     }
 
     /// Listen on an ephemeral port (for tests). Returns the bound address.
     pub async fn serve_ephemeral(self) -> std::io::Result<SocketAddr> {
+        self.serve_ephemeral_bound().await.map(|(addr, _)| addr)
+    }
+
+    /// Ephemeral bind that also hands back the router, so a test can drive
+    /// handlers in-process without a listener.
+    pub async fn serve_ephemeral_bound(
+        self,
+    ) -> std::io::Result<(SocketAddr, Router)> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
+        let router = self.router();
+        let served = router.clone();
         tokio::spawn(async move {
-            let _ = axum::serve(listener, self.router()).await;
+            let _ = axum::serve(listener, served).await;
         });
-        Ok(addr)
+        Ok((addr, router))
     }
 }
 
@@ -256,6 +258,14 @@ struct WaitQuery {
 
 fn default_timeout() -> u64 {
     3600
+}
+
+impl WaitQuery {
+    /// The effective wait, clamped to the 24 h ceiling so an absurd value
+    /// can never pin a connection forever.
+    fn timeout(&self) -> Duration {
+        Duration::from_secs(self.timeout_s.min(MAX_WAIT_TIMEOUT_S))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -287,26 +297,39 @@ async fn wait_handler(
         }
     } else {
         // Not in memory: check disk.
-        match reg.read_disk(&id) {
-            DiskRead::Ok(rec) if rec.status.is_terminal() => {
+        let disk = tokio::task::spawn_blocking({
+            let reg = reg.clone();
+            let id = id.clone();
+            move || reg.read_disk(&id)
+        })
+        .await;
+        match disk {
+            Ok(DiskRead::Ok(rec)) if rec.status.is_terminal() => {
                 return task_response(&rec).into_response();
             }
-            DiskRead::Ok(_) => {
+            Ok(DiskRead::Ok(_)) => {
                 if let Some(rec) = reconcile_dead_worker(reg, &id).await {
                     return task_response(&rec).into_response();
                 }
             }
-            DiskRead::NotFound => {
+            Ok(DiskRead::NotFound) => {
                 return (
                     StatusCode::NOT_FOUND,
                     json!({"error": "task not found"}).to_string(),
                 )
                     .into_response();
             }
-            DiskRead::Corrupt(msg) => {
+            Ok(DiskRead::Corrupt(msg)) => {
                 return (
                     StatusCode::BAD_REQUEST,
                     json!({"error": format!("malformed task file: {msg}")}).to_string(),
+                )
+                    .into_response();
+            }
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"error": format!("disk read failed: {e}")}).to_string(),
                 )
                     .into_response();
             }
@@ -315,11 +338,9 @@ async fn wait_handler(
 
     // Not terminal yet: subscribe and wait.
     let rx = reg.subscribe_terminal(&id).await;
-    let timeout = Duration::from_secs(q.timeout_s);
+    let timeout = q.timeout();
 
-    tokio::select! {
-        _ = wait_for_terminal(rx, reg, &id, timeout) => {}
-    };
+    wait_for_terminal(rx, reg, &id, timeout).await;
 
     // Re-read after the wait: the task may have gone terminal.
     if let Some(rec) = reg.get(&id).await
@@ -327,8 +348,11 @@ async fn wait_handler(
     {
         return task_response(&rec).into_response();
     }
-    // Also check disk (cross-instance).
-    if let DiskRead::Ok(rec) = reg.read_disk(&id)
+    // Also check disk (cross-instance), off the async worker threads.
+    let reg = reg.clone();
+    let id_for_disk = id.clone();
+    if let Ok(DiskRead::Ok(rec)) =
+        tokio::task::spawn_blocking(move || reg.read_disk(&id_for_disk)).await
         && rec.status.is_terminal()
     {
         return task_response(&rec).into_response();
@@ -352,8 +376,14 @@ async fn wait_handler(
 /// the pid names a process in another namespace, so liveness is unknown here
 /// and the background reaper stays the authority.
 async fn reconcile_dead_worker(reg: &TaskRegistry, id: &str) -> Option<TaskRecord> {
-    let rec = match reg.read_disk(id) {
-        DiskRead::Ok(rec) => *rec,
+    let rec = match tokio::task::spawn_blocking({
+        let reg = reg.clone();
+        let id = id.to_string();
+        move || reg.read_disk(&id)
+    })
+    .await
+    {
+        Ok(DiskRead::Ok(rec)) => *rec,
         _ => return None,
     };
     if rec.status.is_terminal() {
@@ -413,11 +443,19 @@ async fn wait_for_terminal(
                     }
             }
             _ = tokio::time::sleep(wait_dur) => {
-                // Poll the disk mirror (cross-instance fallback).
-                if let DiskRead::Ok(rec) = reg.read_disk(id)
-                    && rec.status.is_terminal() {
-                        return;
-                    }
+                // Poll the disk mirror (cross-instance fallback), off the
+                // async worker threads.
+                if let Ok(DiskRead::Ok(rec)) =
+                    tokio::task::spawn_blocking({
+                        let reg = reg.clone();
+                        let id = id.to_string();
+                        move || reg.read_disk(&id)
+                    })
+                    .await
+                    && rec.status.is_terminal()
+                {
+                    return;
+                }
             }
         }
     }
@@ -444,9 +482,15 @@ async fn status_handler(
         return task_response(&rec).into_response();
     }
 
-    // Disk fallback.
-    match reg.read_disk(&id) {
-        DiskRead::Ok(rec) => {
+    // Disk fallback (off the async worker threads).
+    let disk = tokio::task::spawn_blocking({
+        let reg = reg.clone();
+        let id = id.to_string();
+        move || reg.read_disk(&id)
+    })
+    .await;
+    match disk {
+        Ok(DiskRead::Ok(rec)) => {
             if rec.status.is_terminal() {
                 return task_response(&rec).into_response();
             }
@@ -455,17 +499,48 @@ async fn status_handler(
             }
             task_response(&rec).into_response()
         }
-        DiskRead::NotFound => (
+        Ok(DiskRead::NotFound) => (
             StatusCode::NOT_FOUND,
             json!({"error": "task not found"}).to_string(),
         )
             .into_response(),
-        DiskRead::Corrupt(msg) => (
+        Ok(DiskRead::Corrupt(msg)) => (
             StatusCode::BAD_REQUEST,
             json!({"error": format!("malformed task file: {msg}")}).to_string(),
         )
             .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"error": format!("disk read failed: {e}")}).to_string(),
+        )
+            .into_response(),
     }
+}
+
+/// Cross-site-request guard for state-changing endpoints.
+///
+/// A browser drives a drive-by HTML form only with `Sec-Fetch-Site` set to a
+/// non-same-origin value, and (modern browsers) an `Origin` header pointing at
+/// a non-loopback site. Either signal — or a `Sec-Fetch-Site` that is present
+/// and neither `same-origin` nor `none` — rejects the request with 403, while
+/// local CLI/curl/UI calls (no such headers, or same-origin/none) pass with
+/// zero friction.
+fn cross_site_request(headers: &axum::http::HeaderMap) -> bool {
+    if let Some(site) = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        && !matches!(site, "same-origin" | "none")
+    {
+        return true;
+    }
+    headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|origin| {
+            !origin.starts_with("http://127.0.0.1")
+                && !origin.starts_with("http://localhost")
+                && !origin.starts_with("http://[::1]")
+        })
 }
 
 /// POST /tasks/cancel_all
@@ -476,10 +551,21 @@ async fn status_handler(
 /// idempotently (a worker that already reached a different terminal state
 /// first keeps that state), and reap stale slot leases before and after.
 /// Returns `{"cancelled": count, "task_ids": [...]}`.
-async fn cancel_all_handler(State(server): State<StatusServer>) -> Response {
+async fn cancel_all_handler(
+    State(server): State<StatusServer>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    if cross_site_request(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            json!({"error": "cross-site request rejected"}).to_string(),
+        )
+            .into_response();
+    }
     let inner = &server.inner;
     let gate = crate::task::semaphore::TaskGate::new(&inner.state, 1);
-    let _ = gate.reap_slots();
+    let gate2 = gate.clone();
+    let _ = tokio::task::spawn_blocking(move || gate2.reap_slots()).await;
     let tasks = inner.registry.list().await;
     let mut cancelled: Vec<String> = Vec::new();
     for t in tasks {
@@ -514,7 +600,7 @@ async fn cancel_all_handler(State(server): State<StatusServer>) -> Response {
         }
     }
     // Reap any stale slots left behind by killed workers.
-    let _ = gate.reap_slots();
+    let _ = tokio::task::spawn_blocking(move || gate.reap_slots()).await;
     (
         StatusCode::OK,
         json!({"cancelled": cancelled.len(), "task_ids": cancelled}).to_string(),
@@ -628,6 +714,14 @@ pub fn active_status_port(state: &StateDir, default_port: u16) -> u16 {
         .unwrap_or(default_port)
 }
 
+/// Record the active status port in the scope-stamped port file, creating the
+/// ports directory on demand.
+fn record_status_port(state: &StateDir, port: u16) {
+    if let Err(e) = crate::tools::fs::atomic_write(&status_port_file(state), &port.to_string()) {
+        eprintln!("[castor] failed to record status port file: {e}");
+    }
+}
+
 /// Best-effort, non-blocking bring-up of the status server, invoked by the
 /// `mcp` subcommand before it starts serving.
 ///
@@ -649,17 +743,25 @@ pub fn active_status_port(state: &StateDir, default_port: u16) -> u16 {
 pub async fn ensure_status_server(state: &StateDir, port: u16) {
     let server = StatusServer::new(state);
 
-    // 1. probe: check recorded active port first; if stale and different from
-    //    the configured default port, remove the stale file and probe `port`.
+    // 1. The configured port is authoritative: probe it FIRST and never let a
+    //    stale recorded port shadow it. A recorded port that answers for this
+    //    state dir is honored; anything else (stale file, foreign server) is
+    //    discarded in favor of the configured port.
     let recorded_port = active_status_port(state, port);
-    let mut active_port = recorded_port;
-    let mut already_up = probe_status_port_for_state(state, recorded_port).await;
-    if !already_up && recorded_port != port {
-        let _ = std::fs::remove_file(status_port_file(state));
-        if probe_status_port_for_state(state, port).await {
-            active_port = port;
-            already_up = true;
+    let mut active_port = port;
+    let mut already_up = false;
+    if probe_status_port_for_state(state, port).await {
+        active_port = port;
+        already_up = true;
+        if recorded_port != port {
+            let _ = std::fs::remove_file(status_port_file(state));
         }
+    } else if recorded_port != port && probe_status_port_for_state(state, recorded_port).await {
+        active_port = recorded_port;
+        already_up = true;
+    } else if recorded_port != port {
+        // Stale record: the recorded port is not serving this state dir.
+        let _ = std::fs::remove_file(status_port_file(state));
     }
     if already_up {
         eprintln!("[castor] status server already up (port {active_port}); not spawning");
@@ -669,10 +771,10 @@ pub async fn ensure_status_server(state: &StateDir, port: u16) {
     // 2. lock & spawn if down.
     match server.try_acquire_lock_result() {
         Ok(AcquireResult::Acquired) => {
-            // Re-probe in case another process finished booting right before lock acquire.
-            let p = active_status_port(state, port);
-            if probe_status_port_for_state(state, p).await
-                || (p != port && probe_status_port_for_state(state, port).await)
+            // Re-probe in case another process finished booting right before
+            // lock acquire: the configured port first, then any recorded port.
+            if probe_status_port_for_state(state, port).await
+                || (recorded_port != port && probe_status_port_for_state(state, recorded_port).await)
             {
                 server.release_lock();
                 return;
@@ -688,9 +790,9 @@ pub async fn ensure_status_server(state: &StateDir, port: u16) {
             );
             for _ in 0..5 {
                 tokio::time::sleep(Duration::from_millis(150)).await;
-                let p = active_status_port(state, port);
-                if probe_status_port_for_state(state, p).await
-                    || (p != port && probe_status_port_for_state(state, port).await)
+                if probe_status_port_for_state(state, port).await
+                    || (recorded_port != port
+                        && probe_status_port_for_state(state, recorded_port).await)
                 {
                     return;
                 }
@@ -721,16 +823,17 @@ async fn spawn_and_wait(state: &StateDir, port: u16) {
         return;
     };
     for _ in 0..20 {
-        let p = active_status_port(state, port);
-        if probe_status_port_for_state(state, p).await
-            || (p != port && probe_status_port_for_state(state, port).await)
+        // The configured port is authoritative; a recorded port is only a
+        // fallback signal (the spawned child records it once it binds).
+        let recorded = active_status_port(state, port);
+        if probe_status_port_for_state(state, port).await
+            || (recorded != port && probe_status_port_for_state(state, recorded).await)
         {
             return;
         }
         if let Ok(Some(exit_status)) = child.try_wait() {
-            let p = active_status_port(state, port);
-            if !probe_status_port_for_state(state, p).await
-                && (p == port || !probe_status_port_for_state(state, port).await)
+            if !probe_status_port_for_state(state, port).await
+                && (recorded == port || !probe_status_port_for_state(state, recorded).await)
             {
                 eprintln!(
                     "[castor] status server child exited early ({exit_status}); see {}",
@@ -982,13 +1085,23 @@ pub async fn run_wait_cli(
         _ => {}
     }
 
-    let port = override_port.unwrap_or_else(|| active_status_port(state, DEFAULT_STATUS_PORT));
+    // The configured port (CLI override, then `CASTOR_PORT_STATUS`, then the
+    // recorded active port) anchors the candidate walk; a stale recorded port
+    // can never shadow the configured one.
+    let configured = override_port
+        .or_else(|| {
+            std::env::var("CASTOR_PORT_STATUS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u16>().ok())
+                .filter(|p| *p != 0)
+        })
+        .unwrap_or_else(|| active_status_port(state, DEFAULT_STATUS_PORT));
 
     // Every candidate port that could host this state dir's status server,
     // in the same order the server itself binds them: a server that fell
     // back off the configured port is still found.
     let mut candidate_urls = Vec::new();
-    for p in status_port_candidates(port) {
+    for p in status_port_candidates(configured) {
         if p == 0 {
             continue;
         }
@@ -2457,5 +2570,188 @@ mod tests {
             "a foreign-scope lockfile must be reclaimable, never reported as held"
         );
         let _ = locks.release("status");
+    }
+
+    /// The configured port wins over a stale recorded port: `ensure_status_server`
+    /// probes the configured port first, finds the live server for this state
+    /// dir on it, and never lets the stale port file (pointing elsewhere) mask
+    /// it. The CLI override path resolves the same way.
+    #[tokio::test]
+    async fn stale_port_file_does_not_shadow_configured_port() {
+        let (state, _guard) = tmp_state();
+        // A live server for this state dir on the configured port.
+        let configured = StatusServer::new(&state).serve_ephemeral().await.unwrap();
+        // A stale port file pointing at an unrelated (dead) port.
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stale_port = dead.local_addr().unwrap().port();
+        drop(dead);
+        std::fs::create_dir_all(state.ports()).unwrap();
+        std::fs::write(status_port_file(&state), stale_port.to_string()).unwrap();
+
+        ensure_status_server(&state, configured.port()).await;
+
+        // The configured port is honored: still answering for this state dir.
+        assert!(
+            probe_status_port_for_state(&state, configured.port()).await,
+            "configured port must win over a stale recorded port"
+        );
+        // The stale record is discarded rather than left to shadow the
+        // configured port on the next bring-up.
+        assert!(
+            !status_port_file(&state).exists(),
+            "stale port file must be discarded when the configured port is live"
+        );
+        // And the CLI candidate walk anchors on the configured port.
+        assert_eq!(status_port_candidates(configured.port()).first(), Some(&configured.port()));
+    }
+
+    /// `run_wait_cli` resolves its anchor port as: explicit override, then
+    /// `CASTOR_PORT_STATUS`, then the recorded active port — never a stale
+    /// recorded port shadowing an env-configured one.
+    #[tokio::test]
+    async fn wait_cli_anchor_prefers_env_over_stale_port_file() {
+        let (state, _guard) = tmp_state();
+        // Stale recorded port pointing nowhere.
+        std::fs::create_dir_all(state.ports()).unwrap();
+        std::fs::write(status_port_file(&state), "1").unwrap();
+
+        let live = StatusServer::new(&state).serve_ephemeral().await.unwrap();
+        let id = {
+            let reg = TaskRegistry::new(&state);
+            let id = reg.create("anchor", "/tmp", "s_anchor").await.unwrap();
+            reg.transition(&id, TaskStatus::Completed, Some("done".into()))
+                .await
+                .unwrap();
+            id
+        };
+
+        // The env-configured port anchors the walk; the wait completes through
+        // the live server on that port despite the stale port file.
+        // SAFETY: the test process is single-threaded for env access here; the
+        // var is set and cleared within this test only.
+        unsafe {
+            std::env::set_var("CASTOR_PORT_STATUS", live.port().to_string());
+        }
+        let out = run_wait_cli(&state, &id, 5, None).await.unwrap();
+        unsafe {
+            std::env::remove_var("CASTOR_PORT_STATUS");
+        }
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["status"], "completed");
+    }
+
+    /// The wait long-poll timeout is clamped to the 24 h ceiling: an absurd
+    /// `timeout_s` can never pin the connection forever.
+    #[tokio::test]
+    async fn wait_timeout_is_clamped_to_ceiling() {
+        let q = WaitQuery {
+            timeout_s: u64::MAX,
+        };
+        assert_eq!(q.timeout(), std::time::Duration::from_secs(MAX_WAIT_TIMEOUT_S));
+        let q = WaitQuery { timeout_s: 60 };
+        assert_eq!(q.timeout(), std::time::Duration::from_secs(60));
+    }
+
+    /// A cross-site browser request to `POST /tasks/cancel_all` (foreign
+    /// `Sec-Fetch-Site` or non-loopback `Origin`) is rejected with 403, while
+    /// same-origin/none fetch-site, loopback origins, and plain local CLI
+    /// calls (no such headers) pass.
+    #[tokio::test]
+    async fn cancel_all_rejects_cross_site_requests() {
+        let (state, _guard) = tmp_state();
+        let server = StatusServer::new(&state);
+        let addr = server.serve_ephemeral().await.unwrap();
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/tasks/cancel_all");
+
+        // Foreign Sec-Fetch-Site: 403.
+        let res = client
+            .post(&url)
+            .header("sec-fetch-site", "cross-site")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 403, "cross-site fetch-site must be rejected");
+
+        // Non-loopback Origin: 403.
+        let res = client
+            .post(&url)
+            .header("origin", "https://evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 403, "non-loopback origin must be rejected");
+
+        // Same-origin fetch-site: allowed.
+        let res = client
+            .post(&url)
+            .header("sec-fetch-site", "same-origin")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+
+        // None fetch-site (bookmarked/opener-less navigation): allowed.
+        let res = client
+            .post(&url)
+            .header("sec-fetch-site", "none")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+
+        // Loopback Origin: allowed.
+        let res = client
+            .post(&url)
+            .header("origin", "http://127.0.0.1:9")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+
+        // No security headers at all (CLI/curl): allowed.
+        let res = client.post(&url).send().await.unwrap();
+        assert_eq!(res.status(), 200);
+    }
+
+    /// The router rejects any request whose `Host` is not loopback
+    /// (DNS-rebinding defense): a rebinding domain resolving to loopback is
+    /// refused, while loopback hosts (with or without a port) pass.
+    #[tokio::test]
+    async fn router_rejects_non_loopback_host() {
+        let (state, _guard) = tmp_state();
+        let server = StatusServer::new(&state);
+        let addr = server.serve_ephemeral().await.unwrap();
+        let client = reqwest::Client::builder()
+            .resolve(
+                "evil.example",
+                std::net::SocketAddr::from(([127, 0, 0, 1], 80)),
+            )
+            .build()
+            .unwrap();
+
+        // Rebinding Host: 403.
+        let res = client
+            .get(format!("http://evil.example:{}/api/context", addr.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 403, "non-loopback Host must be rejected");
+
+        // Loopback Host with explicit port: allowed.
+        let res = client
+            .get(format!("http://127.0.0.1:{}/api/context", addr.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+
+        // Loopback `localhost` Host: allowed.
+        let res = client
+            .get(format!("http://localhost:{}/api/context", addr.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
     }
 }

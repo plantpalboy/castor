@@ -20,6 +20,57 @@ use serde_json::Value;
 use crate::runner::events;
 use crate::state::StateDir;
 
+/// Loopback Host names the local-only UI is served under. Any other `Host`
+/// means a DNS-rebinding page reached the loopback-bound server through the
+/// browser, so every request under a foreign host is refused.
+const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "localhost", "[::1]"];
+
+/// Reject a request whose `Host` header (when present) is not a loopback
+/// name. DNS-rebinding defense: the server binds loopback only, but a
+/// rebinding domain resolving to 127.0.0.1 would otherwise let a remote page
+/// read the local task ledger with the victim's browser as the courier.
+/// Clients that send no `Host` at all (raw HTTP/1.0 probes) pass.
+pub async fn loopback_guard(
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok());
+    let loopback = match host {
+        // Clients that send no Host at all (raw HTTP/1.0 probes) pass.
+        None => true,
+        Some(h) => {
+            // Strip an optional `:port` suffix; an unparseable port part
+            // never matches a loopback name.
+            let (name, port_ok): (&str, Option<Option<u16>>) = match h.rsplit_once(':') {
+                Some((name, port)) => (name, Some(port.parse::<u16>().ok())),
+                None => (h, None),
+            };
+            port_ok != Some(None)
+                && LOOPBACK_HOSTS
+                    .iter()
+                    .any(|h| name.eq_ignore_ascii_case(h))
+        }
+    };
+    if loopback {
+        next.run(req).await
+    } else {
+        (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "host not allowed"})),
+        )
+            .into_response()
+    }
+}
+
+/// Layer the loopback-`Host` guard onto a router (both the standalone trace
+/// server and the status server mount it).
+pub fn with_loopback_guard(router: Router) -> Router {
+    router.layer(axum::middleware::from_fn(loopback_guard))
+}
+
 /// Embedded single-file workbench frontend (compiled directly into the binary).
 /// The `__CASTOR_VERSION__` token is substituted with the live
 /// [`crate::CASTOR_VERSION`] at serve time so the header badge can never
@@ -129,10 +180,8 @@ pub struct ContextConfigResponse {
 
 fn default_headers() -> HeaderMap {
     let mut headers = HeaderMap::new();
-    headers.insert(
-        header::ACCESS_CONTROL_ALLOW_ORIGIN,
-        HeaderValue::from_static("*"),
-    );
+    // The workbench is strictly same-origin: no CORS grant, so a foreign
+    // page can never read responses through a victim's browser.
     headers.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("no-cache, no-store, must-revalidate"),
@@ -291,7 +340,7 @@ pub fn read_recent_tasks(state: &StateDir, limit: usize) -> (Vec<TaskSummary>, u
     }
     let identities: HashMap<PathBuf, Identity> = TASK_CACHE
         .read()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .get(&dir)
         .map(|c| {
             c.records
@@ -389,7 +438,7 @@ pub fn read_recent_tasks(state: &StateDir, limit: usize) -> (Vec<TaskSummary>, u
 
     // Phase 3 (write lock, memory only): publish the refreshed cache.
     let (sorted_summaries, total_count) = {
-        let mut cache_map = TASK_CACHE.write().unwrap();
+        let mut cache_map = TASK_CACHE.write().unwrap_or_else(|e| e.into_inner());
         let dir_cache = cache_map.entry(dir.clone()).or_default();
         dir_cache.records.extend(fresh_records);
         // Prune stale cache entries if files were removed.
@@ -413,7 +462,7 @@ pub fn read_recent_tasks(state: &StateDir, limit: usize) -> (Vec<TaskSummary>, u
         (all_summaries, total_count)
     };
 
-    let cache_map = TASK_CACHE.read().unwrap();
+    let cache_map = TASK_CACHE.read().unwrap_or_else(|e| e.into_inner());
     let mut summaries = Vec::with_capacity(limit.min(sorted_summaries.len()));
     for s in sorted_summaries.iter().take(limit) {
         let mut summary = s.clone();
@@ -438,8 +487,23 @@ pub fn read_recent_tasks(state: &StateDir, limit: usize) -> (Vec<TaskSummary>, u
     (summaries, total_count)
 }
 
+/// A URL-supplied path segment (task id, session id) is safe to join under
+/// the state dir only when it is non-empty, made purely of `[A-Za-z0-9_.-]`,
+/// and contains no `..` — a crafted record must never traverse outside
+/// `<state>/tasks` or `<state>/sessions`.
+fn is_safe_segment(s: &str) -> bool {
+    !s.is_empty()
+        && !s.contains('/')
+        && !s.contains('\\')
+        && !s.contains('.')
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 /// Find a specific task file in `<state>/tasks`.
 fn find_task_file(state: &StateDir, id: &str) -> Option<PathBuf> {
+    if !is_safe_segment(id) {
+        return None;
+    }
     let direct = state.tasks().join(format!("{id}.json"));
     if direct.is_file() {
         return Some(direct);
@@ -450,9 +514,8 @@ fn find_task_file(state: &StateDir, id: &str) -> Option<PathBuf> {
     // unrelated longer task file. A cached path whose file was deleted since
     // the last scan is skipped (not returned) so the caller falls through to
     // the disk walk instead of resolving to a dead path.
-    if let Ok(cache_map) = TASK_CACHE.read()
-        && let Some(dir_cache) = cache_map.get(&state.tasks())
-    {
+    let cache_map = TASK_CACHE.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(dir_cache) = cache_map.get(&state.tasks()) {
         for (path, record) in dir_cache.records.iter() {
             if (record.summary.id == id || path.file_stem().and_then(|s| s.to_str()) == Some(id))
                 && path.is_file()
@@ -528,7 +591,17 @@ pub fn parse_task_trace(state: &StateDir, task_id: &str) -> Option<TaskTraceResp
     };
 
     // The ledger reads transparently whether the session holds the plain
-    // `events.jsonl` or its verified `events.jsonl.zst` archival form.
+    // `events.jsonl` or its verified `events.jsonl.zst` archival form. A
+    // crafted session id never resolves outside `<state>/sessions`.
+    if !is_safe_segment(sess_id) {
+        return Some(TaskTraceResponse {
+            task: task_val,
+            session_id: Some(sess_id.clone()),
+            total_events: 0,
+            turns_count: 0,
+            turns: Vec::new(),
+        });
+    }
     let Some(raw) = events::read_session_ledger(&state.sessions().join(sess_id)) else {
         return Some(TaskTraceResponse {
             task: task_val,
@@ -696,39 +769,52 @@ async fn poll_handler(
     State(state): State<StateDir>,
     Query(q): Query<PollQuery>,
 ) -> impl IntoResponse {
-    let (recent, total_tasks) = read_recent_tasks(&state, 15);
+    // The directory scan and any per-task file reads run off the async worker
+    // threads: the poll endpoint fires every 1.5 s from every open tab.
+    let (recent, total_tasks) = {
+        let state = state.clone();
+        tokio::task::spawn_blocking(move || read_recent_tasks(&state, 15))
+            .await
+            .unwrap_or((Vec::new(), 0))
+    };
     let latest = recent.first().cloned();
 
     let target_task = if let Some(ref req_id) = q.task_id {
-        recent
-            .iter()
-            .find(|t| &t.id == req_id)
-            .cloned()
-            .or_else(|| {
-                find_task_file(&state, req_id).and_then(|p| {
-                    let m = p.metadata().ok()?;
-                    let mtime = mtime_ms(&m)?;
-                    let raw = fs::read_to_string(&p).ok()?;
-                    let val: Value = serde_json::from_str(&raw).ok()?;
-                    let mut summary = summary_from_value(&val, req_id, mtime);
-                    // Same orphan reconciliation as `read_recent_tasks`: a
-                    // dead worker pid must never display as a ghost LIVE.
-                    let pid_scope = val
-                        .get("pid_scope")
-                        .and_then(|v| v.as_str())
-                        .map(String::from);
-                    let heartbeat = val.get("heartbeat").and_then(|v| v.as_u64()).unwrap_or(0);
-                    if is_orphaned(
-                        &summary.status,
-                        summary.pid,
-                        pid_scope.as_deref(),
-                        heartbeat,
-                    ) {
-                        summary.status = "orphaned".to_string();
-                    }
-                    Some(summary)
+        match recent.iter().find(|t| &t.id == req_id).cloned() {
+            Some(t) => Some(t),
+            None => {
+                let state = state.clone();
+                let req_id = req_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    find_task_file(&state, &req_id).and_then(|p| {
+                        let m = p.metadata().ok()?;
+                        let mtime = mtime_ms(&m)?;
+                        let raw = fs::read_to_string(&p).ok()?;
+                        let val: Value = serde_json::from_str(&raw).ok()?;
+                        let mut summary = summary_from_value(&val, &req_id, mtime);
+                        // Same orphan reconciliation as `read_recent_tasks`: a
+                        // dead worker pid must never display as a ghost LIVE.
+                        let pid_scope = val
+                            .get("pid_scope")
+                            .and_then(|v| v.as_str())
+                            .map(String::from);
+                        let heartbeat = val.get("heartbeat").and_then(|v| v.as_u64()).unwrap_or(0);
+                        if is_orphaned(
+                            &summary.status,
+                            summary.pid,
+                            pid_scope.as_deref(),
+                            heartbeat,
+                        ) {
+                            summary.status = "orphaned".to_string();
+                        }
+                        Some(summary)
+                    })
                 })
-            })
+                .await
+                .ok()
+                .flatten()
+            }
+        }
     } else {
         latest.clone()
     };
@@ -771,7 +857,12 @@ async fn tasks_handler(
     Query(q): Query<TasksQuery>,
 ) -> impl IntoResponse {
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
-    let (tasks, total) = read_recent_tasks(&state, limit);
+    let (tasks, total) = {
+        let state = state.clone();
+        tokio::task::spawn_blocking(move || read_recent_tasks(&state, limit))
+            .await
+            .unwrap_or((Vec::new(), 0))
+    };
     (default_headers(), Json(TasksResponse { tasks, total }))
 }
 
@@ -779,7 +870,15 @@ async fn task_trace_handler(
     State(state): State<StateDir>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    if let Some(trace) = parse_task_trace(&state, &id) {
+    let trace = {
+        let state = state.clone();
+        let id = id.clone();
+        tokio::task::spawn_blocking(move || parse_task_trace(&state, &id))
+            .await
+            .ok()
+            .flatten()
+    };
+    if let Some(trace) = trace {
         (default_headers(), Json(trace)).into_response()
     } else {
         (
@@ -792,10 +891,19 @@ async fn task_trace_handler(
 }
 
 async fn latest_task_handler(State(state): State<StateDir>) -> Response {
-    let (recent, _) = read_recent_tasks(&state, 1);
-    if let Some(latest) = recent.first()
-        && let Some(trace) = parse_task_trace(&state, &latest.id)
-    {
+    let trace = {
+        let state = state.clone();
+        tokio::task::spawn_blocking(move || {
+            let (recent, _) = read_recent_tasks(&state, 1);
+            recent
+                .first()
+                .and_then(|latest| parse_task_trace(&state, &latest.id))
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+    if let Some(trace) = trace {
         return (default_headers(), Json(trace)).into_response();
     }
     (
@@ -810,7 +918,8 @@ async fn latest_task_handler(State(state): State<StateDir>) -> Response {
 // Router & Server
 // ---------------------------------------------------------------------------
 
-/// Build the Axum router for the Castor Trace workbench.
+/// Layer the loopback-`Host` guard onto a router (the status server mounts
+/// this through [`with_loopback_guard`]).
 pub fn trace_router(state: StateDir) -> Router {
     Router::new()
         .route("/", get(index_handler))
@@ -824,6 +933,7 @@ pub fn trace_router(state: StateDir) -> Router {
         .route("/api/task/{id}", get(task_trace_handler))
         .route("/api/task/{id}/turns", get(task_trace_handler))
         .with_state(state)
+        .layer(axum::middleware::from_fn(loopback_guard))
 }
 
 /// Listen and serve the Castor Trace workbench on the given port.
@@ -1135,8 +1245,8 @@ mod tests {
             .expect("renderBriefDrawer missing");
         let drawer_window = &TRACE_HTML[drawer_idx..drawer_idx + 1400];
         assert!(
-            drawer_window.contains("drawer.innerHTML = renderMarkdownSafe(text)"),
-            "both drawer modes must render through renderMarkdownSafe"
+            drawer_window.contains("drawer.innerHTML = `<div class=\"md-body\">${renderMarkdownSafe(text)}</div>`"),
+            "both drawer modes must render through renderMarkdownSafe inside the md-body wrapper"
         );
         assert!(
             !drawer_window.contains("drawer.textContent = text"),
@@ -1755,6 +1865,45 @@ mod tests {
         let v: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(v["stateDir"], state.root().to_string_lossy().into_owned());
         assert!(v["maxContext"].is_null());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A crafted task id or session id can never traverse outside the state
+    /// dir: `..`-laden segments are rejected before any path join, both at
+    /// the file resolver and through the full trace parse.
+    #[test]
+    fn test_path_traversal_ids_are_rejected() {
+        let root = std::env::temp_dir().join(format!("castor_trace_trav_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = StateDir::new(&root);
+        std::fs::create_dir_all(state.tasks()).unwrap();
+        write_task(&state, "alpha", "completed", None);
+
+        // A traversal-shaped id resolves to nothing, however crafted.
+        for bad in ["../secret", "..%2fsecret", "a/b", "a\\\\b", "..", ""] {
+            assert!(
+                find_task_file(&state, bad).is_none(),
+                "traversal id {bad:?} must not resolve"
+            );
+        }
+        // A record carrying a traversal session id yields the task without
+        // ever reading outside `<state>/sessions`.
+        let evil = serde_json::json!({
+            "id": "evil",
+            "status": "completed",
+            "prompt": "p",
+            "cwd": "/tmp",
+            "session_id": "../../../etc",
+            "created_at": 1,
+        });
+        std::fs::write(
+            state.tasks().join("evil.json"),
+            evil.to_string(),
+        )
+        .unwrap();
+        let trace = parse_task_trace(&state, "evil").expect("task resolves");
+        assert_eq!(trace.total_events, 0, "traversal session must read no events");
 
         let _ = std::fs::remove_dir_all(&root);
     }
