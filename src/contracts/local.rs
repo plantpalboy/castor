@@ -309,6 +309,26 @@ Do NOT use it to re-run a file or path operation that a dedicated tool \
 refused: tool denials are binding sandbox decisions, so report the constraint \
 to your cloud peer or the operator instead of working around it.";
 
+/// The Local `execute` (Code-Mode REPL) tool contract, bound to live
+/// constants.
+const CODEMODE_TOOL_CONTRACT: &str = "\
+`execute` runs Python 3 code in a lazy, per-session persistent worker spawned \
+as `python -u -X utf8 -c <bootstrap>` with cwd = the workspace root; the \
+worker speaks newline-delimited JSON-RPC over its saved original stdout while \
+user `sys.stdout` / `sys.stderr` are redirected into `io.StringIO`, so \
+`print()` can never corrupt protocol framing. The Python globals namespace \
+persists across turns; the last expression of a chunk is evaluated via Python \
+`ast` and its value returned. `tools.<name>(...)` routes synchronously back \
+into the CompositeExecutor, preserving full sandbox, AST gate, and shell \
+scanner enforcement; recursive `tools.execute` is refused. Output is capped \
+at CODEMODE_MAX_OUTPUT_BYTES (16384) with a truncation notice; the schema \
+accepts `code` (string, required) and `timeout_ms` (integer, default \
+CODEMODE_DEFAULT_TIMEOUT_MS = 60000, clamped into 1..=CODEMODE_MAX_TIMEOUT_MS \
+= 300000). On timeout or worker crash the worker is killed and reset, and \
+the next `execute` call respawns cleanly; failures report the exact error \
+plus the most recent CODEMODE_MAX_RAN_CALLS_REPORTED (10) `ran_calls` \
+entries so retries never duplicate side effects.";
+
 /// Build all Local-facing contract entries.
 pub fn entries() -> Vec<ContractEntry> {
     vec![
@@ -349,6 +369,19 @@ pub fn entries() -> Vec<ContractEntry> {
             source_location: "src/tools/ast.rs (ast_search, ast_replace)",
             body: AST_TOOL_CONTRACT.to_string(),
             bound_constants: vec![("25", "ast::MAX_MATCHES")],
+        },
+        ContractEntry {
+            id: "local.tool.codemode",
+            title: "execute (Code-Mode REPL) tool contract",
+            audience: Audience::Local,
+            source_location: "src/tools/codemode.rs (Codemode, BOOTSTRAP)",
+            body: CODEMODE_TOOL_CONTRACT.to_string(),
+            bound_constants: vec![
+                ("16384", "tools::codemode::MAX_OUTPUT_BYTES"),
+                ("60000", "tools::codemode::DEFAULT_TIMEOUT_MS"),
+                ("300000", "tools::codemode::MAX_TIMEOUT_MS"),
+                ("10", "tools::codemode::MAX_RAN_CALLS_REPORTED"),
+            ],
         },
         ContractEntry {
             id: "local.workspace-skeleton-context",

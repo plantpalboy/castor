@@ -1317,6 +1317,11 @@ pub async fn run_session(
             } else if is_phase2_write(&tc.name) {
                 phase2.push((i, tc));
             } else {
+                // Phase 3 (serialized barrier): `bash` and the Code-Mode
+                // `execute` REPL both mutate workspace state and hold
+                // session-global resources, so they run one at a time here —
+                // never concurrently with each other or with Phases 1/2 —
+                // plus any extension tool.
                 phase3.push((i, tc));
             }
         }

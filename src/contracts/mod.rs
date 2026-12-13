@@ -259,6 +259,16 @@ mod tests {
                         crate::runner::skeleton::SPILL_THRESHOLD_BYTES as u64
                     }
                     "ast::MAX_MATCHES" => crate::tools::ast::MAX_MATCHES as u64,
+                    "tools::codemode::MAX_OUTPUT_BYTES" => {
+                        crate::tools::codemode::MAX_OUTPUT_BYTES as u64
+                    }
+                    "tools::codemode::DEFAULT_TIMEOUT_MS" => {
+                        crate::tools::codemode::DEFAULT_TIMEOUT_MS
+                    }
+                    "tools::codemode::MAX_TIMEOUT_MS" => crate::tools::codemode::MAX_TIMEOUT_MS,
+                    "tools::codemode::MAX_RAN_CALLS_REPORTED" => {
+                        crate::tools::codemode::MAX_RAN_CALLS_REPORTED as u64
+                    }
                     "fs::MAX_SEARCH_LINE_CHARS" => crate::tools::fs::MAX_SEARCH_LINE_CHARS as u64,
                     "mcp::TIMEOUT_MS_MIN" => crate::mcp::TIMEOUT_MS_MIN,
                     "mcp::TIMEOUT_MS_MAX" => crate::mcp::TIMEOUT_MS_MAX,

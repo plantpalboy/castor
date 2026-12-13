@@ -14,6 +14,7 @@
 
 #[cfg(feature = "ast")]
 pub mod ast;
+pub mod codemode;
 pub mod extensions;
 pub mod fs;
 #[cfg(feature = "ast")]
@@ -31,6 +32,7 @@ use serde_json::{Value, json};
 use self::extensions::ExtensionBridge;
 use self::fs::FsExecutor;
 use self::web::WebClient;
+use codemode::Codemode;
 use crate::engine::ToolSchema;
 use crate::runner::{ToolError, ToolExecutor, ToolOutcome};
 
@@ -70,6 +72,9 @@ pub struct CompositeExecutor {
     web: WebClient,
     brave_api_key: Option<String>,
     extensions: Option<ExtensionBridge>,
+    /// The per-session Code-Mode REPL worker holder: one persistent Python 3
+    /// worker per executor, spawned lazily on the first `execute` call.
+    codemode: Codemode,
 }
 
 impl CompositeExecutor {
@@ -114,6 +119,7 @@ impl CompositeExecutor {
             web,
             brave_api_key,
             extensions,
+            codemode: Codemode::new(root),
         })
     }
 
@@ -325,6 +331,7 @@ pub fn builtin_tool_schemas() -> Vec<ToolSchema> {
                 "required": ["url"]
             }),
         },
+        Codemode::tool_schema(),
         ToolSchema {
             name: FINISH_TOOL_NAME.to_string(),
             description: "Complete the task and return your final grounded summary to your cloud peer. Always call this tool once all required work and verification are done; do not end with plain text alone.".to_string(),
@@ -627,6 +634,11 @@ impl ToolExecutor for CompositeExecutor {
                 }
             }
 
+            // Code-Mode REPL: the per-session persistent Python worker.
+            // Nested `tools.<name>` calls route back through `self.execute`,
+            // preserving full sandbox / AST gate / shell scanner enforcement.
+            codemode::TOOL_NAME => self.codemode.run(self, args_json).await,
+
             // Explicit termination: a control-flow tool, never a workspace
             // action. Normal sessions intercept `finish` in
             // `crate::runner::session` Phase 4, so this arm is a safe fallback
@@ -738,10 +750,10 @@ mod tests {
         let (ws, _guard) = temp_workspace();
         let executor = CompositeExecutor::new(&ws, None).expect("failed to create executor");
 
-        // Check schemas list (feature-aware: 9 base (8 workspace + `finish`
-        // control-flow tool), +2 under `ast`).
+        // Check schemas list (feature-aware: 10 base (8 workspace + `execute`
+        // code-mode REPL + `finish` control-flow tool), +2 under `ast`).
         let schemas = executor.tool_schemas();
-        let expected = 9 + {
+        let expected = 10 + {
             #[cfg(feature = "ast")]
             {
                 2
@@ -756,6 +768,7 @@ mod tests {
         assert!(names.contains(&"read_file"));
         assert!(names.contains(&"bash"));
         assert!(names.contains(&"web_search"));
+        assert!(names.contains(&codemode::TOOL_NAME));
         assert!(names.contains(&FINISH_TOOL_NAME));
         #[cfg(feature = "ast")]
         assert!(names.contains(&"ast_search"));
