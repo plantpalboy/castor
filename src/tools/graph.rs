@@ -12,7 +12,7 @@
 //! (hard-capped at 10,000 characters) in the Turn-1 workspace skeleton,
 //! eliminating blind grepping and preventing partial-fix regressions.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
@@ -22,8 +22,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use ast_grep_core::Node;
 use ast_grep_core::tree_sitter::LanguageExt;
 use ast_grep_language::SupportLang;
+use lru::LruCache;
 
-use super::ast::{OUTLINE_DECL_KINDS, infer_lang_by_extension};
+use super::ast::{OUTLINE_DECL_KINDS, first_line_signature, infer_lang_by_extension};
 
 /// Supported symbol declaration kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -256,8 +257,10 @@ impl CodePropertyGraph {
 
                 // Extract name from child identifier node or signature line.
                 let name = Self::extract_symbol_name(&current, kind_str);
-                let signature = Self::first_line_signature(current.text().as_ref());
-                let id = format!("{rel_str}#{name}");
+                let signature = first_line_signature(current.text().as_ref());
+                // The line number disambiguates same-named symbols in one file
+                // (overloads, nested scopes): ids stay unique per file.
+                let id = format!("{rel_str}#{name}@{start_line}");
 
                 out.push(SymbolNode {
                     id,
@@ -347,23 +350,6 @@ impl CodePropertyGraph {
         format!("{kind}_{}", node.start_pos().line() + 1)
     }
 
-    fn first_line_signature(text: &str) -> String {
-        let first = text.split('\n').next().unwrap_or("");
-        let collapsed: String = first.split_whitespace().collect::<Vec<_>>().join(" ");
-        let mut sig = collapsed
-            .trim()
-            .trim_end_matches(['{', ':'])
-            .trim()
-            .to_string();
-        if sig.is_empty() {
-            sig = "<declaration>".to_string();
-        }
-        if sig.chars().count() > 120 {
-            sig = format!("{}…", sig.chars().take(119).collect::<String>().trim_end());
-        }
-        sig
-    }
-
     /// Build a CodePropertyGraph by scanning a workspace root directory.
     ///
     /// Excludes non-production eval/benchmark/fixture directories by default and
@@ -421,14 +407,20 @@ impl CodePropertyGraph {
         prompt: &str,
     ) -> Arc<Self> {
         let query = PromptQuery::parse(prompt);
-        Arc::new(Self::build_with_options(
-            workspace_root,
+        let canon_root =
+            dunce::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+        let mut files = Vec::new();
+        collect_source_files(
+            &canon_root,
+            &mut files,
             max_files,
+            &canon_root,
             CollectOptions {
                 include_evals: query.wants_evals,
                 include_tests: query.wants_tests,
             },
-        ))
+        );
+        Arc::new(Self::build_with_options(files, &canon_root))
     }
 
     /// Cache-aware build: returns the cached `Arc` when the entry for
@@ -454,38 +446,43 @@ impl CodePropertyGraph {
         collect_source_files(&canon_root, &mut files, max_files, &canon_root, options);
         let signature = fingerprint_set(&files, &canon_root);
         {
-            let mut cache = graph_cache().lock().unwrap_or_else(|p| p.into_inner());
+            let mut cache = graph_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| {
+                    tracing::warn!("graph cache mutex was poisoned; recovering inner state");
+                    poisoned.into_inner()
+                });
             if let Some(graph) = cache.get(&key, signature) {
                 return graph;
             }
         }
-        let graph = Arc::new(Self::build_with_options(&canon_root, max_files, options));
+        let graph =
+            Arc::new(Self::build_with_options(std::mem::take(&mut files), &canon_root));
         // Cache only when the file set still matches its pre-build signature:
         // a concurrent edit during the build must never be frozen into the
-        // cached entry. An unverifiable file set is simply never cached.
+        // cached entry. Re-collecting the file set (instead of trusting the
+        // pre-build list) is what makes this re-verification sound; an
+        // unverifiable file set is simply never cached.
         let mut files_after = Vec::new();
         collect_source_files(&canon_root, &mut files_after, max_files, &canon_root, options);
         let signature_after = fingerprint_set(&files_after, &canon_root);
         if let Some(sig) = signature.filter(|s| Some(*s) == signature_after) {
             graph_cache()
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(|poisoned| {
+                    tracing::warn!("graph cache mutex was poisoned; recovering inner state");
+                    poisoned.into_inner()
+                })
                 .insert(key, GraphCacheEntry { graph: graph.clone(), signature: sig });
         }
         graph
     }
 
     fn build_with_options(
-        workspace_root: &Path,
-        max_files: usize,
-        options: CollectOptions,
+        files: Vec<PathBuf>,
+        canon_root: &Path,
     ) -> Self {
         let mut graph = Self::new();
-
-        let canon_root = workspace_root;
-
-        let mut files = Vec::new();
-        collect_source_files(canon_root, &mut files, max_files, canon_root, options);
 
         // Pass 1: index every file first so the symbol table is complete.
         let mut pending: Vec<(Range<usize>, String)> = Vec::new();
@@ -1157,13 +1154,14 @@ fn dir_priority(name: &str) -> u8 {
     }
 }
 
-/// Recursively collect source files for graph indexing, excluding build/cache
-/// dirs, symlinks, and any directory whose canonical form escapes the
-/// canonical workspace root.
+/// Collect source files for graph indexing with the ripgrep `ignore` walker
+/// (`.gitignore`-aware when a repo is present), excluding build/cache dirs,
+/// symlinks, and any directory whose canonical form escapes the canonical
+/// workspace root. Files are emitted in sorted-path order.
 ///
-/// Production source directories (`src/`, `lib/`, `crates/`, etc.) are visited
-/// before secondary directories so bounded `max_files` budgets always prioritize
-/// production source code.
+/// Production source directories (`src/`, `lib/`, `crates/`, etc.) are
+/// visited before secondary directories so bounded `max_files` budgets always
+/// prioritize production source code.
 fn collect_source_files(
     dir: &Path,
     out: &mut Vec<PathBuf>,
@@ -1174,10 +1172,6 @@ fn collect_source_files(
     if out.len() >= max_files {
         return;
     }
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return,
-    };
 
     const EXCLUDED: &[&str] = &[
         ".git",
@@ -1200,30 +1194,57 @@ fn collect_source_files(
     ];
     const TEST_DIRS: &[&str] = &["tests", "__tests__"];
 
-    let mut local_files: Vec<PathBuf> = Vec::new();
+    // Priority order: files directly in `dir` first, then subdirectories by
+    // `(dir_priority, name)`. Each subdirectory's canonical form is verified
+    // against the canonical root before descending (a symlinked or junctioned
+    // directory escaping the workspace is never walked).
     let mut subdirs: Vec<(u8, String, PathBuf)> = Vec::new();
+    let mut local_files: Vec<PathBuf> = Vec::new();
 
-    for entry in entries.filter_map(|e| e.ok()) {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if EXCLUDED.contains(&name.as_str()) || name.starts_with('.') {
-            continue;
-        }
-        // lstat file type (does not follow symlinks).
-        let file_type = match entry.file_type() {
-            Ok(ft) => ft,
+    let mut builder = ignore::WalkBuilder::new(dir);
+    let include_evals = options.include_evals;
+    let include_tests = options.include_tests;
+    builder
+        .follow_links(false)
+        .git_ignore(true)
+        .require_git(true)
+        .hidden(true)
+        .ignore(true)
+        .parents(true)
+        .filter_entry(move |entry| {
+            let name = entry.file_name().to_string_lossy();
+            if EXCLUDED.contains(&name.as_ref()) || name.starts_with('.') {
+                return false;
+            }
+            // Option-gated directories are pruned before any descent.
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                if !include_evals && EVAL_DIRS.contains(&name.as_ref()) {
+                    return false;
+                }
+                if !include_tests && TEST_DIRS.contains(&name.as_ref()) {
+                    return false;
+                }
+            }
+            true
+        });
+
+    for result in builder.build() {
+        let entry = match result {
+            Ok(e) => e,
             Err(_) => continue,
         };
-        if file_type.is_symlink() {
-            // Never descend into or read through a symlink — it could point
-            // outside the workspace root.
+        let path = entry.into_path();
+        // Never descend into or read through a symlink — it could point
+        // outside the workspace root.
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
             continue;
         }
-        let path = entry.path();
-        if file_type.is_dir() {
-            if !options.include_evals && EVAL_DIRS.contains(&name.as_str()) {
-                continue;
-            }
-            if !options.include_tests && TEST_DIRS.contains(&name.as_str()) {
+        if ft.is_dir() {
+            if path == dir {
                 continue;
             }
             let Ok(canon_sub) = dunce::canonicalize(&path) else {
@@ -1232,8 +1253,12 @@ fn collect_source_files(
             if !canon_sub.starts_with(canon_root) {
                 continue;
             }
-            subdirs.push((dir_priority(&name), name, canon_sub));
-        } else if file_type.is_file() {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            subdirs.push((dir_priority(&name), name, path));
+        } else if ft.is_file() {
             if infer_lang_by_extension(&path)
                 .filter(|&l| is_cpg_lang(l))
                 .is_none()
@@ -1282,39 +1307,29 @@ struct GraphCacheEntry {
 
 /// Process-local bounded graph cache with least-recently-used eviction,
 /// shared across all `ast` callers.
-#[derive(Default)]
 struct GraphCache {
-    entries: HashMap<GraphCacheKey, GraphCacheEntry>,
-    /// Oldest first; every access moves a key to the back.
-    lru: VecDeque<GraphCacheKey>,
+    entries: LruCache<GraphCacheKey, GraphCacheEntry>,
 }
 
 impl GraphCache {
     /// Fetch a still-valid entry (signature re-verified against the live
     /// file set) and mark it most-recently-used.
     fn get(&mut self, key: &GraphCacheKey, live_signature: Option<u64>) -> Option<Arc<CodePropertyGraph>> {
-        let valid = live_signature == self.entries.get(key).map(|e| e.signature);
+        let valid = live_signature
+            == self.entries.peek(key).map(|e| e.signature);
         if !valid {
-            self.entries.remove(key);
-            self.lru.retain(|k| k != key);
+            self.entries.pop(key);
             return None;
         }
-        self.lru.retain(|k| k != key);
-        self.lru.push_back(key.clone());
-        Some(self.entries.get(key).expect("validated above").graph.clone())
+        self.entries
+            .get(key)
+            .map(|entry| entry.graph.clone())
     }
 
-    /// Insert a fresh entry, evicting least-recently-used entries past the
-    /// bound.
+    /// Insert a fresh entry; the LRU bound evicts the least-recently-used
+    /// entry automatically when capacity is exceeded.
     fn insert(&mut self, key: GraphCacheKey, entry: GraphCacheEntry) {
-        self.lru.retain(|k| k != &key);
-        self.lru.push_back(key.clone());
-        self.entries.insert(key, entry);
-        while self.entries.len() > GRAPH_CACHE_MAX_ENTRIES {
-            if let Some(oldest) = self.lru.pop_front() {
-                self.entries.remove(&oldest);
-            }
-        }
+        self.entries.put(key, entry);
     }
 
     #[cfg(test)]
@@ -1326,7 +1341,11 @@ impl GraphCache {
 static GRAPH_CACHE: OnceLock<Mutex<GraphCache>> = OnceLock::new();
 
 fn graph_cache() -> &'static Mutex<GraphCache> {
-    GRAPH_CACHE.get_or_init(Default::default)
+    GRAPH_CACHE.get_or_init(|| {
+        Mutex::new(GraphCache {
+            entries: LruCache::new(GRAPH_CACHE_MAX_ENTRIES.try_into().unwrap()),
+        })
+    })
 }
 
 /// Maximum retained entries in the process-local graph cache; eviction is
@@ -1371,7 +1390,6 @@ mod tests {
     /// Test seam: reset the process-wide graph cache.
     fn clear_graph_cache() {
         graph_cache().lock().unwrap().entries.clear();
-        graph_cache().lock().unwrap().lru.clear();
     }
 
     /// A repeated build over an unchanged tree returns the identical cached
@@ -1775,7 +1793,7 @@ mod tests {
 
         // Path-qualified `src/task/mod.rs` must not match `src/proxy/mod.rs`.
         let by_mod_path = graph.retrieve_relevant_symbols("Update src/task/mod.rs", 1);
-        assert_eq!(by_mod_path[0].id, "src/task/mod.rs#task_entry");
+        assert_eq!(by_mod_path[0].id, "src/task/mod.rs#task_entry@1");
     }
 
     #[test]
@@ -1796,7 +1814,7 @@ mod tests {
 
         let normal = graph.retrieve_relevant_symbols("Investigate process_turn handling", 3);
         assert!(!normal.is_empty());
-        assert_eq!(normal[0].id, "src/runner/engine.rs#process_turn");
+        assert_eq!(normal[0].id, "src/runner/engine.rs#process_turn@1");
         assert!(
             !normal
                 .iter()

@@ -44,6 +44,10 @@ use crate::runner::{ToolError, ToolExecutor, ToolOutcome};
 pub const BASH_TIMEOUT_MS_MIN: u64 = 1_000;
 pub const BASH_TIMEOUT_MS_MAX: u64 = 300_000;
 
+/// Hard ceiling on `web_search`'s model-supplied `num_results`: the engine
+/// clamps further, but the dispatch layer never hands it an absurd request.
+const MAX_WEB_SEARCH_NUM_RESULTS: u64 = 50;
+
 /// Clamp a `bash` `timeout_ms` into [`BASH_TIMEOUT_MS_MIN`,
 /// [`BASH_TIMEOUT_MS_MAX`]].
 pub fn clamp_bash_timeout_ms(ms: u64) -> u64 {
@@ -550,11 +554,28 @@ impl ToolExecutor for CompositeExecutor {
 
             // Shell execution
             "bash" => {
-                let cmd = args
-                    .get("command")
-                    .or(args.get("cmd"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                let missing = |key: &str| ToolError::Execute {
+                    name: name.to_string(),
+                    message: format!(
+                        "Unknown parameter '{key}' for bash (use 'command'). Accepted parameters: command, timeout_ms, run_in_background."
+                    ),
+                };
+                let cmd = match args.get("command") {
+                    Some(v) => v.as_str(),
+                    None => {
+                        // Every other key is rejected rather than silently
+                        // executing an empty command string: `cmd` and any
+                        // typo carry the pointing hint.
+                        let key = args
+                            .as_object()
+                            .and_then(|obj| obj.keys().next().map(String::from))
+                            .unwrap_or_else(|| "command".to_string());
+                        return Err(missing(&key));
+                    }
+                };
+                let Some(cmd) = cmd else {
+                    return Err(missing("command"));
+                };
                 // Clamp into safe bounds so a single hung command can never
                 // pin an execution slot for 30 minutes.
                 let timeout_ms = args
@@ -765,7 +786,8 @@ impl ToolExecutor for CompositeExecutor {
                 let limit = args
                     .get("num_results")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(10) as usize;
+                    .unwrap_or(10)
+                    .min(MAX_WEB_SEARCH_NUM_RESULTS) as usize;
                 let category = args.get("category").and_then(|v| v.as_str());
                 match self
                     .web
@@ -798,10 +820,7 @@ impl ToolExecutor for CompositeExecutor {
 
             "web_fetch" => {
                 let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
-                let page_range = args
-                    .get("pages")
-                    .or_else(|| args.get("page_range"))
-                    .and_then(|v| v.as_str());
+                let page_range = args.get("pages").and_then(|v| v.as_str());
                 match self.web.fetch_docs(url, page_range).await {
                     Ok(res) => Ok(ToolOutcome::ok(res.markdown)),
                     Err(e) => Err(ToolError::Execute {

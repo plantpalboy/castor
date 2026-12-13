@@ -14,19 +14,28 @@ name = "castor"
 path = "src/lib.rs"
 
 [features]
+# Capability gates. The default build enables `mcp` and `ast` out of the box
+# (opt-out via `--no-default-features`), providing in-memory AST syntax
+# validation guards for file writes and structural AST surgery (ast_search /
+# ast_replace). `ast` also pulls the bounded-LRU cache used by the
+# code-property-graph builder.
 default = ["mcp", "ast"]
 mcp = []
+# Structural AST tools (ast_search / ast_replace) and the code-property-graph
+# cache that rides on them. The `builtin-parser` feature of ast-grep-language
+# enables all 27 bundled tree-sitter grammars in one shot, so
+# `SupportLang::from_path` can resolve any of them.
+ast = [
+    "dep:ast-grep-core",
+    "dep:ast-grep-language",
+    "dep:lru",
+]
 # Test-support seam: exposes `platform::TempDirGuard` outside `cfg(test)` so
 # integration tests (tests/ dir) can own temp dirs with RAII cleanup, and
 # `WebClient::allow_loopback_for_tests` so integration tests can point
 # `fetch_docs` at local axum mock servers instead of the SSRF-blocked
 # loopback range. Never enabled in production builds.
 castor-test-support = []
-# Capability gates. The default build enables `mcp` and `ast` out of the box
-# (opt-out via `--no-default-features`), providing in-memory AST syntax
-# validation guards for file writes and structural AST surgery (ast_search /
-# ast_replace).
-ast = ["dep:ast-grep-core", "dep:ast-grep-language"]
 
 [[bin]]
 name = "castor"
@@ -38,14 +47,14 @@ path = "src/main.rs"
 # shipped binary or a downstream consumer.
 [dev-dependencies]
 castor = { path = ".", features = ["castor-test-support"] }
-sha2 = "0.11"
 
 [dependencies]
 # Optional under the `ast` feature (structural AST surgery tools).
-# The `builtin-parser` feature enables all 27 bundled tree-sitter grammars in
-# one shot, so `SupportLang::from_path` can resolve any of them.
 ast-grep-core = { version = "0.45", optional = true }
 ast-grep-language = { version = "0.45", default-features = false, features = ["builtin-parser"], optional = true }
+# Bounded LRU for the process-local code-property-graph cache; zero
+# transitive dependencies with default features off.
+lru = { version = "0.19.2", default-features = false, optional = true }
 rmcp = { version = "3.9.0", features = ["server", "client", "transport-child-process", "transport-io"] }
 tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util", "process", "fs"] }
 axum = "0.8.9"
@@ -60,7 +69,6 @@ thiserror = "2.0.21"
 regex = "1"
 schemars = "1.2.2"
 async-trait = "0.1.92"
-libc = "0.2"
 html2md = "0.2"
 chrono = "0.4"
 humantime = "2.1"
@@ -74,14 +82,14 @@ base64 = "0.23"
 unicode-normalization = "0.1"
 infer = "0.16"
 content_inspector = "0.2.4"
-# SHA-256 for engine-binary provenance hashes; 0.11 matches rmcp's pin so the
-# crypto stack stays single-version.
+# SHA-256 for engine-binary provenance hashes and session-ledger digests.
+# Pinned to rmcp's 0.11; `lopdf` still pulls sha2 0.10 transitively, so the
+# crypto stack is not single-version.
 sha2 = "0.11"
 # ripgrep search stack: gitignore-aware walking + SIMD line search.
 ignore = "0.4"
 grep-searcher = "0.1"
 grep-regex = "0.1"
-grep-matcher = "0.1"
 similar = "2.6"
 # Pure-Rust PDF parsing (no C bindings). 0.42+ carries the RUSTSEC-2026-0187
 # recursion-depth fix. Default features disabled to keep the dep lightweight.
@@ -91,6 +99,10 @@ mimalloc = { version = "0.1", default-features = false }
 # links the system zstd library, and dict-training/legacy-format extras stay
 # out. The level-19 archive path never touches the optional C build features.
 zstd = { version = "0.13", default-features = false, features = ["arrays"] }
+
+[target.'cfg(unix)'.dependencies]
+# Process-group signals and Unix file-type helpers (only Unix code uses them).
+libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Kernel-level filesystem confinement for the sandboxed shell child.

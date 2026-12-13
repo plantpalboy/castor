@@ -43,6 +43,16 @@ pub const MAX_READ_LINE_CHARS: usize = 2000;
 /// note, so a pathological workspace can never pin a search for minutes.
 const MAX_SEARCH_FILES: usize = 20_000;
 
+/// Hard ceiling on `list_dir`'s model-supplied `max_depth`: a deeper walk
+/// buys nothing the output cap does not already bound, and an unbounded
+/// depth would let a pathological tree stall the listing.
+const MAX_LIST_DIR_DEPTH: u64 = 16;
+
+/// Hard ceiling on `search_code`'s model-supplied `max_results`: the walk
+/// and per-file scan costs scale with this, so an absurd request is clamped
+/// instead of honored.
+const MAX_SEARCH_CODE_RESULTS: u64 = 10_000;
+
 /// Top-level `edit_file` argument keys the schema accepts. Any other key is
 /// rejected at parse time (a typo like `new_text` must surface as a schema
 /// error, never as a silently ignored argument).
@@ -185,8 +195,7 @@ impl SearchOut {
             return "No matches found.".to_string();
         }
         if self.case_insensitive {
-            out.push_str("[No exact-case matches; showing case-insensitive matches:]
-");
+            out.push_str("[No exact-case matches; showing case-insensitive matches:]\n");
         }
         use std::fmt::Write;
         let _ = writeln!(out, "{} match(es) for '{query}':", self.matches.len());
@@ -632,6 +641,10 @@ impl FsExecutor {
             )));
         }
         let original = fs::read_to_string(&resolved)?;
+        // TOCTOU guard baseline: the fingerprint of the file as just read. The
+        // pre-write re-check below refuses to commit when anything else
+        // rewrote the file between this read and the atomic write.
+        let read_fingerprint = file_fingerprint(&resolved, &original);
 
         // Smart-quote + LF normalization on BOTH sides: matches run against
         // the LF-normalized, smart-quote-folded view of the original and map
@@ -650,6 +663,10 @@ impl FsExecutor {
         // match lines for ambiguous targets) so the caller can fix the edit
         // in one turn without re-reading.
         let mut spans: Vec<(usize, usize, String, usize)> = Vec::new();
+        // The char-boundary table is built once for the whole batch:
+        // smart-quote normalization is char-preserving, so every edit's
+        // LF-view offsets map through the same table.
+        let orig_offsets = Self::orig_byte_offsets(&original);
         for (i, (old, new)) in edits.iter().enumerate() {
             if old.is_empty() {
                 return Err(FsError::EditError(format!(
@@ -661,7 +678,6 @@ impl FsExecutor {
             // exact original-file byte offsets via the char-boundary table,
             // so multi-byte chars (smart quotes, em-dashes) before the match
             // never shift the splice.
-            let orig_offsets = Self::orig_byte_offsets(&original);
             let mut matches: Vec<(usize, usize)> = Vec::new();
             let mut search_from = 0usize;
             while let Some(rel) = match_base[search_from..].find(&match_old) {
@@ -733,22 +749,12 @@ impl FsExecutor {
                     (start_line, end_line.max(start_line))
                 })
                 .collect();
-            let span_errors = |text: &str| -> usize {
-                windows
-                    .iter()
-                    .map(|(lo, hi)| {
-                        super::ast::count_syntax_errors_in_span(
-                            &resolved,
-                            text,
-                            lo.saturating_sub(2),
-                            hi.saturating_add(2),
-                        )
-                        .unwrap_or(0)
-                    })
-                    .sum()
-            };
-            let before = span_errors(&original);
-            let after = span_errors(&updated);
+            let before =
+                super::ast::count_syntax_errors_in_windows(&resolved, &original, &windows)
+                    .unwrap_or(0);
+            let after =
+                super::ast::count_syntax_errors_in_windows(&resolved, &updated, &windows)
+                    .unwrap_or(0);
             if after > before {
                 return Err(FsError::EditError(format!(
                     "SyntaxValidationError: edits worsen syntax errors inside the edited spans in {path} ({before} -> {after} error node(s)). No write performed."
@@ -756,6 +762,7 @@ impl FsExecutor {
             }
         }
 
+        confirm_unchanged_before_write(&resolved, &read_fingerprint)?;
         self.atomic_write(&resolved, &updated)?;
         Ok(format!(
             "Applied {} edit(s) to {}", edits.len(), resolved.display()
@@ -779,6 +786,10 @@ impl FsExecutor {
             )));
         }
         let original = fs::read_to_string(&resolved)?;
+        // TOCTOU guard baseline: the fingerprint of the file as just read. The
+        // pre-write re-check below refuses to commit when anything else
+        // rewrote the file between this read and the atomic write.
+        let read_fingerprint = file_fingerprint(&resolved, &original);
 
         // Smart-quote + line-ending normalization on BOTH sides: the match
         // runs against the LF-normalized, smart-quote-folded view of the
@@ -1031,8 +1042,13 @@ impl FsExecutor {
                 .unwrap_or_default();
 
             let repl_lines: Vec<&str> = replacement.lines().collect();
-            let target_has_crlf = original.contains("\r\n");
-            let newline_sep = if target_has_crlf { "\r\n" } else { "\n" };
+            // The replacement is assembled with LF separators, then re-spelled
+            // into the file's own line-ending style through the same
+            // `line_ending_style(&original)` mapping the Tier-1 splice uses,
+            // so a CRLF file never gains bare LFs and an LF file never gains
+            // CRs — including on mixed-EOL files.
+            let file_style = line_ending_style(&original);
+            let newline_sep = "\n";
 
             fn reindent_replacement(
                 repl_lines: &[&str],
@@ -1096,6 +1112,9 @@ impl FsExecutor {
                     newline_sep,
                     trailing_newline,
                 );
+                // Re-spell the spliced replacement in the file's own
+                // line-ending style (the same mapping the Tier-1 path uses).
+                let reindented = normalize_line_endings(&reindented, file_style);
 
                 updated.replace_range(cand.byte_start..cand.byte_end, &reindented);
                 effective_pairs.push((cand_raw.to_string(), reindented));
@@ -1119,7 +1138,9 @@ impl FsExecutor {
             // line span in the pre-edit text and the inserted text's line span
             // in the post-edit text, padded by ±4 lines on both ends. Walked
             // in post-edit order: `effective_pairs` is reverse-document order,
-            // so the cursor advances through `updated` backwards.
+            // so the cursor advances through `updated` backwards. EVERY site
+            // of a `replace_all` contributes a window, so a syntax error
+            // introduced at any single site is caught by the gate.
             let mut windows: Vec<(usize, usize)> = Vec::new();
             let mut cursor = updated.len();
             for (pre, post) in gate_spans.iter().zip(effective_pairs.iter()) {
@@ -1139,17 +1160,12 @@ impl FsExecutor {
                 let hi = end_line.max(post_end_line) + 4;
                 windows.push((lo, hi));
             }
-            let span_errors = |text: &str| -> usize {
-                windows
-                    .iter()
-                    .map(|(lo, hi)| {
-                        super::ast::count_syntax_errors_in_span(&resolved, text, *lo, *hi)
-                            .unwrap_or(0)
-                    })
-                    .sum()
-            };
-            let before = span_errors(&original);
-            let after = span_errors(&updated);
+            let before =
+                super::ast::count_syntax_errors_in_windows(&resolved, &original, &windows)
+                    .unwrap_or(0);
+            let after =
+                super::ast::count_syntax_errors_in_windows(&resolved, &updated, &windows)
+                    .unwrap_or(0);
             if after > before {
                 let offender =
                     Self::single_edit_offender_note(&updated, replacement, &effective_pairs);
@@ -1159,6 +1175,7 @@ impl FsExecutor {
             }
         }
 
+        confirm_unchanged_before_write(&resolved, &read_fingerprint)?;
         self.atomic_write(&resolved, &updated)?;
         // Render one diff snippet per replacement site so a `replace_all`
         // edit's snippet accurately represents EVERY replacement (the old
@@ -1331,31 +1348,46 @@ impl FsExecutor {
         only_file: Option<&Path>,
     ) -> Result<SearchOut, FsError> {
         let mut out = SearchOut::default();
+        // One searcher for the whole pass: its construction is query-independent
+        // state, so building it per file would be pure waste.
+        let mut searcher = grep_searcher::SearcherBuilder::new().build();
         let mut paths: Vec<PathBuf> = Vec::new();
-        let mut stack = vec![base.to_path_buf()];
-        while let Some(dir) = stack.pop() {
-            let entries = match fs::read_dir(&dir) {
+        // `ignore`'s walker: honours `.gitignore` (and the other standard
+        // ignore files) when a repo is present, degrades to a plain walk
+        // otherwise. The hard safety exclusions (IGNORED_DIRS, `.env*`) stay
+        // on top via the filter callbacks — an ignore file can never
+        // re-include them, and a plain (non-git) walk still skips them.
+        let mut builder = ignore::WalkBuilder::new(base);
+        builder
+            .follow_links(false)
+            .git_ignore(true)
+            .require_git(true)
+            .hidden(true)
+            .ignore(true)
+            .parents(true)
+            .filter_entry(|entry| {
+                let name = entry.file_name().to_string_lossy();
+                !IGNORED_DIRS.contains(&name.as_ref()) && !is_env_file(&name)
+            });
+        for result in builder.build() {
+            let entry = match result {
                 Ok(e) => e,
                 Err(_) => continue,
             };
-            for entry in entries.filter_map(|e| e.ok()) {
-                let path = entry.path();
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if IGNORED_DIRS.iter().any(|d| *d == name) || is_env_file(&name) {
-                    continue;
-                }
-                // `ignore`-style pruning: descend into directories, collect
-                // regular files. `.git` never appears (in IGNORED_DIRS).
-                let ft = match entry.file_type() {
-                    Ok(ft) => ft,
-                    Err(_) => continue,
-                };
-                if ft.is_dir() {
-                    stack.push(path);
-                } else if ft.is_file() {
-                    paths.push(path);
-                }
+            // Regular files only: never descend into or read through a
+            // symlink; `.git` never appears (IGNORED_DIRS + hidden).
+            let Some(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_file() {
+                continue;
             }
+            if entry.path_is_symlink() {
+                // Never read through a symlink: it could point outside the
+                // sandbox's write roots.
+                continue;
+            }
+            paths.push(entry.into_path());
         }
         paths.sort();
 
@@ -1395,7 +1427,6 @@ impl FsExecutor {
                     .push(format!("{} (skipped-non-utf8)", rel_str));
                 continue;
             };
-            let mut searcher = grep_searcher::SearcherBuilder::new().build();
             let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
             {
                 let mut sink = MatchSink { ranges: &mut ranges };
@@ -1545,8 +1576,47 @@ fn normalize_line_endings(text: &str, style: Option<&str>) -> String {
     match style {
         Some("crlf") => text.replace("\r\n", "\n").replace('\n', "\r\n"),
         Some("lf") => text.replace("\r\n", "\n"),
+        // Mixed and undetermined files: the text already carries LF
+        // separators, so it is passed through untouched (never re-spelled).
         _ => text.to_string(),
     }
+}
+
+/// TOCTOU fingerprint captured when a file is read for editing: the (mtime,
+/// byte length) pair the edit's byte offsets were computed against.
+#[derive(PartialEq, Eq)]
+struct ReadFingerprint {
+    mtime: Option<std::time::SystemTime>,
+    len: u64,
+}
+
+/// Fingerprint of `content` as it currently sits on disk (best effort: an
+/// unreadable mtime is simply absent from the fingerprint).
+fn file_fingerprint(path: &Path, content: &str) -> ReadFingerprint {
+    let mtime = fs::metadata(path).and_then(|m| m.modified()).ok();
+    ReadFingerprint {
+        mtime,
+        len: content.len() as u64,
+    }
+}
+
+/// Pre-write TOCTOU guard: refuse to commit an edit when the file changed on
+/// disk (mtime or byte length) after it was read, so a concurrent external
+/// rewrite can never be silently clobbered. The caller must re-read the file
+/// and retry the edit against the fresh content.
+fn confirm_unchanged_before_write(
+    path: &Path,
+    expected: &ReadFingerprint,
+) -> Result<(), FsError> {
+    let meta = fs::metadata(path).map_err(FsError::Io)?;
+    let mtime = meta.modified().ok();
+    if mtime != expected.mtime || meta.len() != expected.len {
+        return Err(FsError::EditError(format!(
+            "file changed on disk after it was read ({}); re-read the file and retry the edit. No write performed.",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 impl FsExecutor {
@@ -1620,9 +1690,11 @@ impl FsExecutor {
     }
 
     /// Near-miss context for a 0-match failure: score every file window of
-    /// the target's line count by non-empty-line overlap against the target,
-    /// then embed ±3 lines of numbered file context around the best window so
-    /// the model can self-correct in one turn without re-reading the file.
+    /// the target's line count against the target with `similar`'s token
+    /// diff, then embed ±3 lines of numbered file context around the best
+    /// window so the model can self-correct in one turn without re-reading
+    /// the file. Each line is whitespace-normalized exactly once up front;
+    /// window scoring is pure diff work over those precomputed forms.
     /// Returns `None` when no window scores above zero.
     fn near_miss_hint(original: &str, target: &str) -> Option<String> {
         const CONTEXT_LINES: usize = 3;
@@ -1639,21 +1711,34 @@ impl FsExecutor {
                 .collect::<String>()
                 .to_lowercase()
         };
+        // Normalize each file line ONCE; the window scan below only indexes.
+        let file_normed: Vec<String> = file_lines.iter().map(|l| norm(l)).collect();
         let target_normed: Vec<String> = target_lines.iter().map(|l| norm(l)).collect();
-        // Score each window by exactly-matching lines first, then by shared
-        // characters (so a one-character typo still lands on the true region).
-        // Ties resolve to the earliest window.
+        // Score each window by exact line matches first, then by token-level
+        // similarity of the joined window (`similar`), so a one-character typo
+        // still lands on the true region. Ties resolve to the earliest window.
         let mut best: Option<(usize, usize, usize)> = None;
-        for start in 0..=file_lines.len().saturating_sub(k) {
-            let (score, overlap) = (0..k).fold((0usize, 0usize), |(s, o), j| {
-                let t = &target_normed[j];
-                let f = norm(file_lines[start + j]);
-                if !t.is_empty() && f == *t {
-                    (s + 1, o + t.chars().count())
-                } else {
-                    (s, o + t.chars().filter(|c| f.contains(*c)).count())
+        for start in 0..=file_normed.len().saturating_sub(k) {
+            let mut score = 0usize;
+            for j in 0..k {
+                if !target_normed[j].is_empty() && file_normed[start + j] == target_normed[j] {
+                    score += 1;
+                }
+            }
+            let window: String = file_normed[start..start + k].join(" ");
+            let target_joined: String = target_normed.join(" ");
+            let diff = similar::TextDiff::from_words(&target_joined, &window);
+            let similarity = diff.iter_all_changes().fold(0.0f64, |acc, change| {
+                let weight = change.value().chars().count() as f64;
+                match change.tag() {
+                    similar::ChangeTag::Equal => acc + weight,
+                    _ => acc,
                 }
             });
+            let (score, overlap) = (
+                score,
+                (similarity / target_joined.chars().count().max(1) as f64 * 100.0) as usize,
+            );
             let better = match best {
                 Some((bs, bo, _)) => (score, overlap) > (bs, bo),
                 None => true,
@@ -1852,8 +1937,11 @@ impl FsExecutor {
             }
             "list_dir" => {
                 let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
-                let max_depth =
-                    args.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
+                let max_depth = args
+                    .get("max_depth")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(2)
+                    .min(MAX_LIST_DIR_DEPTH) as usize;
                 self.list_dir(path, max_depth)
             }
             "search_code" => {
@@ -1862,7 +1950,8 @@ impl FsExecutor {
                 let max_results = args
                     .get("max_results")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(25) as usize;
+                    .unwrap_or(25)
+                    .min(MAX_SEARCH_CODE_RESULTS) as usize;
                 self.search_code(query, path, max_results)
             }
             _ => Err(FsError::InvalidArgs(format!("unknown tool: {name}"))),
@@ -2948,8 +3037,9 @@ mod tests {
         assert!(file_out.contains("1 match(es)"), "{file_out}");
     }
 
-    /// Same as above but inside a git repo, exercising the `git grep` pathspec
-    /// branch (`git_grep_file`) rather than the filesystem-walk fallback.
+    /// Single-file targeting inside a git repo: the `ignore` walker honours
+    /// the repo's `.gitignore`, and a single-file `search_code` still
+    /// constrains results to exactly that file.
     #[test]
     fn search_code_constrained_to_single_file_in_git_repo() {
         let (root, _guard) = test_root("search_single_file_git");
@@ -2964,12 +3054,12 @@ mod tests {
 
         let ex = executor(&root);
 
-        // Directory search (git grep --untracked) finds both siblings.
+        // Directory search finds both siblings.
         let dir_out = ex.search_code("NEEDLE", ".", 100).unwrap();
         assert!(dir_out.contains("alpha.txt"), "{dir_out}");
         assert!(dir_out.contains("beta.txt"), "{dir_out}");
 
-        // File search uses the file as the git grep pathspec → only that file.
+        // File search is constrained to that one file.
         let file_out = ex.search_code("NEEDLE", "alpha.txt", 100).unwrap();
         assert!(file_out.contains("alpha.txt"), "{file_out}");
         assert!(
@@ -2977,6 +3067,33 @@ mod tests {
             "sibling file must not appear in a single-file git search: {file_out}"
         );
         assert!(file_out.contains("1 match(es)"), "{file_out}");
+    }
+
+    /// `search_code` must respect `.gitignore`: an ignored file carrying the
+    /// needle never appears in directory-search results.
+    #[test]
+    fn search_code_respects_gitignore() {
+        let (root, _guard) = test_root("search_gitignore");
+        fs::write(root.join(".gitignore"), "ignored.txt\n").unwrap();
+        fs::write(root.join("tracked.txt"), "tracked NEEDLE line\n").unwrap();
+        fs::write(root.join("ignored.txt"), "ignored NEEDLE line\n").unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "git init failed: {init:?}");
+
+        let ex = executor(&root);
+        let out = ex.search_code("NEEDLE", ".", 100).unwrap();
+        assert!(
+            out.contains("tracked.txt"),
+            "tracked file must be searched: {out}"
+        );
+        assert!(
+            !out.contains("ignored.txt"),
+            ".gitignore'd file must be skipped: {out}"
+        );
     }
 
     // ----------------------------------------------------------------
@@ -3288,11 +3405,10 @@ mod tests {
     }
 
     /// `search_code` against an allowed out-of-root read path (e.g. a state
-    /// dir registered as a read-only root) must fall back to the filesystem
-    /// walk instead of failing `git grep` with a pathspec that resolves
-    /// outside the repo. The temp workspace has no `.git` of its own, but its
-    /// parent chain may; without the out-of-root check the git-grep branch
-    /// would run with a pathspec outside the repo and find nothing.
+    /// dir registered as a read-only root) must walk the filesystem directly
+    /// and find the file even though the path sits outside the primary write
+    /// root (no `.git` is involved: the `ignore` walker degrades to a plain
+    /// walk there).
     #[test]
     fn search_code_out_of_root_read_path_walks_filesystem() {
         let (root, _guard) = test_root("search_out_of_root");
@@ -3427,8 +3543,8 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// A `replace_all` edit whose replacement worsens syntax at EVERY matched
-    /// site is refused by the span-scoped AST gate, and the file stays
+    /// A `replace_all` whose replacement breaks syntax at EVERY matched site
+    /// is refused by the span-scoped AST gate, and the file stays
     /// byte-identical.
     #[cfg(feature = "ast")]
     #[test]
@@ -3469,6 +3585,39 @@ mod tests {
             fs::read_to_string(&file).unwrap(),
             original,
             "file must be byte-identical after a refused replace_all"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A Tier-1 `replace_all` whose replacement breaks syntax at EVERY
+    /// matched site is refused by the span-scoped gate. With three matched
+    /// sites the post-edit line spans shift, so a gate that scored only the
+    /// first site's window would miss breakage at sites 2 and 3 — this pins
+    /// that all N sites' windows are gated.
+    #[cfg(feature = "ast")]
+    #[test]
+    fn edit_replace_all_tier1_gates_every_site() {
+        let (root, _guard) = test_root("replace_all_site2_gate");
+        let file = root.join("lib.rs");
+        let original = "fn a() {\n    let x = 1;\n}\nfn b() {\n    let y = 2;\n}\nfn c() {\n    let z = 3;\n}\n";
+        fs::write(&file, original).unwrap();
+        let ex = executor(&root);
+
+        // `let ` matches all three sites; `let(` is a syntax error wherever
+        // it lands, so every site's window must be gated and the write
+        // refused.
+        let err = ex
+            .edit_file("lib.rs", "let ", "let(", true)
+            .expect_err("replace_all with a syntax-breaking replacement must be refused");
+        assert!(
+            err.to_string().contains("SyntaxValidationError"),
+            "error must be labelled SyntaxValidationError, got: {err}"
+        );
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            original,
+            "file must be byte-identical after a refused multi-site replace_all"
         );
 
         let _ = fs::remove_dir_all(&root);
@@ -4121,6 +4270,35 @@ mod tests {
             .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("already"), "must flag already-applied: {msg}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn toctou_guard_detects_external_modification() {
+        // The pre-write TOCTOU guard: the fingerprint captured at read time
+        // must reject a commit when the file changed on disk (content swap
+        // with a distinct length) before `atomic_write` runs, and accept an
+        // untouched file.
+        let (root, _guard) = test_root("toctou_guard");
+        let file = root.join("a.txt");
+        fs::write(&file, "alpha\nbeta\n").unwrap();
+
+        let original = fs::read_to_string(&file).unwrap();
+        let fp = file_fingerprint(&file, &original);
+        // Untouched file: the guard passes.
+        super::confirm_unchanged_before_write(&file, &fp)
+            .expect("an untouched file must pass the pre-write guard");
+
+        // External rewrite between read and write: the guard refuses.
+        fs::write(&file, "externally rewritten to a different length\n").unwrap();
+        let err = super::confirm_unchanged_before_write(&file, &fp)
+            .expect_err("a rewritten file must fail the pre-write guard");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("changed on disk") && msg.contains("re-read"),
+            "error must direct a re-read-and-retry, got: {msg}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

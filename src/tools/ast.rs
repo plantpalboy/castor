@@ -90,7 +90,9 @@ fn display_of(path: &Path, root: &Path) -> String {
 /// `constexpr`, `nullptr`, `override`, `noexcept`), scope qualification
 /// (`::`, `std::`, `using`), extern "C" blocks, or C++ standard-library
 /// includes (`<cstring>`, `<vector>`, `<string>`, `<memory>`, `<atomic>`,
-/// `<mutex>`, `<algorithm>`). One pass, no fallback retries.
+/// `<mutex>`, `<algorithm>`). Comments are stripped first so a C comment
+/// mentioning `class Foo::bar` can never flip a pure C header to C++; one
+/// pass, no fallback retries.
 fn source_looks_like_cpp(source: &str) -> bool {
     const CXX_KEYWORDS: &[&str] = &[
         "class ",
@@ -114,14 +116,15 @@ fn source_looks_like_cpp(source: &str) -> bool {
         "#include <mutex",
         "#include <algorithm",
     ];
-    if CXX_KEYWORDS.iter().any(|tok| source.contains(tok)) {
+    let stripped = strip_comments(source);
+    if CXX_KEYWORDS.iter().any(|tok| stripped.contains(tok)) {
         return true;
     }
     // Include tokens are line-anchored: whitespace between `#include` and the
     // `<` is legal, and a `<vector` inside prose or a string literal must not
     // flip a C header to C++. `<cstd` is a PREFIX (matching `<cstring>`,
     // `<cstdint>`, `<cstdio>`, ...); the rest are exact header names.
-    source.lines().any(|line| {
+    stripped.lines().any(|line| {
         let trimmed = line.trim_start();
         let Some(after) = trimmed.strip_prefix("#include") else {
             return false;
@@ -139,33 +142,117 @@ fn source_looks_like_cpp(source: &str) -> bool {
     })
 }
 
+/// Replace `//`-line comments and `/* ... */` block comments with spaces,
+/// preserving every byte offset (newlines included) so line/column positions
+/// of the remaining source are unchanged. String and character literals are
+/// passed through untouched (a `//` inside a string literal never starts a
+/// comment).
+pub(crate) fn strip_comments(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = source.to_string();
+    // SAFETY: `out` starts as a byte-for-byte copy of `source` (same length,
+    // all valid UTF-8); every write below replaces a single ASCII byte with
+    // another ASCII byte (a space), so the buffer stays valid UTF-8 of the
+    // same length.
+    let ob = unsafe { out.as_bytes_mut() };
+    let mut in_string = false;
+    let mut in_char = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if in_string {
+            if c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if c == b'"' {
+                in_string = false;
+            }
+            i += 1;
+        } else if in_char {
+            if c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if c == b'\'' {
+                in_char = false;
+            }
+            i += 1;
+        } else if c == b'"' {
+            in_string = true;
+            i += 1;
+        } else if c == b'\'' {
+            in_char = true;
+            i += 1;
+        } else if c == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                ob[i] = b' ';
+                i += 1;
+            }
+        } else if c == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            ob[i] = b' ';
+            ob[i + 1] = b' ';
+            i += 2;
+            while i < bytes.len()
+                && !(bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/')
+            {
+                if bytes[i] != b'\n' {
+                    ob[i] = b' ';
+                }
+                i += 1;
+            }
+            if i < bytes.len() {
+                ob[i] = b' ';
+                ob[i + 1] = b' ';
+                i += 2;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
 /// Resolve a file path to its canonical `SupportLang` via
 /// `SupportLang::from_path` with comprehensive extension fallbacks covering
 /// all 27 bundled tree-sitter grammars (including `.htm`, `.yml`, `.bash`,
 /// `.mjs`, `.cjs`, `.jsx`, `.mts`, `.cts`, `.pyi`, `.cc`, `.hpp`, `.jsonc`,
 /// etc.). Returns `None` for unrecognized extensions (e.g. `.txt`, `.md`, or
 /// arbitrary non-code files).
+///
+/// A `.h` header is ambiguous between C and C++ at the extension level: when
+/// the path is a readable file, its content is sniffed (C++-only tokens ⇒
+/// C++, else C); unreadable files and content-less callers get the C reading
+/// (settle headers you already hold via [`sniff_header_lang`], which avoids
+/// the disk read). Every other extension resolves purely from the path.
 pub fn infer_lang_by_extension(path: &Path) -> Option<SupportLang> {
-    // A `.h` header is ambiguous between C and C++ at the extension level
-    // (`SupportLang::from_path` resolves it to C unconditionally): sniff the
-    // source content once and pick the grammar that matches. Falls back to C
-    // when the file is unreadable (not yet written) or carries no C++-only
-    // tokens.
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    if ext == "h" {
-        if let Ok(content) = fs::read_to_string(path) {
-            return Some(if source_looks_like_cpp(&content) {
-                SupportLang::Cpp
-            } else {
-                SupportLang::C
-            });
-        }
-        return Some(SupportLang::C);
+    if ext == "h"
+        && path.is_file()
+        && let Ok(content) = fs::read_to_string(path)
+    {
+        return Some(sniff_header_lang(&content));
     }
-    if let Some(lang) = SupportLang::from_path(path) {
-        return Some(lang);
+    infer_lang_ext_only(&ext).or_else(|| SupportLang::from_path(path))
+}
+
+/// Settle a `.h` header's language from its content: C++ when the source
+/// carries C++-only tokens (see [`source_looks_like_cpp`]), C otherwise.
+/// Callers that already hold the file content use this to avoid the disk
+/// read [`infer_lang_by_extension`] would perform for a `.h` path.
+pub fn sniff_header_lang(content: &str) -> SupportLang {
+    if source_looks_like_cpp(content) {
+        SupportLang::Cpp
+    } else {
+        SupportLang::C
     }
-    match ext.as_str() {
+}
+
+/// Extension-only language resolution (no disk IO): the shared fallback table
+/// behind [`infer_lang_by_extension`].
+fn infer_lang_ext_only(ext: &str) -> Option<SupportLang> {
+    match ext {
+        "h" => Some(SupportLang::C),
         "rs" => Some(SupportLang::Rust),
         "py" | "pyi" => Some(SupportLang::Python),
         "js" | "mjs" | "cjs" | "jsx" => Some(SupportLang::JavaScript),
@@ -216,38 +303,47 @@ fn parse_lang(alias: &str) -> Result<SupportLang, AstError> {
     }
 }
 
-/// Recursively collect candidate files under `dir`, skipping ignored
-/// directories, over-large files, and files whose language cannot be inferred.
+/// Collect candidate files under `dir` with the ripgrep `ignore` walker
+/// (`.gitignore`-aware when a repo is present), skipping ignored directories,
+/// over-large files, and files whose language cannot be inferred from the
+/// extension (`.h` headers included: they resolve through the same path and
+/// are content-sniffed at parse time).
 fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return,
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if IGNORED_DIRS.contains(&name.as_str()) {
-            continue;
-        }
-        let full = entry.path();
-        let ft = match entry.file_type() {
-            Ok(t) => t,
+    let mut builder = ignore::WalkBuilder::new(dir);
+    builder
+        .follow_links(false)
+        .git_ignore(true)
+        .require_git(true)
+        .hidden(true)
+        .ignore(true)
+        .parents(true)
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            !IGNORED_DIRS.contains(&name.as_ref())
+        });
+    for result in builder.build() {
+        let entry = match result {
+            Ok(e) => e,
             Err(_) => continue,
         };
-        if ft.is_dir() {
-            collect_files(&full, out);
-        } else if ft.is_file() {
-            let size = match entry.metadata() {
-                Ok(m) => m.len(),
-                Err(_) => continue,
-            };
-            if size > MAX_FILE_BYTES {
-                continue;
-            }
-            if infer_lang_by_extension(&full).is_none() {
-                continue;
-            }
-            out.push(full);
+        let Some(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() || entry.path_is_symlink() {
+            continue;
         }
+        let full = entry.into_path();
+        let size = match fs::metadata(&full) {
+            Ok(m) => m.len(),
+            Err(_) => continue,
+        };
+        if size > MAX_FILE_BYTES {
+            continue;
+        }
+        if infer_lang_by_extension(&full).is_none() {
+            continue;
+        }
+        out.push(full);
     }
 }
 
@@ -684,16 +780,6 @@ fn is_leaf_declaration(kind: &str) -> bool {
 /// such as Markdown, JSON, YAML, TOML, HTML, CSS) return `None`.
 ///
 /// The tree is parsed with `lang.ast_grep(content)` and walked DFS up to
-/// Whether a tree-sitter node is an error-recovery artifact: the
-/// `is_error`/`is_missing` flags or the conventional ERROR/UNDEFINED/MISSING
-/// kinds. Tree-sitter yields these around syntactically broken regions;
-/// every walker skips them.
-fn is_error_node(node: &Node<ast_grep_core::tree_sitter::StrDoc<SupportLang>>) -> bool {
-    node.is_error()
-        || node.is_missing()
-        || { matches!(node.kind().as_ref(), "ERROR" | "UNDEFINED" | "MISSING") }
-}
-
 /// [`MAX_OUTLINE_DEPTH`]. Nodes that are `is_error()`/`is_missing()` or of
 /// kind `ERROR`/`UNDEFINED`/`MISSING` are skipped entirely (tree-sitter error
 /// recovery still yields the real declarations around a broken region, so
@@ -714,23 +800,6 @@ pub fn outline_after_line(path: &Path, content: &str, after_line_1based: usize) 
     let doc = lang.ast_grep(content);
     let mut items: Vec<String> = Vec::new();
     let mut total = 0usize;
-
-    fn first_line_signature(text: &str) -> String {
-        let first = text.split('\n').next().unwrap_or("");
-        let collapsed: String = first.split_whitespace().collect::<Vec<_>>().join(" ");
-        let mut sig = collapsed
-            .trim()
-            .trim_end_matches(['{', ':'])
-            .trim()
-            .to_string();
-        if sig.is_empty() {
-            sig = "<declaration>".to_string();
-        }
-        if sig.chars().count() > 120 {
-            sig = format!("{}…", sig.chars().take(119).collect::<String>().trim_end());
-        }
-        sig
-    }
 
     fn visit(
         node: &Node<ast_grep_core::tree_sitter::StrDoc<SupportLang>>,
@@ -797,6 +866,37 @@ pub struct SyntaxErrorDetail {
     pub kind: String,
     /// Byte range `[start, end)` of the error node in the source.
     pub byte_range: (usize, usize),
+}
+
+/// Whether a tree-sitter node is an error-recovery artifact: the
+/// `is_error`/`is_missing` flags or the conventional ERROR/UNDEFINED/MISSING
+/// kinds. Tree-sitter yields these around syntactically broken regions;
+/// every walker skips them.
+fn is_error_node(node: &Node<ast_grep_core::tree_sitter::StrDoc<SupportLang>>) -> bool {
+    node.is_error()
+        || node.is_missing()
+        || { matches!(node.kind().as_ref(), "ERROR" | "UNDEFINED" | "MISSING") }
+}
+
+/// First-line signature of a declaration's source text: the first line with
+/// whitespace collapsed, a trailing `{`/`:` stripped, and the result truncated
+/// at 120 chars (`<declaration>` when the first line is empty). Shared by the
+/// read-file outline and the code-property-graph symbol table.
+pub(crate) fn first_line_signature(text: &str) -> String {
+    let first = text.split('\n').next().unwrap_or("");
+    let collapsed: String = first.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut sig = collapsed
+        .trim()
+        .trim_end_matches(['{', ':'])
+        .trim()
+        .to_string();
+    if sig.is_empty() {
+        sig = "<declaration>".to_string();
+    }
+    if sig.chars().count() > 120 {
+        sig = format!("{}…", sig.chars().take(119).collect::<String>().trim_end());
+    }
+    sig
 }
 
 /// Convert a byte offset in `source` to a 1-indexed (line, column) tuple.
@@ -988,18 +1088,20 @@ pub fn count_syntax_errors(path: &Path, content: &str) -> Option<usize> {
     Some(errors.len())
 }
 
-/// Count of ERROR/MISSING nodes of `content` that overlap the 1-based line
-/// window `[lo, hi]`. This is the span-scoped worsening metric: only syntax
-/// breakage inside the edited region counts, so parser quirks elsewhere in
-/// the file (macro bodies, embedded blocks, pre-existing breakage) can never
-/// veto an unrelated valid edit. Returns `None` when the file's language is
-/// unresolvable or the content has no grammar (empty/Markdown), in which
-/// case the caller must not gate on this metric.
-pub fn count_syntax_errors_in_span(
+/// Count of ERROR/MISSING nodes of `content` that overlap ANY of the 1-based
+/// line windows `[lo, hi]`. This is the span-scoped worsening metric: only
+/// syntax breakage inside the edited regions counts, so parser quirks
+/// elsewhere in the file (macro bodies, embedded blocks, pre-existing
+/// breakage) can never veto an unrelated valid edit. The content is parsed
+/// exactly ONCE and every window is evaluated against that single tree, so a
+/// multi-window gate costs one parse per text (before/after), not one per
+/// window. Returns `None` when the file's language is unresolvable or the
+/// content has no grammar (empty/Markdown), in which case the caller must
+/// not gate on this metric.
+pub fn count_syntax_errors_in_windows(
     path: &Path,
     content: &str,
-    lo: usize,
-    hi: usize,
+    windows: &[(usize, usize)],
 ) -> Option<usize> {
     if content.trim().is_empty() {
         return None;
@@ -1019,7 +1121,7 @@ pub fn count_syntax_errors_in_span(
     Some(
         errors
             .iter()
-            .filter(|e| e.line >= lo && e.line <= hi)
+            .filter(|e| windows.iter().any(|(lo, hi)| e.line >= *lo && e.line <= *hi))
             .count(),
     )
 }
@@ -2301,7 +2403,7 @@ mod tests {
     }
 
     #[test]
-    fn count_syntax_errors_in_span_is_scoped() {
+    fn count_syntax_errors_in_windows_is_scoped() {
         let (root, _guard) = test_root("span_count");
         let file = root.join("lib.rs");
         // One clean function, one broken function several lines below.
@@ -2310,22 +2412,91 @@ mod tests {
 
         // Window around the CLEAN region: zero errors in-span.
         assert_eq!(
-            crate::tools::ast::count_syntax_errors_in_span(&file, broken, 1, 3),
+            crate::tools::ast::count_syntax_errors_in_windows(&file, broken, &[(1, 3)]),
             Some(0)
         );
         // Window around the BROKEN region: the error counts.
         assert!(
-            crate::tools::ast::count_syntax_errors_in_span(&file, broken, 4, 6)
+            crate::tools::ast::count_syntax_errors_in_windows(&file, broken, &[(4, 6)])
                 .unwrap_or(0)
                 > 0
         );
-        // Whole-file window counts everything.
+        // Whole-file window counts everything; repeated windows do not
+        // double-count (the filter is per-error, not per-window).
         assert!(
-            crate::tools::ast::count_syntax_errors_in_span(&file, broken, 1, 10)
+            crate::tools::ast::count_syntax_errors_in_windows(&file, broken, &[(1, 10)])
                 .unwrap_or(0)
                 > 0
+        );
+        assert_eq!(
+            crate::tools::ast::count_syntax_errors_in_windows(
+                &file,
+                broken,
+                &[(4, 6), (4, 6)]
+            ),
+            crate::tools::ast::count_syntax_errors_in_windows(&file, broken, &[(4, 6)])
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A pure C header whose comments mention C++-only tokens (`// class
+    /// Foo::bar`, a `/* namespace */` block) must still sniff as C: comments
+    /// are stripped before the C++ token scan, so C comments never cause C++
+    /// false positives.
+    #[test]
+    fn c_header_with_cpp_comment_tokens_stays_c() {
+        let (root, _guard) = test_root("c_header_comments");
+        let file = root.join("legacy.h");
+        let content = "// class Foo::bar handles the widget\n\
+                       /* namespace widgets: see below */\n\
+                       #ifndef LEGACY_H\n\
+                       #define LEGACY_H\n\
+                       int legacy_init(void);\n\
+                       #endif /* LEGACY_H */\n";
+        fs::write(&file, content).unwrap();
+        assert_eq!(
+            infer_lang_by_extension(&file),
+            Some(SupportLang::C),
+            "C++ tokens inside comments must not flip a C header to C++"
+        );
+        assert_eq!(
+            sniff_header_lang(content),
+            SupportLang::C,
+            "content sniffing must strip comments before matching C++ tokens"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `sniff_header_lang` settles C vs C++ directly from held content (the
+    /// path-free entry the callers with the bytes in hand use).
+    #[test]
+    fn sniff_header_lang_settles_cpp_and_c() {
+        assert_eq!(
+            sniff_header_lang("class Widget {\npublic:\n    void draw();\n};\n"),
+            SupportLang::Cpp
+        );
+        assert_eq!(
+            sniff_header_lang("#include <stdio.h>\nint add(int a, int b);\n"),
+            SupportLang::C
+        );
+    }
+
+    /// `strip_comments` blanks `//` and `/* */` comments while preserving
+    /// byte offsets (newlines intact) and leaving string literals untouched.
+    #[test]
+    fn strip_comments_preserves_offsets_and_strings() {
+        let src = "int a = 1; // trailing\n/* block\n   comment */ int b = 2;\nconst char* s = \"// not a comment\";\n";
+        let stripped = strip_comments(src);
+        assert_eq!(stripped.len(), src.len(), "offsets must be preserved");
+        assert_eq!(
+            stripped.matches('\n').count(),
+            src.matches('\n').count(),
+            "newlines must survive"
+        );
+        assert!(stripped.contains("\"// not a comment\""), "string literal must survive: {stripped}");
+        assert!(!stripped.contains("trailing"), "line comment must be blanked: {stripped}");
+        assert!(!stripped.contains("block"), "block comment must be blanked: {stripped}");
     }
 }
