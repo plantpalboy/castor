@@ -738,23 +738,24 @@ pub async fn execute(
                 // Timeout with promotion enabled: hand the still-running child
                 // to the session's background registry instead of killing the
                 // tree. The in-flight capture tasks keep ownership of the live
-                // pipes (a promoted child must never block on a full pipe),
-                // and the bytes they captured up to the promotion instant seed
-                // the job's stream history. The returned output carries the
+                // pipes and keep writing into the SAME shared buffers the job
+                // now reads from (the `Arc`s move into the job, never cloned or
+                // taken), so every post-promotion byte lands directly in the
+                // registered job's streams with no re-seed window and no
+                // take-versus-pump race. The returned output carries the
                 // promotion notice.
                 let elapsed_ms = timeout.as_millis();
-                let stdout_seed = std::mem::take(&mut *out_buf.lock().unwrap());
-                let stderr_seed = std::mem::take(&mut *err_buf.lock().unwrap());
                 let captured_truncated =
                     out_trunc.load(Ordering::SeqCst) || err_trunc.load(Ordering::SeqCst);
                 let spawned_job = jobs.register_promoted(
                     cmd,
-                    stdout_seed,
-                    stderr_seed,
+                    Arc::clone(&out_buf),
+                    Arc::clone(&err_buf),
                     captured_truncated,
                     child,
                     _job,
                 );
+                spawned_job.attach_pumps(jobs, out_task, err_task);
                 let job_id = spawned_job.id().to_string();
                 let err = format!(
                     "Command moved to background (job_id: {job_id}, elapsed: {elapsed_ms}ms). Do not start another copy. Use job_output(job_id=..., wait_ms=...) to inspect/wait or job_kill(job_id=...) to stop."

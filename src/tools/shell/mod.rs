@@ -4,11 +4,14 @@
 //! - [`scanner`]: Lexical command scanning and security validation rules.
 //! - [`process`]: Cross-platform command spawning, stream capture, and process tree lifecycle management.
 //! - [`jobs`]: Per-session background job registry (timeout promotion, `job_*` tools).
+//! - [`readonly`]: Conservative classifier routing provably read-only commands
+//!   to the runner's concurrent Phase-1 lane.
 //!
 //! Coordinates execution via [`run`] and [`run_async`].
 
 pub mod jobs;
 pub mod process;
+pub mod readonly;
 pub mod scanner;
 #[cfg(test)]
 mod tests;

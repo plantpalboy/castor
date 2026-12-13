@@ -23,9 +23,11 @@ pub const JOB_STREAM_CAP_BYTES: usize = 256 * 1024;
 /// State shared between a background job, its pipe-reader tasks, and the
 /// registry.
 struct JobState {
-    /// Bounded stdout/stderr capture buffers.
-    stdout: Mutex<Vec<u8>>,
-    stderr: Mutex<Vec<u8>>,
+    /// Bounded stdout/stderr capture buffers. A promoted foreground job
+    /// shares its buffers with the still-running foreground capture tasks,
+    /// so every post-promotion byte lands in the same buffers the job reads.
+    stdout: Arc<Mutex<Vec<u8>>>,
+    stderr: Arc<Mutex<Vec<u8>>>,
     /// Bytes dropped past the per-stream cap.
     dropped_out: AtomicUsize,
     dropped_err: AtomicUsize,
@@ -34,6 +36,10 @@ struct JobState {
     /// Notified on exit; also carries incremental-buffer wakeups for readers
     /// parked on `read_from`.
     done: Notify,
+                    /// The pump task handles attached to this job (the
+    /// timeout-promotion path keeps the foreground capture tasks alive
+    /// writing into `stdout` / `stderr`).
+    pumps: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     exit_code: Mutex<Option<i32>>,
     /// The live child handle, taken exactly once by the waiter (or by the
     /// kill / drop paths).
@@ -119,6 +125,30 @@ impl BackgroundJob {
         }
     }
 
+    /// Attach the foreground capture tasks that keep pumping this job's
+    /// stdout/stderr. The timeout-promotion path owns its child's pipes from
+    /// spawn: the pump tasks write into this exact job state, so every
+    /// post-promotion byte lands in the registered job with no re-seed window.
+    /// The handles are retained for the job's lifetime so dropping the job
+    /// handle never aborts a pump.
+    pub fn attach_pumps(
+        &self,
+        jobs: &BackgroundJobRegistry,
+        stdout: tokio::task::JoinHandle<()>,
+        stderr: tokio::task::JoinHandle<()>,
+    ) {
+        let Some(state) = jobs.job_state(&self.id) else {
+            // The registry entry is gone: abort the pumps so they never
+            // write into orphaned state.
+            stdout.abort();
+            stderr.abort();
+            return;
+        };
+        let mut guard = state.pumps.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push(stdout);
+        guard.push(stderr);
+    }
+
     /// Terminate the whole process tree: POSIX `killpg` on the child's process
     /// group, Windows `TerminateJobObject` on the child's job. Safe to call on
     /// an already-exited job. The kill is recorded as an immediate non-zero
@@ -182,12 +212,13 @@ impl BackgroundJobRegistry {
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let state = Arc::new(JobState {
-            stdout: Mutex::new(Vec::new()),
-            stderr: Mutex::new(Vec::new()),
+            stdout: Arc::new(Mutex::new(Vec::new())),
+            stderr: Arc::new(Mutex::new(Vec::new())),
             dropped_out: AtomicUsize::new(0),
             dropped_err: AtomicUsize::new(0),
             truncated: AtomicBool::new(false),
             done: Notify::new(),
+            pumps: Mutex::new(Vec::new()),
             exit_code: Mutex::new(None),
             child: AsyncMutex::new(Some(child)),
             #[cfg(windows)]
@@ -242,28 +273,31 @@ impl BackgroundJobRegistry {
         job_handle
     }
 
-    /// Register a foreground child that timed out and is being promoted: its
-    /// stdout/stderr pipes stay owned by the foreground capture tasks (which
-    /// keep draining them so the child never blocks), so the job carries the
-    /// bytes captured up to the promotion instant as its stream history and
-    /// only the exit waiter and kill path attach here.
+    /// A foreground child that timed out and is being promoted. The job takes
+    /// OWNERSHIP of the very `Arc<Mutex<Vec<u8>>>` buffers the foreground
+    /// capture tasks write into (shared, never cloned or taken), so every
+    /// post-promotion byte lands in the registered job's streams with no
+    /// re-seed window and no take-versus-pump race. The caller attaches the
+    /// pump task handles via [`BackgroundJob::attach_pumps`] so they stay
+    /// alive for the job's lifetime.
     pub fn register_promoted(
         &self,
         command: &str,
-        stdout_seed: Vec<u8>,
-        stderr_seed: Vec<u8>,
+        stdout: Arc<Mutex<Vec<u8>>>,
+        stderr: Arc<Mutex<Vec<u8>>>,
         truncated: bool,
         child: Child,
         #[cfg(windows)] job: Option<crate::platform::ProcessJob>,
     ) -> BackgroundJob {
         let pid = child.id().unwrap_or(0);
         let state = Arc::new(JobState {
-            stdout: Mutex::new(stdout_seed),
-            stderr: Mutex::new(stderr_seed),
+            stdout,
+            stderr,
             dropped_out: AtomicUsize::new(0),
             dropped_err: AtomicUsize::new(0),
             truncated: AtomicBool::new(truncated),
             done: Notify::new(),
+            pumps: Mutex::new(Vec::new()),
             exit_code: Mutex::new(None),
             child: AsyncMutex::new(Some(child)),
             #[cfg(windows)]
@@ -330,8 +364,7 @@ impl BackgroundJobRegistry {
 
     /// Look up a registered job.
     pub fn get(&self, id: &str) -> Option<BackgroundJob> {
-        let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        let state = jobs.get(id)?;
+        let state = self.job_state(id)?;
         Some(BackgroundJob {
             id: id.to_string(),
             command: self
@@ -341,8 +374,17 @@ impl BackgroundJobRegistry {
                 .get(id)
                 .cloned()
                 .unwrap_or_default(),
-            state: Arc::clone(state),
+            state,
         })
+    }
+
+    /// The shared state behind a registered job id.
+    fn job_state(&self, id: &str) -> Option<Arc<JobState>> {
+        self.jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned()
     }
 
     /// Terminate every live job tree and drop their handles. Called on

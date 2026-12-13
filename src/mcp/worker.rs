@@ -799,6 +799,9 @@ pub async fn run_job_with_engine(
     // verification latch: modifying code without running `test_command` keeps
     // the nudge armed and the nudge names the exact command.
     options.test_command = spec.test_command.clone();
+    // Finish-guard budget: how many straggler-aware nudges the session may
+    // issue before a finish with live background jobs is allowed to land.
+    options.bash_bg_finish_nudges = config.bash_bg_finish_nudges;
     // 8. Run session loop. The system prompt is a stable KV prefix; the
     //    (variable) user message carries the CPG/PPR + DGI augmentation, so a
     //    resumed continuation reuses the same system prompt bytes and its

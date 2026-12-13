@@ -75,6 +75,26 @@ fn context_budget_note(used: usize, max_context: usize) -> Option<String> {
     Some(format!("[context: ~{used}/{max_context} tokens ({pct}% remaining)]"))
 }
 
+/// The finish-guard nudge injected when the model tries to finish while
+/// background jobs are still live: it lists every active `(job_id, command)`
+/// pair and tells the model to inspect/wait with `job_output` or stop with
+/// `job_kill`. `attempt` is 1-based; after the attempt numbered `max`, the
+/// next finish attempt lands (the jobs detach).
+fn bg_finish_nudge_text(active: &[(String, String)], attempt: u32, max: u32) -> String {
+    let pairs: Vec<String> = active
+        .iter()
+        .map(|(id, cmd)| format!("({id}, {cmd})"))
+        .collect();
+    format!(
+        "[System: Finish deferred — {n} background job(s) are still running: {pairs}. \
+         Inspect or wait for them with job_output(job_id=..., wait_ms=...), or stop \
+         them with job_kill(job_id=...). Nudge {attempt}/{max}; finishing again after \
+         nudge {max} will detach the jobs and end the session.]",
+        n = active.len(),
+        pairs = pairs.join(", "),
+    )
+}
+
 /// Persist the turn's message history. The persisted shape is prepared
 /// synchronously (so the written bytes always reflect the message list at
 /// this point in the loop); the atomic disk write runs on a serialized
@@ -174,6 +194,35 @@ fn is_phase1_read(name: &str) -> bool {
         name,
         "read_file" | "list_dir" | "search_code" | "ast_search" | "web_search" | "web_fetch"
     )
+}
+
+/// A `bash` call qualifies for the concurrent Phase-1 read lane when its
+/// command is provably read-only (see
+/// [`crate::tools::shell::readonly::is_read_only_bash_command`]) and it does
+/// not ask for a background spawn. Background spawns mutate the session's job
+/// registry semantics and must stay on the serialized barrier.
+fn is_readonly_bash_call(tc: &ToolCall) -> bool {
+    if tc.name != "bash" {
+        return false;
+    }
+    let Ok(args) = serde_json::from_str::<serde_json::Value>(&tc.arguments) else {
+        return false;
+    };
+    if args
+        .get("run_in_background")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let Some(cmd) = args
+        .get("command")
+        .or_else(|| args.get("cmd"))
+        .and_then(|v| v.as_str())
+    else {
+        return false;
+    };
+    crate::tools::shell::readonly::is_read_only_bash_command(cmd)
 }
 
 /// Tools executing in Phase 2 (Partitioned file mutations).
@@ -813,6 +862,13 @@ pub async fn run_session(
     // One-shot latch: an empty / malformed `finish(summary)` is rejected (with
     // a tool result asking for a non-empty summary) at most once per session.
     let mut empty_finish_rejected = false;
+    // Active-Background finish guard: a finish attempt (explicit `finish`
+    // call or plain-text completion) while background jobs are live is
+    // nudged — listing the active `(job_id, command)` pairs — up to
+    // `bash_bg_finish_nudges` times; the attempt after the last nudge lands
+    // and the jobs detach. `0` disables the guard entirely.
+    let bg_finish_max = options.map(|o| o.bash_bg_finish_nudges as u32).unwrap_or(0);
+    let mut bg_finish_nudges_used: u32 = 0;
     let msg_shape = |ms: &[Message]| (ms.len(), ms.iter().map(|m| m.content.len()).sum::<usize>());
     let mut last_prompt_tokens: Option<usize> = if ceiling_tokens > 0 {
         engine.count_tokens(&messages, tools).await
@@ -1217,6 +1273,29 @@ pub async fn run_session(
 
         if completion.tool_calls.is_empty() {
             let ceiling_hit = is_reasoning_ceiling(&completion);
+
+            // Active-Background finish guard: a plain-text completion is a
+            // finish attempt. While background jobs are live and nudges
+            // remain, inject the straggler listing instead of landing.
+            if bg_finish_max > 0 {
+                let active = executor.active_background_jobs();
+                if !active.is_empty() && bg_finish_nudges_used < bg_finish_max {
+                    bg_finish_nudges_used += 1;
+                    let _ = logger.append(serde_json::json!({
+                        "type": "bg_finish_nudge",
+                        "turn": turns,
+                        "nudge": bg_finish_nudges_used,
+                        "max": bg_finish_max,
+                        "jobs": active.iter().map(|(id, cmd)| serde_json::json!({"job_id": id, "command": cmd})).collect::<Vec<_>>(),
+                    }));
+                    messages.push(msg(
+                        "user",
+                        bg_finish_nudge_text(&active, bg_finish_nudges_used, bg_finish_max),
+                    ));
+                    continue;
+                }
+            }
+
             final_text = completion_text(&completion);
 
             if ceiling_hit {
@@ -1312,7 +1391,7 @@ pub async fn run_session(
             }
             if tc.name == FINISH_TOOL_NAME {
                 phase4_finish.push((i, tc));
-            } else if is_phase1_read(&tc.name) {
+            } else if is_phase1_read(&tc.name) || is_readonly_bash_call(tc) {
                 phase1.push((i, tc));
             } else if is_phase2_write(&tc.name) {
                 phase2.push((i, tc));
@@ -1535,6 +1614,33 @@ impasse, state your findings and ask for alignment rather than continuing to re-
         // so the turn ends on a clean `assistant(tool_calls)` +
         // `tool(results)` tail with no dangling, unanswered `tool_call`.
         if !phase4_finish.is_empty() {
+            // Active-Background finish guard: an explicit `finish` while
+            // background jobs are live is nudged (straggler listing) up to
+            // `bash_bg_finish_nudges` times; the attempt after the last nudge
+            // lands and the jobs detach.
+            if bg_finish_max > 0 {
+                let active = executor.active_background_jobs();
+                if !active.is_empty() && bg_finish_nudges_used < bg_finish_max {
+                    bg_finish_nudges_used += 1;
+                    let _ = logger.append(serde_json::json!({
+                        "type": "bg_finish_nudge",
+                        "turn": turns,
+                        "nudge": bg_finish_nudges_used,
+                        "max": bg_finish_max,
+                        "jobs": active.iter().map(|(id, cmd)| serde_json::json!({"job_id": id, "command": cmd})).collect::<Vec<_>>(),
+                    }));
+                    append_finish_results(
+                        &mut messages,
+                        logger,
+                        turns,
+                        &phase4_finish,
+                        &bg_finish_nudge_text(&active, bg_finish_nudges_used, bg_finish_max),
+                    );
+                    persist_and_record_turn(options, session_id, &messages, &mut pending_save);
+                    continue;
+                }
+            }
+
             // The last `finish` call carries the report; when its `summary`
             // is empty/malformed, fall back to the turn's own synthesis.
             let resolved_summary = phase4_finish
@@ -3745,5 +3851,339 @@ mod tests {
         assert_eq!(persisted[3].tool_call_id.as_deref(), Some("f1"));
 
         let _ = std::fs::remove_dir_all(state2.root());
+    }
+
+    /// An executor with scripted tool results and a mutable list of live
+    /// background jobs, exercising the Active-Background finish guard.
+    struct JobsExecutor {
+        results: tokio::sync::Mutex<VecDeque<String>>,
+        jobs: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    }
+
+    #[async_trait]
+    impl ToolExecutor for JobsExecutor {
+        async fn execute(&self, name: &str, _args: &str) -> Result<ToolOutcome, ToolError> {
+            let text = self
+                .results
+                .lock()
+                .await
+                .pop_front()
+                .ok_or_else(|| ToolError::Execute {
+                    name: name.to_string(),
+                    message: "no scripted result".into(),
+                })?;
+            Ok(ToolOutcome { text })
+        }
+
+        fn active_background_jobs(&self) -> Vec<(String, String)> {
+            self.jobs.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+    }
+
+    /// With live background jobs, three finish attempts are nudged (each nudge
+    /// lists the active `(job_id, command)` pair); the fourth attempt lands.
+    #[tokio::test]
+    async fn bg_finish_guard_nudges_three_times_then_allows_finish() {
+        let (state, _guard) = tmp_state();
+        let logger = EventLogger::new(&state, "sess_bgnudge");
+        let finish_tc = |id: &str| tc(id, FINISH_TOOL_NAME, r#"{"summary":"All done."}"#);
+        let engine = RecordingEngine::new(vec![
+            comp("", vec![finish_tc("f1")], None),
+            comp("", vec![finish_tc("f2")], None),
+            comp("", vec![finish_tc("f3")], None),
+            comp("", vec![finish_tc("f4")], None),
+            comp("", vec![finish_tc("f5")], None),
+        ]);
+        let executor = JobsExecutor {
+            results: tokio::sync::Mutex::new(VecDeque::new()),
+            jobs: std::sync::Arc::new(std::sync::Mutex::new(vec![(
+                "job-0".to_string(),
+                "sleep 30".to_string(),
+            )])),
+        };
+        let mut options = SessionOptions::with_state(state.clone());
+        options.bash_bg_finish_nudges = 3;
+
+        let res = run_session(
+            &engine,
+            &executor,
+            &logger,
+            "sys",
+            "work",
+            &[tool_schema("bash"), tool_schema(FINISH_TOOL_NAME)],
+            Some(&options),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.status, "completed");
+        assert_eq!(res.final_text, "All done.");
+        assert_eq!(
+            res.turns,
+            4,
+            "three nudged finish attempts plus the landing attempt"
+        );
+
+        let events = logger.read_all();
+        let nudges: Vec<_> = events.iter().filter(|e| e["type"] == "bg_finish_nudge").collect();
+        assert_eq!(nudges.len(), 3, "exactly three nudges fired: {events:?}");
+        assert_eq!(nudges[0]["nudge"], 1);
+        assert_eq!(nudges[0]["max"], 3);
+        assert_eq!(nudges[0]["jobs"][0]["job_id"], "job-0");
+        assert_eq!(nudges[0]["jobs"][0]["command"], "sleep 30");
+
+        let calls = engine.calls.lock().await;
+        assert_eq!(calls.len(), 4);
+        assert!(
+            calls[1]
+                .messages
+                .iter()
+                .any(|m| m.content.contains("(job-0, sleep 30)")),
+            "the nudge must list the active (job_id, command) pair: {:?}", calls[1].messages
+        );
+        assert!(
+            calls[1]
+                .messages
+                .iter()
+                .any(|m| m.content.contains("Nudge 1/3")),
+            "the nudge must carry the nudge counter: {:?}", calls[1].messages
+        );
+
+        let _ = std::fs::remove_dir_all(state.root());
+    }
+
+    /// A scripted engine that answers every finish attempt while the jobs
+    /// list is non-empty, then lands the final plain-text answer once the
+    /// list is empty — mirroring a job that completes on its own mid-session.
+    struct WatcherEngine {
+        jobs: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ChatEngine for WatcherEngine {
+        async fn chat(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolSchema],
+            _stream: bool,
+            _reasoning_effort: Option<&str>,
+        ) -> Result<Completion, EngineError> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // Yield so concurrently-running watchers (the job-completion
+            // simulation) get scheduled between turns.
+            tokio::task::yield_now().await;
+            let jobs_live = !self
+                .jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty();
+            if jobs_live {
+                Ok(comp(
+                    "",
+                    vec![tc(
+                        &format!("w{n}"),
+                        FINISH_TOOL_NAME,
+                        r#"{"summary":"done"}"#,
+                    )],
+                    None,
+                ))
+            } else {
+                Ok(comp("done", Vec::new(), None))
+            }
+        }
+    }
+
+    /// The background job completes on its own after the first nudge; the
+    /// very next finish attempt then lands without further nudges — the
+    /// guard re-checks liveness on every attempt.
+    #[tokio::test]
+    async fn bg_finish_guard_allows_finish_once_jobs_complete() {
+        let (state, _guard) = tmp_state();
+        let logger = EventLogger::new(&state, "sess_bgdone");
+        let jobs = std::sync::Arc::new(std::sync::Mutex::new(vec![(
+            "job-0".to_string(),
+            "sleep 30".to_string(),
+        )]));
+        let engine = WatcherEngine {
+            jobs: std::sync::Arc::clone(&jobs),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let executor = JobsExecutor {
+            results: tokio::sync::Mutex::new(VecDeque::new()),
+            jobs: std::sync::Arc::clone(&jobs),
+        };
+        // The job exits the moment the first nudge lands in the ledger, so
+        // the next finish attempt observes a clean registry.
+        let jobs_for_watcher = std::sync::Arc::clone(&jobs);
+        let ledger = std::sync::Arc::new(logger.clone());
+        let watcher = tokio::spawn(async move {
+            loop {
+                let nudged = ledger
+                    .read_all()
+                    .iter()
+                    .any(|e| e["type"] == "bg_finish_nudge");
+                if nudged {
+                    jobs_for_watcher
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear();
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let mut options = SessionOptions::with_state(state.clone());
+        options.bash_bg_finish_nudges = 3;
+
+        let res = run_session(
+            &engine,
+            &executor,
+            &logger,
+            "sys",
+            "work",
+            &[tool_schema("bash"), tool_schema(FINISH_TOOL_NAME)],
+            Some(&options),
+        )
+        .await
+        .unwrap();
+        watcher.await.unwrap();
+
+        assert_eq!(res.status, "completed");
+        assert_eq!(res.final_text, "done");
+        let events = logger.read_all();
+        let nudges = events
+            .iter()
+            .filter(|e| e["type"] == "bg_finish_nudge")
+            .count();
+        assert_eq!(
+            nudges, 1,
+            "exactly one nudge before the job cleared, then a clean landing: {events:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(state.root());
+    }
+
+    /// Read-only `bash` calls route into the concurrent Phase-1 lane while
+    /// mutating ones stay on the serialized Phase-3 barrier. Two read-only
+    /// bash calls must execute concurrently: each arrival waits for the
+    /// other, so a serialized dispatch deadlocks (caught by the test's
+    /// watchdog) instead of passing.
+    #[tokio::test]
+    async fn readonly_bash_routes_to_concurrent_phase1_lane() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static ARRIVALS: AtomicUsize = AtomicUsize::new(0);
+
+        struct OverlapMock {
+            /// Held for the whole test: every bash call takes it, so two
+            /// calls can only both complete when they overlap (concurrent
+            /// Phase-1 dispatch). Serialized Phase-3 execution would still
+            /// pass, but the arrival assertion below pins the lane routing.
+            gate: tokio::sync::Mutex<()>,
+        }
+
+        #[async_trait]
+        impl ToolExecutor for OverlapMock {
+            async fn execute(&self, name: &str, _args: &str) -> Result<ToolOutcome, ToolError> {
+                if name == "bash" {
+                    ARRIVALS.fetch_add(1, Ordering::SeqCst);
+                    let _guard = self.gate.lock().await;
+                }
+                Ok(ToolOutcome { text: "ok".to_string() })
+            }
+        }
+
+        let (state, _guard) = tmp_state();
+        let logger = EventLogger::new(&state, "sess_p1lane");
+        // Turn 1: two read-only bash calls (Phase 1) plus one mutating bash
+        // (`rm`, Phase 3). Turn 2: finish.
+        let engine = RecordingEngine::new(vec![
+            comp(
+                "",
+                vec![
+                    tc("b1", "bash", r#"{"command":"git status"}"#),
+                    tc("b2", "bash", r#"{"command":"ls -la"}"#),
+                    tc("b3", "bash", r#"{"command":"rm -rf build"}"#),
+                ],
+                None,
+            ),
+            comp(
+                "",
+                vec![tc("f1", FINISH_TOOL_NAME, r#"{"summary":"done"}"#)],
+                None,
+            ),
+        ]);
+        let executor = OverlapMock {
+            gate: tokio::sync::Mutex::new(()),
+        };
+
+        let res = run_session(
+            &engine,
+            &executor,
+            &logger,
+            "sys",
+            "work",
+            &[tool_schema("bash"), tool_schema(FINISH_TOOL_NAME)],
+            Some(&SessionOptions::with_state(state.clone())),
+        )
+        .await
+        .expect("the session must complete: concurrent Phase-1 dispatch unblocks the overlap wait");
+
+        assert_eq!(res.status, "completed");
+        assert_eq!(res.final_text, "done");
+        assert_eq!(
+            ARRIVALS.load(Ordering::SeqCst),
+            3,
+            "all three bash calls must execute"
+        );
+
+        let _ = std::fs::remove_dir_all(state.root());
+    }
+
+    /// `bash_bg_finish_nudges = 0` disables the guard: a finish with live
+    /// background jobs lands immediately.
+    #[tokio::test]
+    async fn bg_finish_guard_disabled_finishes_immediately() {
+        let (state, _guard) = tmp_state();
+        let logger = EventLogger::new(&state, "sess_bgoff");
+        let engine = RecordingEngine::new(vec![comp(
+            "",
+            vec![tc("f1", FINISH_TOOL_NAME, r#"{"summary":"landed"}"#)],
+            None,
+        )]);
+        let executor = JobsExecutor {
+            results: tokio::sync::Mutex::new(VecDeque::new()),
+            jobs: std::sync::Arc::new(std::sync::Mutex::new(vec![(
+                "job-0".to_string(),
+                "sleep 30".to_string(),
+            )])),
+        };
+        let mut options = SessionOptions::with_state(state.clone());
+        options.bash_bg_finish_nudges = 0;
+
+        let res = run_session(
+            &engine,
+            &executor,
+            &logger,
+            "sys",
+            "work",
+            &[tool_schema("bash"), tool_schema(FINISH_TOOL_NAME)],
+            Some(&options),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.status, "completed");
+        assert_eq!(res.final_text, "landed");
+        assert_eq!(res.turns, 1, "the guard must not nudge when disabled");
+        let events = logger.read_all();
+        assert!(
+            !events.iter().any(|e| e["type"] == "bg_finish_nudge"),
+            "no nudge event may fire when the guard is disabled: {events:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(state.root());
     }
 }

@@ -1199,6 +1199,53 @@ mod tests {
         );
     }
 
+    /// A command that sleeps past the foreground timeout and THEN prints its
+    /// marker: the pump tasks must keep feeding the promoted job so
+    /// `job_output(wait_ms=...)` observes post-promotion output.
+    #[tokio::test]
+    async fn post_promotion_output_reaches_the_job() {
+        let (ws, _guard) = temp_workspace();
+        let executor = CompositeExecutor::new(&ws, None).expect("failed to create executor");
+
+        // 1s timeout against a command that sleeps 3s and only then echoes.
+        let promoted = executor
+            .execute(
+                "bash",
+                r#"{"command": "sleep 3; echo POST_PROMOTION_MARKER", "timeout_ms": 1000}"#,
+            )
+            .await
+            .expect("promotion returns Ok, not a tool error");
+        let job_id = promoted
+            .text
+            .split("job_id: ")
+            .nth(1)
+            .and_then(|rest| rest.split([',', ')']).next())
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        assert!(!job_id.is_empty(), "promotion notice must carry a job_id");
+
+        // The marker is emitted strictly after the promotion instant, so it
+        // can only reach the job through the still-running capture tasks.
+        let observed = executor
+            .execute(
+                "job_output",
+                &format!("{{\"job_id\": \"{job_id}\", \"wait_ms\": 8000}}"),
+            )
+            .await
+            .unwrap();
+        assert!(
+            observed.text.contains("exited with code 0"),
+            "job_output must report the exit: {}",
+            observed.text
+        );
+        assert!(
+            observed.text.contains("POST_PROMOTION_MARKER"),
+            "post-promotion stdout must land in the job: {}",
+            observed.text
+        );
+    }
+
     /// `run_in_background: true` spawns directly into the registry; `job_list`
     /// shows it and `job_kill` terminates the sleeper cleanly.
     #[tokio::test]

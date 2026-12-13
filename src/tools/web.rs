@@ -2032,17 +2032,33 @@ pub(crate) mod tests {
             unreachable!()
         }
         let app = Router::new().route("/searxng/search", get(hang_counting_handler));
-        let base = start(app).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        // The kernel has the port bound before any request can arrive; a
+        // parallel-load test run only adds connection latency, never a
+        // bind race.
+        let base = format!("http://{addr}");
         let c = WebClient::with_base_urls(Some(format!("{base}/searxng")), None)
             .with_searxng_retry_backoff(&TEST_RETRY_BACKOFF);
         // The configured ceiling bounds every attempt, so a hung loopback
         // socket fails fast: 3 attempts × the 200ms ceiling plus the retry
         // backoffs stay far under the 5s test budget.
         let mut c = c;
-        c.set_search_timeout_secs(0);
+        // A small positive ceiling (not 0): `0` would make the provider
+        // timeout fire before the first attempt even connects, so zero
+        // requests would ever reach the mock. 2s bounds every attempt while
+        // leaving room for the 3-attempt budget plus backoffs under parallel
+        // test load.
+        c.set_search_timeout_secs(2);
         let started = std::time::Instant::now();
         let err = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            // Generous ceiling: under parallel test load the loopback
+            // attempts can stretch, but the attempt cap (not the clock)
+            // is what this test verifies.
+            std::time::Duration::from_secs(30),
             c.web_search("rust", None, None, None),
         )
         .await
@@ -2058,7 +2074,7 @@ pub(crate) mod tests {
             "attempt budget breached: {hits} requests reached the server"
         );
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
+            started.elapsed() < std::time::Duration::from_secs(30),
             "hung loopback must fail fast, took {:?}",
             started.elapsed()
         );

@@ -222,6 +222,12 @@ pub struct SessionOptions {
     /// `None` keeps the historical behavior: any `bash` call disarms the
     /// latch.
     pub test_command: Option<String>,
+    /// How many times the finish guard nudges the model before allowing a
+    /// finish while background jobs are still live (`config.bash_bg_finish_nudges`).
+    /// Each nudge lists the active `(job_id, command)` pairs and tells the model
+    /// to inspect/wait via `job_output` or stop via `job_kill`; on the attempt
+    /// after the last nudge the finish is allowed and the jobs detach.
+    pub bash_bg_finish_nudges: u8,
 }
 
 impl SessionOptions {
@@ -238,6 +244,7 @@ impl SessionOptions {
             max_turn_reasoning_tokens: None,
             tool_spill_bytes: None,
             test_command: None,
+            bash_bg_finish_nudges: 3,
         }
     }
 
