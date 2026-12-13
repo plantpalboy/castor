@@ -445,17 +445,15 @@ async fn repeated_identical_tool_call_trips_loop_detection() {
     let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
-    // The model repeats the identical tool call 4 times.
-    let engine = RecordingEngine::new(
-        vec![
-            comp("", vec![tc("c1", "bash", "same")]),
-            comp("", vec![tc("c2", "bash", "same")]),
-            comp("", vec![tc("c3", "bash", "same")]),
-            comp("", vec![tc("c4", "bash", "same")]),
-        ],
-        recorder.clone(),
-    );
-    let executor = MockExecutor::new(vec!["r".into(), "r".into(), "r".into(), "r".into()]);
+    // The model repeats the identical tool call past the loop-break count.
+    let mut responses = Vec::new();
+    let mut outputs = Vec::new();
+    for i in 0..7 {
+        responses.push(comp("", vec![tc(&format!("c{i}"), "bash", "same")]));
+        outputs.push("r".into());
+    }
+    let engine = RecordingEngine::new(responses, recorder.clone());
+    let executor = MockExecutor::new(outputs);
 
     let err = run_session(
         &engine,
@@ -1009,6 +1007,79 @@ async fn alternating_command_cycle_trips_loop_detector() {
     let _ = std::fs::remove_dir_all(state.root());
 }
 
+/// The `fix_2_clean` shape: the exact same `bash` command repeated while
+/// interleaved with other read commands. The windowed repeated-action signal
+/// advisories at the 4th occurrence of the repeated command and breaks
+/// cleanly at the 6th, even though no two repetitions are adjacent.
+#[tokio::test]
+async fn interleaved_repeated_command_spin_loops_cleanly() {
+    let (state, _guard) = tmp_state();
+    let logger = logger_for(&state);
+    let recorder = std::sync::Arc::new(CallRecorder::default());
+    let spin = r#"{"command":"cat /tmp/fix_2_clean.log"}"#;
+    let read_a = r#"{"path":"src/a.rs"}"#;
+    let read_b = r#"{"path":"src/b.rs"}"#;
+    // Interleaved: spin, read, spin, read, spin, read, spin (4th spin →
+    // advisory), read, spin (5th), spin (6th → clean loop break).
+    let engine = RecordingEngine::new(
+        vec![
+            comp("", vec![tc("c1", "bash", spin)]),
+            comp("", vec![tc("c2", "read_file", read_a)]),
+            comp("", vec![tc("c3", "bash", spin)]),
+            comp("", vec![tc("c4", "read_file", read_b)]),
+            comp("", vec![tc("c5", "bash", spin)]),
+            comp("", vec![tc("c6", "read_file", read_a)]),
+            comp("", vec![tc("c7", "bash", spin)]),
+            comp("", vec![tc("c8", "read_file", read_b)]),
+            comp("", vec![tc("c9", "bash", spin)]),
+            comp("", vec![tc("c10", "bash", spin)]),
+        ],
+        recorder.clone(),
+    );
+    let executor = MockExecutor::new(vec![
+        "s1".into(),
+        "a".into(),
+        "s2".into(),
+        "b".into(),
+        "s3".into(),
+        "a".into(),
+        "s4".into(),
+        "b".into(),
+        "s5".into(),
+        "s6".into(),
+    ]);
+
+    let err = run_session(
+        &engine,
+        &executor,
+        &logger,
+        "sys",
+        "work",
+        &[tool_schema("bash"), tool_schema("read_file")],
+        None,
+    )
+    .await
+    .unwrap_err();
+
+    assert!(
+        matches!(err, RunnerError::LoopDetected { .. }),
+        "interleaved repeated command must trip LoopDetected: {err:?}"
+    );
+
+    let calls = recorder.calls.lock().await;
+    let advisory_injected = calls.iter().any(|c| {
+        c.messages
+            .iter()
+            .any(|m| m.content.contains("[System: Loop Advisory]"))
+    });
+    assert!(
+        advisory_injected,
+        "the advisory must be injected before the hard stop"
+    );
+
+    let _ = std::fs::remove_dir_all(state.root());
+}
+
 #[tokio::test]
 async fn long_compiler_or_test_sequence_never_trips_false_impasse() {
     let (state, _guard) = tmp_state();
@@ -1051,24 +1122,17 @@ async fn identical_scratch_command_still_trips_loop_detector() {
     let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
-    // The same .scratch/ command repeated 4 times: the LoopDetector
-    // (threshold 3) fires regardless of scratchpad exemption.
+    // The same .scratch/ command repeated past the loop-break count: the
+    // repeated-action signal fires regardless of the scratchpad exemption.
     let scratch_cmd = r#"{"command":"python .scratch/repro.py"}"#;
-    let engine = RecordingEngine::new(
-        vec![
-            comp("", vec![tc("c1", "bash", scratch_cmd)]),
-            comp("", vec![tc("c2", "bash", scratch_cmd)]),
-            comp("", vec![tc("c3", "bash", scratch_cmd)]),
-            comp("", vec![tc("c4", "bash", scratch_cmd)]),
-        ],
-        recorder.clone(),
-    );
-    let executor = MockExecutor::new(vec![
-        "python output 1".into(),
-        "python output 2".into(),
-        "python output 3".into(),
-        "python output 4".into(),
-    ]);
+    let mut responses = Vec::new();
+    let mut outputs = Vec::new();
+    for i in 0..7 {
+        responses.push(comp("", vec![tc(&format!("c{i}"), "bash", scratch_cmd)]));
+        outputs.push(format!("python output {}", i + 1));
+    }
+    let engine = RecordingEngine::new(responses, recorder.clone());
+    let executor = MockExecutor::new(outputs);
 
     let err = run_session(
         &engine,

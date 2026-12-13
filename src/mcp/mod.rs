@@ -598,9 +598,12 @@ impl CastorMcpServer {
                         }
                         // Idempotent cancel: never errors on a task whose
                         // worker reached a different terminal state first.
-                        let _ = registry
+                        if let Ok(rec) = registry
                             .cancel(&t.id, Some("Cancelled by request.".into()))
-                            .await;
+                            .await
+                        {
+                            append_cancelled_tombstone(&state, &rec.id, &rec.session_id);
+                        }
                         count += 1;
                     }
                 }
@@ -664,9 +667,12 @@ impl CastorMcpServer {
                 // worker races to a different terminal state concurrently, and
                 // a repeat cancel is a no-op rather than an AlreadyTerminal
                 // error the UI would surface as a stuck live session.
-                let _ = registry
+                if let Ok(rec) = registry
                     .cancel(task_id, Some("Cancelled by request.".into()))
-                    .await;
+                    .await
+                {
+                    append_cancelled_tombstone(&state, &rec.id, &rec.session_id);
+                }
                 // Reap any stale slot left behind by the killed worker.
                 let _ = gate.reap_slots();
                 CallToolResult::success(vec![ContentBlock::text(format!(
@@ -816,6 +822,35 @@ fn kill_task_tree_if_local(pid: Option<u32>, scope: Option<&str>) {
     {
         crate::platform::kill_process_tree(pid);
     }
+}
+
+/// Close a cancelled task's session ledger with a terminal `final` tombstone
+/// so Trace UI and `castor stats` never see a cancelled session left open.
+/// Idempotent by construction: the tombstone is appended only when the
+/// session's ledger does not already end with a `final` event, so a worker
+/// that wrote its own terminal event first is never overwritten.
+pub(crate) fn append_cancelled_tombstone(state: &StateDir, task_id: &str, session_id: &str) {
+    let session_dir = state.sessions().join(session_id);
+    let Some(raw) = events::read_session_ledger(&session_dir) else {
+        return;
+    };
+    let last_final = raw
+        .lines()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .find_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|ev| ev.get("type").and_then(|t| t.as_str()) == Some("final"))
+        .is_some();
+    if last_final {
+        return;
+    }
+    let logger = events::EventLogger::new(state, session_id);
+    let _ = logger.append(serde_json::json!({
+        "type": "final",
+        "status": "cancelled",
+        "taskId": task_id,
+        "reason": "Cancelled by request",
+    }));
 }
 
 impl ServerHandler for CastorMcpServer {
@@ -1723,6 +1758,64 @@ mod tests {
         assert_eq!(res.is_error, Some(true));
         let text = res.content[0].as_text().unwrap().text.clone();
         assert!(text.contains("task_id"), "{text}");
+    }
+
+    /// A cancelled task's session ledger ends with a clean `final` tombstone:
+    /// Trace UI and `castor stats` never see a cancelled session left open.
+    /// The tombstone is appended exactly once even when the cancel path runs
+    /// twice, and a session that already wrote its own `final` event keeps it.
+    #[tokio::test]
+    async fn cancel_tombstone_closes_the_session_ledger() {
+        let dir = std::env::temp_dir().join(format!(
+            "castor_tombstone_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = StateDir::new(&dir);
+        state.ensure().unwrap();
+
+        // A session with a live ledger and no terminal event: the cancel path
+        // must append the tombstone.
+        let logger = events::EventLogger::new(&state, "sess_tomb");
+        logger
+            .append(json!({"type": "dispatch", "turn": 1}))
+            .unwrap();
+        append_cancelled_tombstone(&state, "task_tomb", "sess_tomb");
+        let events = logger.read_all();
+        let finals: Vec<_> = events
+            .iter()
+            .filter(|e| e["type"] == "final")
+            .collect();
+        assert_eq!(finals.len(), 1, "exactly one final tombstone: {events:?}");
+        assert_eq!(finals[0]["status"], "cancelled");
+        assert_eq!(finals[0]["taskId"], "task_tomb");
+        assert_eq!(finals[0]["reason"], "Cancelled by request");
+
+        // A second cancel is a no-op: the ledger already ends with `final`.
+        append_cancelled_tombstone(&state, "task_tomb", "sess_tomb");
+        let all = logger.read_all();
+        let finals: Vec<_> = all.iter().filter(|e| e["type"] == "final").collect();
+        assert_eq!(finals.len(), 1, "repeat cancel must not duplicate: {finals:?}");
+
+        // A session whose worker already wrote its own `final` keeps it.
+        let logger2 = events::EventLogger::new(&state, "sess_done");
+        logger2
+            .append(json!({"type": "final", "status": "completed"}))
+            .unwrap();
+        append_cancelled_tombstone(&state, "task_done", "sess_done");
+        let events2 = logger2.read_all();
+        assert_eq!(events2.len(), 1, "existing final must survive: {events2:?}");
+        assert_eq!(events2[0]["status"], "completed");
+
+        // A session with no ledger at all is skipped without error.
+        append_cancelled_tombstone(&state, "task_ghost", "sess_ghost");
+        assert!(!state.sessions().join("sess_ghost").join("events.jsonl").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

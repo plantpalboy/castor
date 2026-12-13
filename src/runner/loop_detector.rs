@@ -1,12 +1,25 @@
 //! Sliding-window action-hash loop detector with anti-thrash signals.
 //!
-//! Hashes each executed action (tool name + args) and keeps a window of the
-//! most recent hashes. When the same action repeats `threshold` consecutive
-//! times, an advisory is injected once; if it persists, the session is flagged
-//! as a loop and must stop.
+//! Hashes each executed action (tool name + args) into a sliding window of
+//! the most recent calls. Two deterministic signals guard against spin loops
+//! that interleaving defeats:
 //!
-//! Two deterministic anti-thrash signals guard mutated retry storms that the
-//! exact-hash window cannot see:
+//! - **Repeated-action signal**: the same `(tool_name, args)` hash occurring
+//!   [`LOOP_ADVISORY_COUNT`] / [`LOOP_BREAK_COUNT`] times inside the last
+//!   [`LOOP_WINDOW`] calls — even when interleaved with other calls.
+//! - **Periodic-cycle signal**: the window ending with a periodic pattern of
+//!   period 2..=3 repeating [`LOOP_THRESHOLD`] times with at least two
+//!   distinct actions in one period (an alternating `A, B, A, B, ...` spin).
+//!
+//! The repeated-action signal fires an advisory once at
+//! [`LOOP_ADVISORY_COUNT`] occurrences and a loop break at
+//! [`LOOP_BREAK_COUNT`]; the cycle signal fires an advisory once when the
+//! pattern completes and a loop break on the next cycle repetition. Both
+//! signals are order-tolerant: healthy distinct work (different commands,
+//! different files) never accumulates either count.
+//!
+//! Two further deterministic anti-thrash signals guard mutated retry storms
+//! that the exact-hash window cannot see:
 //!
 //! - **Per-file consecutive-error circuit breaker**: `TOOL_ERROR_STREAK`
 //!   consecutive tool failures against the same file (keyed by
@@ -18,15 +31,25 @@
 //!   [`FUZZY_RETRY_THRESHOLD`]) — the `patch_cli2.py` → `patch_cli3.py`
 //!   mutation-retry shape that defeats path-keyed breakers.
 //!
-//! Both signals count *errors only*: healthy distinct work (different files,
-//! different commands, successful or recovered calls) can never trip them.
+//! Both error signals count *errors only*: healthy distinct work (different
+//! files, different commands, successful or recovered calls) can never trip
+//! them.
 
 use std::collections::{HashMap, VecDeque, hash_map::DefaultHasher};
 
 /// Number of recent tool calls tracked by the sliding-window loop detector.
-pub(crate) const LOOP_WINDOW: usize = 6;
+pub(crate) const LOOP_WINDOW: usize = 20;
 
-/// Threshold of identical/alternating cycles to trigger loop detection.
+/// Occurrences of one identical action inside [`LOOP_WINDOW`] that inject the
+/// loop advisory.
+pub(crate) const LOOP_ADVISORY_COUNT: usize = 4;
+
+/// Occurrences of one identical action inside [`LOOP_WINDOW`] that end the
+/// session as a loop.
+pub(crate) const LOOP_BREAK_COUNT: usize = 6;
+
+/// Repetitions of a periodic cycle (period 1..=3) inside the window that
+/// inject the loop advisory; the next cycle repetition ends the session.
 pub(crate) const LOOP_THRESHOLD: usize = 3;
 
 /// Number of consecutive tool failures against the same file that trips the
@@ -56,7 +79,13 @@ pub struct LoopDetector {
     window: usize,
     threshold: usize,
     history: VecDeque<u64>,
-    advisory_injected: bool,
+    /// Exact per-hash occurrence counts inside the window, kept in lockstep
+    /// with `history` (entries are removed when they fall out of the window).
+    counts: HashMap<u64, usize>,
+    /// Whether the repeated-action advisory has been injected once.
+    repeat_advisory_injected: bool,
+    /// Whether the periodic-cycle advisory has been injected once.
+    cycle_advisory_injected: bool,
     /// Consecutive error counts keyed by `(tool_name, path)`.
     error_streaks: HashMap<(String, String), usize>,
     /// Consecutive count of failing mutating/shell calls whose arguments are
@@ -74,7 +103,9 @@ impl LoopDetector {
             window,
             threshold,
             history: VecDeque::with_capacity(window),
-            advisory_injected: false,
+            counts: HashMap::new(),
+            repeat_advisory_injected: false,
+            cycle_advisory_injected: false,
             error_streaks: HashMap::new(),
             fuzzy_error_streak: 0,
             fuzzy_error_grams: None,
@@ -85,19 +116,42 @@ impl LoopDetector {
     pub fn record(&mut self, name: &str, args: &str) -> LoopState {
         let hash = hash_action(name, args);
         self.history.push_back(hash);
-        if self.history.len() > self.window {
-            self.history.pop_front();
-        }
-        if self.detect_cycle() {
-            if self.advisory_injected {
-                LoopState::LoopDetected
-            } else {
-                self.advisory_injected = true;
-                LoopState::Advisory
+        *self.counts.entry(hash).or_insert(0) += 1;
+        if self.history.len() > self.window
+            && let Some(evicted) = self.history.pop_front()
+        {
+            let slot = self.counts.get_mut(&evicted).expect("counted entry");
+            *slot -= 1;
+            if *slot == 0 {
+                self.counts.remove(&evicted);
             }
-        } else {
-            LoopState::Ok
         }
+        // Periodic-cycle signal: a genuine alternation (period >= 2) whose
+        // individual action counts stay below the repeat thresholds. One
+        // advisory when the pattern completes, a loop break on the next
+        // repetition. Checked first so a cycle in progress is never preempted
+        // by its own advisory; period 1 is owned by the repeated-action
+        // signal below.
+        if self.detect_cycle() {
+            if self.cycle_advisory_injected {
+                return LoopState::LoopDetected;
+            }
+            self.cycle_advisory_injected = true;
+            return LoopState::Advisory;
+        }
+        // Repeated-action signal: one advisory at [`LOOP_ADVISORY_COUNT`],
+        // a clean loop break at [`LOOP_BREAK_COUNT`]. The count is exact and
+        // order-tolerant, so an interleaved spin (the same command separated
+        // by other reads) trips it exactly like a consecutive run.
+        let max_count = self.counts.values().copied().max().unwrap_or(0);
+        if max_count >= LOOP_BREAK_COUNT {
+            return LoopState::LoopDetected;
+        }
+        if max_count >= LOOP_ADVISORY_COUNT && !self.repeat_advisory_injected {
+            self.repeat_advisory_injected = true;
+            return LoopState::Advisory;
+        }
+        LoopState::Ok
     }
 
     /// Record one tool outcome against the per-file consecutive-error circuit
@@ -147,13 +201,29 @@ impl LoopDetector {
         self.fuzzy_error_streak >= TOOL_ERROR_STREAK
     }
 
-    /// Checks if the history ends with a periodic pattern of period p in 1..=3
-    /// repeating at least `threshold` times.
+    /// Checks if the history ends with a periodic pattern of period p in
+    /// 2..=3 repeating at least `threshold` times, where one period holds at
+    /// least two distinct hashes (a constant run is owned by the
+    /// repeated-action signal, which counts exact occurrences). This signal
+    /// covers genuine alternations whose individual counts stay below the
+    /// repeat thresholds.
     fn detect_cycle(&self) -> bool {
         let n = self.history.len();
-        for p in 1..=3 {
+        for p in 2..=3 {
             let required = p * self.threshold;
             if n < required {
+                continue;
+            }
+            // A constant last period is not an alternation: the repeated-
+            // action signal owns identical runs.
+            let mut alternating = false;
+            for i in 1..p {
+                if self.history[n - 1 - i] != self.history[n - 1] {
+                    alternating = true;
+                    break;
+                }
+            }
+            if !alternating {
                 continue;
             }
             let mut matches = true;
@@ -257,38 +327,81 @@ mod tests {
 
     #[test]
     fn identical_actions_advisory_then_detected() {
-        let mut d = LoopDetector::new(6, 3);
-        assert_eq!(d.record("bash", "ls"), LoopState::Ok);
-        assert_eq!(d.record("bash", "ls"), LoopState::Ok);
+        let mut d = LoopDetector::new(LOOP_WINDOW, LOOP_THRESHOLD);
+        for _ in 0..3 {
+            assert_eq!(d.record("bash", "ls"), LoopState::Ok);
+        }
+        // Fourth occurrence: advisory (the repeated-action signal; a
+        // constant run is never a cycle, so the cycle signal stays silent).
         assert_eq!(d.record("bash", "ls"), LoopState::Advisory);
+        // Fifth occurrence: the advisory is latched, so this stays Ok.
+        assert_eq!(d.record("bash", "ls"), LoopState::Ok);
+        // Sixth occurrence: clean loop break.
         assert_eq!(d.record("bash", "ls"), LoopState::LoopDetected);
     }
 
     #[test]
+    fn interleaved_repeats_still_count_toward_the_break() {
+        // The `fix_2_clean` shape: the same command interleaved with other
+        // reads. The exact-count window is order-tolerant, so the advisory
+        // lands at the fourth occurrence of the repeated action and the break
+        // at the sixth — no consecutive-run requirement.
+        let mut d = LoopDetector::new(LOOP_WINDOW, LOOP_THRESHOLD);
+        assert_eq!(d.record("bash", "cargo test"), LoopState::Ok);
+        assert_eq!(d.record("read_file", "a.rs"), LoopState::Ok);
+        assert_eq!(d.record("bash", "cargo test"), LoopState::Ok);
+        assert_eq!(d.record("read_file", "b.rs"), LoopState::Ok);
+        assert_eq!(d.record("bash", "cargo test"), LoopState::Ok);
+        assert_eq!(d.record("read_file", "c.rs"), LoopState::Ok);
+        // Fourth `cargo test`: advisory.
+        assert_eq!(d.record("bash", "cargo test"), LoopState::Advisory);
+        assert_eq!(d.record("read_file", "d.rs"), LoopState::Ok);
+        // Fifth and sixth: the break lands on the sixth occurrence.
+        assert_eq!(d.record("bash", "cargo test"), LoopState::Ok);
+        assert_eq!(d.record("bash", "cargo test"), LoopState::LoopDetected);
+    }
+
+    #[test]
     fn a_different_action_resets_the_streak() {
-        let mut d = LoopDetector::new(6, 3);
-        assert_eq!(d.record("bash", "ls"), LoopState::Ok); // streak=1
-        assert_eq!(d.record("bash", "ls"), LoopState::Ok); // streak=2
-        assert_eq!(d.record("read", "other"), LoopState::Ok); // reset, streak=1
-        assert_eq!(d.record("bash", "ls"), LoopState::Ok); // streak=1
-        assert_eq!(d.record("bash", "ls"), LoopState::Ok); // streak=2
-        // First threshold hit after the reset → advisory (not a hard stop).
+        let mut d = LoopDetector::new(LOOP_WINDOW, LOOP_THRESHOLD);
+        assert_eq!(d.record("bash", "ls"), LoopState::Ok); // count=1
+        assert_eq!(d.record("bash", "ls"), LoopState::Ok); // count=2
+        assert_eq!(d.record("read", "other"), LoopState::Ok);
+        assert_eq!(d.record("bash", "ls"), LoopState::Ok); // count=3
+        // Fourth occurrence of `ls`: advisory (not a hard stop).
         assert_eq!(d.record("bash", "ls"), LoopState::Advisory);
     }
 
     #[test]
     fn advisory_latches_then_hard_stops() {
-        let mut d = LoopDetector::new(6, 3);
-        assert_eq!(d.record("bash", "ls"), LoopState::Ok);
-        assert_eq!(d.record("bash", "ls"), LoopState::Ok);
+        let mut d = LoopDetector::new(LOOP_WINDOW, LOOP_THRESHOLD);
+        for _ in 0..3 {
+            assert_eq!(d.record("bash", "ls"), LoopState::Ok);
+        }
         assert_eq!(d.record("bash", "ls"), LoopState::Advisory);
-        // The advisory is injected once; the next repetition is a hard stop.
+        // The advisory is injected once; further occurrences stay Ok until
+        // the break count is reached.
+        assert_eq!(d.record("bash", "ls"), LoopState::Ok);
+        assert_eq!(d.record("bash", "ls"), LoopState::LoopDetected);
+    }
+
+    #[test]
+    fn cycle_advisory_latches_then_hard_stops() {
+        let mut d = LoopDetector::new(LOOP_WINDOW, LOOP_THRESHOLD);
+        // Period 2: A, B. The cycle advisory lands when the third period
+        // completes (sixth action); the next action is a hard stop.
+        assert_eq!(d.record("bash", "ls"), LoopState::Ok);
+        assert_eq!(d.record("read", "foo"), LoopState::Ok);
+        assert_eq!(d.record("bash", "ls"), LoopState::Ok);
+        assert_eq!(d.record("read", "foo"), LoopState::Ok);
+        assert_eq!(d.record("bash", "ls"), LoopState::Ok);
+        assert_eq!(d.record("read", "foo"), LoopState::Advisory);
         assert_eq!(d.record("bash", "ls"), LoopState::LoopDetected);
     }
 
     #[test]
     fn alternating_actions_cycle_detected() {
-        let mut d = LoopDetector::new(6, 3);
+        let mut d = LoopDetector::new(LOOP_WINDOW, LOOP_THRESHOLD);
         // Period 2: A, B repeating 3 times (6 actions total)
         assert_eq!(d.record("bash", "ls"), LoopState::Ok);
         assert_eq!(d.record("read", "foo"), LoopState::Ok);
@@ -303,7 +416,7 @@ mod tests {
 
     #[test]
     fn three_step_cycle_detected() {
-        let mut d = LoopDetector::new(6, 3);
+        let mut d = LoopDetector::new(LOOP_WINDOW, LOOP_THRESHOLD);
         // Period 3: A, B, C repeating 3 times (9 actions total)
         assert_eq!(d.record("bash", "ls"), LoopState::Ok);
         assert_eq!(d.record("read", "foo"), LoopState::Ok);
@@ -323,7 +436,7 @@ mod tests {
 
     #[test]
     fn cycle_interrupted_does_not_loop() {
-        let mut d = LoopDetector::new(6, 3);
+        let mut d = LoopDetector::new(LOOP_WINDOW, LOOP_THRESHOLD);
         assert_eq!(d.record("bash", "ls"), LoopState::Ok);
         assert_eq!(d.record("read", "foo"), LoopState::Ok);
         assert_eq!(d.record("bash", "ls"), LoopState::Ok);

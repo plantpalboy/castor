@@ -496,10 +496,13 @@ async fn cancel_all_handler(State(server): State<StatusServer>) -> Response {
             }
             // Idempotent cancel: never errors on a task whose worker reached
             // a different terminal state first.
-            let _ = inner
+            if let Ok(rec) = inner
                 .registry
                 .cancel(&t.id, Some("Cancelled by request.".into()))
-                .await;
+                .await
+            {
+                crate::mcp::append_cancelled_tombstone(&inner.state, &rec.id, &rec.session_id);
+            }
             cancelled.push(t.id);
         }
     }

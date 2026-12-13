@@ -340,8 +340,12 @@ impl FsExecutor {
         // still refused here instead of hanging.
         let meta = fs::metadata(&resolved)?;
         if !meta.is_file() {
+            // The error always names a concrete path: the requested one when
+            // non-empty, otherwise the resolved path (an empty `path` argument
+            // must never surface as an empty location in the message).
+            let shown = if path.is_empty() { resolved.display().to_string() } else { path.to_string() };
             return Err(FsError::InvalidArgs(format!(
-                "Cannot read non-regular file (FIFO, socket, or device): {path}"
+                "Cannot read non-regular file (FIFO, socket, or device): {shown}"
             )));
         }
         let ext = resolved.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -1713,6 +1717,13 @@ impl FsExecutor {
                 )));
             }
             if key == "edits" {
+                if let Some(replace_all) = obj.get("replace_all")
+                    && replace_all.as_bool() == Some(true)
+                {
+                    return Err(FsError::InvalidArgs(
+                        "edit_file 'replace_all' applies only to the single old_string/new_string form; remove it when using 'edits'".into(),
+                    ));
+                }
                 let items = value.as_array().ok_or_else(|| {
                     FsError::InvalidArgs("edit_file 'edits' must be an array".into())
                 })?;
@@ -2859,6 +2870,38 @@ mod tests {
             matches!(err_d, FsError::InvalidArgs(ref msg) if msg.contains("non-regular file")),
             "directory must be refused with InvalidArgs, got {err_d:?}"
         );
+        // The error always names the requested path, never an empty string.
+        assert!(
+            matches!(err_d, FsError::InvalidArgs(ref msg) if msg.contains("adirectory")),
+            "error must name the requested path, got {err_d:?}"
+        );
+    }
+
+    /// The non-regular-file guard never emits an empty path: an empty `path`
+    /// argument resolves to the workspace root (a directory), and the error
+    /// names the resolved location instead of `""`.
+    #[test]
+    fn read_file_non_regular_error_never_has_empty_path() {
+        let (root, _guard) = test_root("nonregular_empty_path");
+        let ex = executor(&root);
+
+        let err = ex.read_file("", 1, None).unwrap_err();
+        let FsError::InvalidArgs(msg) = &err else {
+            panic!("empty path must fail with InvalidArgs, got {err:?}");
+        };
+        assert!(
+            msg.contains("non-regular file"),
+            "empty path resolves to the root directory: {msg}"
+        );
+        assert!(
+            !msg.ends_with(": ") && !msg.contains(": \"\""),
+            "error must never carry an empty path: {msg}"
+        );
+        assert!(
+            msg.trim_end().chars().last().is_some_and(|c| c != ':' && !c.is_whitespace()),
+            "error must name a concrete path: {msg}"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// A symlink to a regular file must be readable (the target's content is
@@ -3329,6 +3372,104 @@ mod tests {
             "a single shared Tier-1 replacement needs no site labels: {out}"
         );
         assert_eq!(fs::read_to_string(&file).unwrap(), "qux bar qux baz qux\n");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `replace_all: true` on a CRLF file replaces every non-overlapping
+    /// match and re-spells the replacement in the file's own line-ending
+    /// style, so the file never gains bare LFs.
+    #[test]
+    fn edit_replace_all_preserves_crlf() {
+        let (root, _guard) = test_root("replace_all_crlf");
+        let file = root.join("crlf.txt");
+        fs::write(&file, "alpha\r\nbeta\r\nalpha\r\ngamma\r\nalpha\r\n").unwrap();
+        let ex = executor(&root);
+
+        let out = ex.edit_file("crlf.txt", "alpha", "ALPHA", true).unwrap();
+        assert!(out.contains("Replaced 3 occurrence(s)"), "got: {out}");
+        assert_eq!(
+            fs::read(&file).unwrap(),
+            b"ALPHA\r\nbeta\r\nALPHA\r\ngamma\r\nALPHA\r\n",
+            "every site replaced, CRLF preserved byte-for-byte"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `replace_all` is valid only in the single `old_string`/`new_string`
+    /// form: combined with `edits[]` it is a clear schema rejection, never a
+    /// silently ignored flag.
+    #[test]
+    fn edit_file_rejects_replace_all_with_edits() {
+        let (root, _guard) = test_root("replace_all_with_edits");
+        let file = root.join("a.txt");
+        fs::write(&file, "alpha beta\n").unwrap();
+        let ex = executor(&root);
+
+        let args = serde_json::json!({
+            "path": "a.txt",
+            "edits": [{"old_string": "alpha", "new_string": "ALPHA"}],
+            "replace_all": true,
+        });
+        let err = ex
+            .execute_parsed("edit_file", &args)
+            .expect_err("replace_all + edits must be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("replace_all"), "{msg}");
+        assert!(msg.contains("edits"), "{msg}");
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "alpha beta\n",
+            "a rejected call must not write"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A `replace_all` edit whose replacement worsens syntax at EVERY matched
+    /// site is refused by the span-scoped AST gate, and the file stays
+    /// byte-identical.
+    #[cfg(feature = "ast")]
+    #[test]
+    fn edit_replace_all_rejected_by_ast_gate() {
+        let (root, _guard) = test_root("replace_all_ast_gate");
+        let file = root.join("lib.rs");
+        let original = "fn a() { let x = 1; }\nfn b() { let x = 2; }\n";
+        fs::write(&file, original).unwrap();
+        let ex = executor(&root);
+
+        let err = ex
+            .edit_file(
+                "lib.rs",
+                "let x = 1;",
+                "let x = ;;;",
+                false,
+            )
+            .err();
+        // Sanity: the single-site form is already gated.
+        assert!(err.is_some(), "single-site broken replacement must be refused");
+
+        // The multi-site `replace_all` form must be gated the same way: the
+        // replacement breaks syntax at every matched site.
+        fs::write(&file, original).unwrap();
+        let err = ex
+            .edit_file(
+                "lib.rs",
+                "let x =",
+                "let x = ;;;",
+                true,
+            )
+            .expect_err("replace_all with a syntax-breaking replacement must be refused");
+        assert!(
+            err.to_string().contains("SyntaxValidationError"),
+            "error must be labelled SyntaxValidationError, got: {err}"
+        );
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            original,
+            "file must be byte-identical after a refused replace_all"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
