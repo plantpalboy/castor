@@ -238,23 +238,62 @@ fn parse_command_line(cmd: &str) -> (Option<PathBuf>, Vec<String>) {
 }
 
 /// Read a launcher script (bounded to [`SCRIPT_READ_LIMIT_BYTES`]) and extract
-/// the executable it invokes: the first token of the last line that names a
-/// command (skipping comments, blank lines, shebangs, shell/batch control-flow
-/// and footer builtins, and `exec`/`command`/`nohup`/`env VAR=val` prefixes).
-/// Returns `None` when the script is unreadable or names no command.
+/// the executable it invokes: the first token of the last command-bearing
+/// logical line (continuation lines joined, comments/control flow/builtins and
+/// local variable assignments skipped, `%K`/`$K` references expanded from the
+/// assignments, pass-through placeholders dropped). Returns `None` when the
+/// script is unreadable or names no command.
 fn read_launcher_invocation(script: &Path) -> Option<(PathBuf, Vec<String>)> {
     use std::io::Read;
     let mut buf = Vec::new();
     std::fs::File::open(script).ok()?.take(SCRIPT_READ_LIMIT_BYTES + 1).read_to_end(&mut buf).ok()?;
     let text = String::from_utf8_lossy(&buf);
+    let is_bat = matches!(
+        script.extension().and_then(|e| e.to_str()),
+        Some("bat") | Some("cmd")
+    );
+    let mut vars: Vec<(String, String)> = Vec::new();
     let mut best: Option<(PathBuf, Vec<String>)> = None;
+    // `pending` accumulates a logical line across physical continuation lines;
+    // `continued` tracks whether it is still open.
+    let mut pending = String::new();
+    let mut continued = false;
     for raw in text.lines() {
         let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with('@') || line.starts_with("::")
+        if continued {
+            pending.push(' ');
+            pending.push_str(line);
+        } else {
+            pending.clear();
+            pending.push_str(line);
+        }
+        if is_bat {
+            // A trailing `^` (outside quotes) continues the command onto the
+            // next physical line; the joined lines stay one invocation.
+            continued = !pending.is_empty()
+                && pending.ends_with('^')
+                && !quote_parity_is_open(&pending);
+        } else {
+            continued = pending.ends_with('\\');
+        }
+        if continued {
+            // Strip the continuation marker itself (`^` batch, `\` shell) from
+            // the accumulated text; the logical line stays open until a line
+            // arrives without a trailing marker.
+            if is_bat {
+                if pending.ends_with('^') {
+                    pending.pop();
+                }
+            } else if let Some(stripped) = pending.strip_suffix('\\') {
+                pending = stripped.to_string();
+            }
+        }
+        let trimmed = pending.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('@') || trimmed.starts_with("::")
         {
             continue;
         }
-        let lowered = line.to_ascii_lowercase();
+        let lowered = trimmed.to_ascii_lowercase();
         // Batch control and footer builtins (`endlocal`, `exit /b …`, `popd`,
         // `:label`, …) never name the engine binary: they are skipped by both
         // prefix and first-word match so a trailing `endlocal` cannot win the
@@ -263,6 +302,11 @@ fn read_launcher_invocation(script: &Path) -> Option<(PathBuf, Vec<String>)> {
             .iter()
             .any(|p| lowered.starts_with(p))
         {
+            if is_bat
+                && let Some((k, v)) = parse_bat_assignment(trimmed)
+            {
+                vars.push((k, v));
+            }
             continue;
         }
         // Shell control keywords start a compound, not an invocation: `if …`,
@@ -273,18 +317,123 @@ fn read_launcher_invocation(script: &Path) -> Option<(PathBuf, Vec<String>)> {
             words.next(),
             Some("if") | Some("for") | Some("fi") | Some("done") | Some("while") | Some("until") | Some("case") | Some("esac") | Some("then") | Some("else") | Some("elif") | Some("do") | Some("set") | Some("echo") | Some("cd") | Some("exit")
         ) {
+            if !is_bat && let Some((k, v)) = parse_sh_assignment(trimmed) {
+                vars.push((k, v));
+            }
             continue;
         }
-        // Batch continuation lines end in `^`; a line ending in `^` is a
-        // fragment, not an invocation.
-        if line.ends_with('^') {
-            continue;
-        }
-        if let Some((bin, flags)) = parse_launcher_line(line) {
+        if let Some((bin, flags)) =
+            parse_launcher_line(&expand_placeholders(trimmed, is_bat, &vars))
+        {
             best = Some((bin, flags));
         }
     }
     best
+}
+
+/// True when a batch line ends in `^` that sits inside a quoted run (the
+/// caret is literal text there, not a continuation marker).
+fn quote_parity_is_open(line: &str) -> bool {
+    line.chars().filter(|c| *c == '"').count() % 2 == 1
+}
+
+/// Extract `set "K=V"` / `set K=V` from a batch assignment line.
+fn parse_bat_assignment(line: &str) -> Option<(String, String)> {
+    let rest = line.get(0..4).is_some_and(|p| p.eq_ignore_ascii_case("set "))
+        .then(|| line[4..].trim())?
+        .to_string();
+    let rest = rest.strip_prefix('/').unwrap_or(&rest).trim_start().to_string();
+    let rest = rest.strip_prefix('\"').unwrap_or(&rest).trim_end().to_string();
+    let rest = rest.strip_suffix('\"').unwrap_or(&rest).to_string();
+    let (k, v) = rest.split_once('=')?;
+    let k = k.trim();
+    if k.is_empty() || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some((k.to_ascii_uppercase(), v.trim().to_string()))
+}
+
+/// Extract `K=V` / `export K=V` from a shell assignment line.
+fn parse_sh_assignment(line: &str) -> Option<(String, String)> {
+    let rest = line.strip_prefix("export ").unwrap_or(line);
+    let (k, v) = rest.split_once('=')?;
+    if k.is_empty() || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some((k.to_string(), v.trim().to_string()))
+}
+
+/// Replace `%K%` (batch, case-insensitive) and `$K` / `${K}` (shell) references
+/// with their assigned values, and drop the trailing pass-through placeholders
+/// (`%*`, `"$@"`, `$@`) that forward caller arguments.
+fn expand_placeholders(line: &str, is_bat: bool, vars: &[(String, String)]) -> String {
+    let lookup = |name: &str| -> Option<&str> {
+        vars.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    };
+    let mut out = String::new();
+    if is_bat {
+        let bytes: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < bytes.len() {
+        if bytes[i] == '%'
+            && bytes.len() > i + 1
+            && let Some(end) = bytes[i + 1..].iter().position(|&c| c == '%')
+        {
+            let name: String = bytes[i + 1..i + 1 + end].iter().collect();
+            match lookup(&name) {
+                Some(v) => {
+                    out.push_str(v);
+                    i += end + 2;
+                    continue;
+                }
+                None => {
+                    out.push('%');
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        return out;
+    }
+    let bytes: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == '$' && i + 1 < bytes.len() {
+            if bytes[i + 1] == '{' {
+                if let Some(end) = bytes[i + 2..].iter().position(|&c| c == '}') {
+                    let name: String = bytes[i + 2..i + 2 + end].iter().collect();
+                    if let Some(v) = lookup(&name) {
+                        out.push_str(v);
+                        i += end + 3;
+                        continue;
+                    }
+                }
+            } else if bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == '_' {
+                let mut j = i + 1;
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == '_') {
+                    j += 1;
+                }
+                let name: String = bytes[i + 1..j].iter().collect();
+                if let Some(v) = lookup(&name) {
+                    out.push_str(v);
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+        .split_whitespace()
+        .filter(|t| *t != "%*" && *t != "\"$@\"" && *t != "$@")
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// `parse_command_line` restricted to non-empty input, with POSIX launcher
@@ -318,6 +467,9 @@ fn parse_launcher_line(line: &str) -> Option<(PathBuf, Vec<String>)> {
     {
         bin = PathBuf::from(flags.remove(0));
     }
+    // Trailing pass-through placeholders (`%*`, `"$@"`, `$@`) forward caller
+    // arguments and are not part of the engine's own invocation.
+    flags.retain(|f| f != "%*" && f != "\"$@\"" && f != "$@");
     Some((bin, flags))
 }
 
@@ -566,6 +718,54 @@ mod tests {
             "cli_flags must come from the engine invocation, got: {:?}",
             prov.cli_flags
         );
+        crate::config::remove_isolated_cfg_dir(&config.state_dir);
+    }
+
+    #[test]
+    fn multiline_bat_launcher_expands_variables_to_exact_binary() {
+        let dir = crate::platform::TempDirGuard::new("castor_prov_multiline");
+        let bin = dir.path().join("seppia-engine.exe");
+        std::fs::write(&bin, b"engine payload for multi-line batch provenance").unwrap();
+        let script = write_script(
+            dir.path(),
+            "start_engine.bat",
+            &format!(
+                "@echo off\r\nsetlocal\r\nset \"SERVER={}\"\r\nset \"MODEL=C:\\models\\qwen3.gguf\"\r\n\"%SERVER%\" serve \"%MODEL%\" ^\r\n  --ctx 500224 ^\r\n  --port 8080 %*\r\nendlocal\r\n",
+                bin.to_string_lossy()
+            ),
+        );
+        let (resolved, flags) =
+            read_launcher_invocation(&script).expect("multi-line invocation parsed");
+        assert_eq!(
+            resolved,
+            bin,
+            "joined logical line must resolve to the exact executable, got: {resolved:?}"
+        );
+        assert!(
+            flags.contains(&"serve".to_string())
+                && flags.contains(&"--ctx".to_string())
+                && flags.contains(&"500224".to_string()),
+            "cli flags must carry the full joined invocation, got: {flags:?}"
+        );
+        assert!(
+            !flags.iter().any(|f| f.contains("%*")),
+            "pass-through placeholder must be dropped, got: {flags:?}"
+        );
+
+        let mut config = isolated_config();
+        config.launch_command = Some(format!("cmd /c {}", script.to_string_lossy()));
+        let prov = engine_provenance_from_config(&config);
+        assert_eq!(
+            prov.binary_path.as_deref(),
+            Some(bin.to_string_lossy().as_ref())
+        );
+        let prefix = prov.binary_sha256_prefix.as_deref().expect("sha256 prefix recorded");
+        assert_eq!(prefix.len(), 16);
+        assert!(prefix.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(prov.cli_flags.contains(&"serve".to_string()));
+        assert!(prov.cli_flags.contains(&"--ctx".to_string()));
+        assert!(prov.cli_flags.contains(&"500224".to_string()));
+        assert!(!prov.cli_flags.iter().any(|f| f == "%*"));
         crate::config::remove_isolated_cfg_dir(&config.state_dir);
     }
 

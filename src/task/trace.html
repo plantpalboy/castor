@@ -43,13 +43,13 @@
       --code-bg: #f6f8fa;
       --code-border: #d0d7de;
       --code-fg: #1f2328;
-      --diff-add-ink: #86efac;
+      --diff-add-ink: #047857;
       --diff-add-bg: rgba(16, 185, 129, 0.14);
-      --diff-del-ink: #fda4af;
+      --diff-del-ink: #be123c;
       --diff-del-bg: rgba(244, 63, 94, 0.16);
-      --diff-hunk-ink: #7dd3fc;
+      --diff-hunk-ink: #0e7490;
       --diff-hunk-bg: rgba(56, 189, 248, 0.1);
-      --diff-hdr-ink: #cbd5e1;
+      --diff-hdr-ink: #3f3f46;
       --chart-grid: #e4e4e7;
       --chart-empty: #a1a1aa;
       --chart-dot-stroke: #ffffff;
@@ -100,13 +100,13 @@
       --code-bg: #0d1117;
       --code-border: #30363d;
       --code-fg: #e6edf3;
-      --diff-add-ink: #047857;
+      --diff-add-ink: #86efac;
       --diff-add-bg: rgba(16, 185, 129, 0.13);
-      --diff-del-ink: #be123c;
+      --diff-del-ink: #fda4af;
       --diff-del-bg: rgba(244, 63, 94, 0.12);
-      --diff-hunk-ink: #0e7490;
+      --diff-hunk-ink: #7dd3fc;
       --diff-hunk-bg: rgba(56, 189, 248, 0.14);
-      --diff-hdr-ink: #3f3f46;
+      --diff-hdr-ink: #cbd5e1;
       --chart-grid: rgba(255, 255, 255, 0.1);
       --chart-empty: #52525b;
       --chart-dot-stroke: #111113;
@@ -1498,6 +1498,10 @@
     }
     /* Sparkline card headers ("Turn Latency (ms)", "Decode Throughput (tok/s)",
        range readouts) must never wrap their unit onto a second line. */
+    .spark-box .pane-title-row {
+      flex-wrap: wrap;
+      gap: 4px 10px;
+    }
     .spark-box .pane-title-row .card-meta {
       white-space: nowrap;
       overflow: hidden;
@@ -3426,8 +3430,10 @@
         newLines.forEach(l => out.push(`+${l}`));
         for (let i = anchor + oldLines.length; i < anchor + oldLines.length + ctx; i++) {
           // Stop at EOF: `originalLines[i]` is undefined past the last line,
-          // and a phantom context line would corrupt the hunk.
-          if (i >= originalLines.length) break;
+          // and a phantom context line would corrupt the hunk. On a missed
+          // `findLinesAt` there is no real anchor, so trailing context is
+          // omitted rather than fabricated from unrelated lines.
+          if (pos < 0 || i >= originalLines.length) break;
           out.push(` ${originalLines[i]}`);
         }
         // Fold this edit into the original so the next edit's context lines

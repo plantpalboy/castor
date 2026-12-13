@@ -1577,7 +1577,7 @@ fn parse_task_record(path: &Path) -> Option<(String, Option<u64>, Option<u64>)> 
 
 /// Bumped when the cached value shape changes, so stale cache entries are
 /// discarded instead of deserialized into the new shape.
-pub(super) const TELEMETRY_CACHE_VERSION: u32 = 12;
+pub(super) const TELEMETRY_CACHE_VERSION: u32 = 13;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct TelemetryCache {
