@@ -37,11 +37,12 @@
       --instrument-border: #27272a;
       --instrument-ink: #ededed;
       --instrument-muted: #a1a1aa;
-      --tok-key: #93c5fd;
-      --tok-str: #86efac;
-      --tok-num: #fcd34d;
-      --tok-bool: #f9a8d4;
-      --tok-null: #94a3b8;
+      /* Semantic code-surface variables: crisp light boxes by default and a
+         dark instrument tray under [data-theme="dark"] (see below). Never
+         hardcode these hexes in component rules. */
+      --code-bg: #f6f8fa;
+      --code-border: #d0d7de;
+      --code-fg: #1f2328;
       --diff-add-ink: #86efac;
       --diff-add-bg: rgba(16, 185, 129, 0.14);
       --diff-del-ink: #fda4af;
@@ -96,11 +97,9 @@
       --instrument-border: rgba(255, 255, 255, 0.1);
       --instrument-ink: #ededed;
       --instrument-muted: #71717a;
-      --tok-key: #1d4ed8;
-      --tok-str: #047857;
-      --tok-num: #b45309;
-      --tok-bool: #be185d;
-      --tok-null: #52525b;
+      --code-bg: #0d1117;
+      --code-border: #30363d;
+      --code-fg: #e6edf3;
       --diff-add-ink: #047857;
       --diff-add-bg: rgba(16, 185, 129, 0.13);
       --diff-del-ink: #be123c;
@@ -1052,6 +1051,11 @@
       color: var(--ink-secondary);
       white-space: pre-wrap;
     }
+    /* Rendered-markdown drawers lay out as blocks, not pre-wrap text. */
+    .task-brief-drawer.markdown,
+    .task-brief-drawer.markdown-outcome {
+      white-space: normal;
+    }
 
     /* Safe Markdown rendering (headings / code / lists / emphasis only) */
     .task-brief-drawer.markdown, .md-body {
@@ -1088,12 +1092,13 @@
     .md-strong { font-weight: 700; color: var(--ink); }
     .md-em { font-style: italic; }
 
-    /* 6-Column Task Aggregates */
+    /* 6-Cell Task Aggregates: auto-fit grid with generous column floors so
+       cells wrap to a second row instead of colliding at 1024-1440px widths. */
     .agg-grid {
       display: grid;
-      grid-template-columns: repeat(6, minmax(0, 1fr));
-      gap: 8px;
-      padding: 8px 12px;
+      grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+      gap: 8px 14px;
+      padding: 8px 14px;
       border-radius: 9px;
       background: var(--recessed);
       border: 1px solid var(--border);
@@ -1104,11 +1109,15 @@
       flex-direction: column;
       gap: 1px;
       min-width: 0;
+      padding: 2px 4px;
     }
     .agg-label {
       font-size: 10px;
       font-weight: 600;
       color: var(--ink-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
     .agg-value {
       font-family: var(--mono);
@@ -1116,6 +1125,8 @@
       font-weight: 600;
       color: var(--ink);
       white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
     .agg-value.accent { color: var(--accent); }
     .agg-value.emerald { color: var(--emerald); }
@@ -1172,10 +1183,13 @@
       max-width: 1440px;
     }
 
-    /* Per-Turn Strip */
+    /* Per-Turn Strip: auto-fit columns with column-gap; the 1px separators
+       are box-shadow insets (not layout borders) so wrapped rows stay clean
+       and cells never collide at narrow widths. */
     .turn-strip {
       display: grid;
-      grid-template-columns: repeat(5, minmax(0, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+      gap: 0 14px;
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 10px;
@@ -1187,10 +1201,11 @@
       display: flex;
       flex-direction: column;
       gap: 2px;
-      border-right: 1px solid var(--border);
+      min-width: 0;
+      box-shadow: 1px 0 0 var(--border);
       white-space: nowrap;
     }
-    .turn-strip-cell:last-child { border-right: none; }
+    .turn-strip-cell:last-child { box-shadow: none; }
     .turn-strip-k {
       font-size: 10px;
       font-weight: 600;
@@ -1350,9 +1365,9 @@
       margin: 0;
       padding: 12px 14px;
       border-radius: 10px;
-      background: var(--instrument-bg);
-      border: 1px solid var(--instrument-border);
-      color: var(--instrument-ink);
+      background: var(--code-bg);
+      border: 1px solid var(--code-border);
+      color: var(--code-fg);
       font-family: var(--mono);
       font-size: 12px;
       line-height: 1.55;
@@ -1364,15 +1379,16 @@
       white-space: pre-wrap;
       word-break: break-word;
     }
-    .instrument-frame.expanded { max-height: 78vh; }
+    /* Expanded: release EVERY height cap (class default AND any inline
+       max-height) so the panel visibly grows to full content height. */
+    .instrument-frame.expanded {
+      max-height: none !important;
+      height: auto !important;
+      overflow: visible;
+    }
 
-    /* Built-in Syntax Highlight Tokens: themed so Light Mode never shows
+    /* Built-in diff highlight tokens: themed so Light Mode never shows
        jarring dark-on-dark boxes. */
-    .tok-key { color: var(--tok-key); }
-    .tok-str { color: var(--tok-str); }
-    .tok-num { color: var(--tok-num); }
-    .tok-bool { color: var(--tok-bool); }
-    .tok-null { color: var(--tok-null); }
     .diff-line { display: block; padding: 0 6px; border-radius: 3px; }
     .diff-add { color: var(--diff-add-ink); background: var(--diff-add-bg); }
     .diff-del { color: var(--diff-del-ink); background: var(--diff-del-bg); }
@@ -1479,6 +1495,13 @@
       display: flex;
       flex-direction: column;
       gap: 6px;
+    }
+    /* Sparkline card headers ("Turn Latency (ms)", "Decode Throughput (tok/s)",
+       range readouts) must never wrap their unit onto a second line. */
+    .spark-box .pane-title-row .card-meta {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
     .spark-svg {
       width: 100%;
@@ -1691,8 +1714,6 @@
       body[data-mobile-pane="sessions"] .pane-sessions { display: flex; border-right: none; }
       body[data-mobile-pane="timeline"] .pane-timeline { display: flex; border-right: none; }
       body[data-mobile-pane="inspector"] .pane-inspector { display: flex; }
-      .agg-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-      .turn-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
       .fleet-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .fleet-two-col { grid-template-columns: 1fr; }
       .spark-grid { grid-template-columns: 1fr; }
@@ -2473,9 +2494,22 @@
 
     // Single-pass escaper: one regex, one replacement pass, so no entity can
     // ever be re-escaped (no `&#039;` artifacts) and quotes survive verbatim.
-    const HTML_ESCAPE_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+    // Quotes encode to numeric character references (`&#39;` / `&#34;`), never
+    // named entities: the visible DOM text must always read as the literal
+    // `'` / `"` characters, and a double-escape pass can only ever produce the
+    // unmistakable `&amp;#39;` artifact — never a plausible `&#39;` leak.
+    const HTML_ESCAPE_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&#34;', "'": '&#39;' };
     function escapeHtml(str) {
       return String(str ?? '').replace(/[&<>"']/g, ch => HTML_ESCAPE_MAP[ch]);
+    }
+
+    // Plain-text sink for code surfaces (Arguments / Raw Log / output panes).
+    // `textContent` is the ONLY way to put untrusted JSON into these frames:
+    // the browser serializes `'`, `"`, `<`, `>`, `&` as literal characters,
+    // so no HTML entity can ever appear as visible text and XSS is impossible.
+    // Syntax coloring is deliberately sacrificed for verbatim fidelity.
+    function setCodeText(elm, text) {
+      elm.textContent = text == null ? '' : String(text);
     }
 
     function fmtDuration(ms) {
@@ -2502,25 +2536,10 @@
       return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     }
 
-    // Built-in offline syntax highlighters (XSS-safe via escapeHtml)
-    function highlightJsonHtml(text) {
-      const escaped = escapeHtml(text);
-      return escaped.replace(
-        /("(\\u[\da-fA-F]{4}|\\[^u]|[^\\"])*"(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+\-]?\d+)?)/g,
-        (match) => {
-          let cls = 'tok-num';
-          if (match.startsWith('"')) {
-            cls = match.endsWith(':') ? 'tok-key' : 'tok-str';
-          } else if (match === 'true' || match === 'false') {
-            cls = 'tok-bool';
-          } else if (match === 'null') {
-            cls = 'tok-null';
-          }
-          return `<span class="${cls}">${match}</span>`;
-        }
-      );
-    }
-
+    // Built-in offline syntax highlighter for unified diffs (XSS-safe via
+    // escapeHtml). JSON code surfaces deliberately do NOT use an HTML
+    // highlighter: they render through setCodeText/textContent so quotes and
+    // entities can never leak as literal `&#39;`-style text.
     function highlightDiffHtml(text) {
       return String(text || '').split('\n').map(line => {
         const esc = escapeHtml(line);
@@ -2927,6 +2946,10 @@
       `;
 
       card.addEventListener('click', () => {
+        // A sidebar session click is an explicit historical navigation: never
+        // let Follow Live stay armed, or the next poll would snap the view
+        // away from the session the user just picked.
+        setFollowLive(false);
         selectTask(task.id, { userClick: true });
         if (window.innerWidth <= 980) setMobilePane('timeline');
       });
@@ -3027,14 +3050,14 @@
       }
       drawer.classList.remove('hidden');
       drawer.classList.toggle('markdown', state.drawerMode === 'prompt');
+      drawer.classList.toggle('markdown-outcome', state.drawerMode === 'outcome');
       const text = state.drawerMode === 'outcome'
         ? (task.reason || 'No final outcome recorded.')
         : (task.prompt || 'No prompt recorded.');
-      if (state.drawerMode === 'outcome') {
-        drawer.textContent = text;
-      } else {
-        drawer.innerHTML = renderMarkdownSafe(text);
-      }
+      // Both drawers render the same safe Markdown subset: headings, bold,
+      // inline code and lists become real elements instead of raw `##` / `**`
+      // source text. escapeHtml inside renderMarkdownSafe keeps it XSS-safe.
+      drawer.innerHTML = renderMarkdownSafe(text);
     }
 
     function renderTimeline() {
@@ -3375,35 +3398,62 @@
     // Multi-edit diff: each {old_string, new_string} pair becomes its own
     // hunk with an accurate `@@ -x,y +x,y @@` header computed from the
     // occurrence's real line position, so N edits render N clean hunks
-    // instead of one blank pseudo-hunk.
+    // instead of one blank pseudo-hunk. Context lines (lead/trail) are taken
+    // from the reconstructed ORIGINAL file — the pre-edit text plus the new
+    // strings of earlier edits — so a later edit's context never duplicates
+    // its own `old_string` lines.
     function buildMultiEditDiff(path, edits, maxLines) {
       const ctx = 3;
       const out = [`--- a/${path}`, `+++ b/${path}`];
-      let offset = 0;
+      // originalLines[i] = line i of the file as it stands before this edit.
+      // Edits are applied sequentially in order, so each edit's old_string is
+      // searched within this evolving original.
+      let originalLines = [];
       for (let e = 0; e < edits.length; e++) {
         const oldText = String(edits[e]?.old_string ?? '');
         const newText = String(edits[e]?.new_string ?? '');
         const oldLines = oldText.split('\n');
         const newLines = newText.split('\n');
-        const pos = offset;
-        const start = Math.max(1, pos - ctx + 1);
-        const oldCount = oldLines.length + 2 * ctx;
-        const newCount = newLines.length + 2 * ctx;
+        const pos = findLinesAt(originalLines, oldLines);
+        const anchor = pos >= 0 ? pos : 0;
+        const start = Math.max(1, anchor - ctx + 1);
+        const lead = Math.max(0, anchor - ctx);
+        const oldCount = (anchor + oldLines.length + ctx) - start;
+        const newCount = (anchor - start) + newLines.length + ctx;
         out.push(`@@ -${start},${oldCount} +${start},${newCount} @@ (edit ${e + 1}/${edits.length})`);
-        const lead = Math.max(0, pos - ctx);
-        for (let i = lead; i < pos; i++) out.push(` ${oldLines[i] !== undefined ? oldLines[i] : ''}`);
+        for (let i = lead; i < anchor; i++) out.push(` ${originalLines[i] !== undefined ? originalLines[i] : ''}`);
         oldLines.forEach(l => out.push(`-${l}`));
         newLines.forEach(l => out.push(`+${l}`));
-        for (let i = pos + oldLines.length; i < pos + oldLines.length + ctx; i++) {
-          out.push(` ${oldLines[i] !== undefined ? oldLines[i] : ''}`);
+        for (let i = anchor + oldLines.length; i < anchor + oldLines.length + ctx; i++) {
+          // Stop at EOF: `originalLines[i]` is undefined past the last line,
+          // and a phantom context line would corrupt the hunk.
+          if (i >= originalLines.length) break;
+          out.push(` ${originalLines[i]}`);
         }
-        offset = pos + newLines.length;
+        // Fold this edit into the original so the next edit's context lines
+        // reflect the post-edit-1 file (never the raw old_string again).
+        originalLines = [...originalLines.slice(0, anchor), ...newLines, ...originalLines.slice(anchor + oldLines.length)];
       }
       if (maxLines && out.length > maxLines) {
         out.length = maxLines;
         out.push(`# ... truncated (${edits.length} edits total)`);
       }
       return out.join('\n');
+    }
+
+    // Index of the first exact contiguous match of `needle` lines in `hay`,
+    // or -1 when absent.
+    function findLinesAt(hay, needle) {
+      if (needle.length === 0) return 0;
+      if (needle.length > hay.length) return -1;
+      for (let i = 0; i + needle.length <= hay.length; i++) {
+        let hit = true;
+        for (let j = 0; j < needle.length; j++) {
+          if (hay[i + j] !== needle[j]) { hit = false; break; }
+        }
+        if (hit) return i;
+      }
+      return -1;
     }
 
     function buildWriteDiff(path, content, maxLines) {
@@ -3655,7 +3705,7 @@
         let argsPretty = activeToolCall.arguments;
         try { argsPretty = JSON.stringify(JSON.parse(activeToolCall.arguments), null, 2); } catch {}
         argsEl.dataset.rawText = argsPretty;
-        argsEl.innerHTML = argsPretty.length < 25000 ? highlightJsonHtml(argsPretty) : escapeHtml(argsPretty);
+        setCodeText(argsEl, argsPretty);
 
         const outText = activeRes ? (activeRes.output || '(empty output)') : 'Executing tool call...';
         el('outputMetaLabel').textContent = `${outText.split('\n').length} lines · ${outText.length.toLocaleString()} bytes`;
@@ -3703,7 +3753,7 @@
       if (state.activeTab === 'raw') {
         const rawStr = JSON.stringify(turn, null, 2);
         rawEl.dataset.rawText = rawStr;
-        rawEl.innerHTML = rawStr.length < 45000 ? highlightJsonHtml(rawStr) : escapeHtml(rawStr);
+        setCodeText(rawEl, rawStr);
       }
 
       const row = el(`turn-row-${state.activeTurnIndex}`);

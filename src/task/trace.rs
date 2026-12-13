@@ -1094,10 +1094,53 @@ mod tests {
             "escaping must be a single-pass map replacement"
         );
 
-        // Safe markdown subset for prompt/outcome drawers.
+        // Code surfaces (Arguments / Raw Log) render through the plain-text
+        // sink, never through an HTML highlighter: `textContent` serializes
+        // quotes and angle brackets as literal characters, so no `&#39;`-style
+        // entity can ever appear as visible text.
+        assert!(
+            TRACE_HTML.contains("function setCodeText"),
+            "plain-text code sink helper missing"
+        );
+        let args_idx = TRACE_HTML
+            .find("argsEl.dataset.rawText = argsPretty;")
+            .expect("args rawText assignment missing");
+        let args_window = &TRACE_HTML[args_idx..args_idx + 200];
+        assert!(
+            args_window.contains("setCodeText(argsEl, argsPretty)"),
+            "Arguments panel must render via the plain-text sink"
+        );
+        let raw_idx = TRACE_HTML
+            .find("rawEl.dataset.rawText = rawStr;")
+            .expect("raw rawText assignment missing");
+        let raw_window = &TRACE_HTML[raw_idx..raw_idx + 200];
+        assert!(
+            raw_window.contains("setCodeText(rawEl, rawStr)"),
+            "Raw Log panel must render via the plain-text sink"
+        );
+        assert!(
+            !TRACE_HTML.contains("highlightJsonHtml"),
+            "the HTML-emitting JSON highlighter must be gone (entity-leak root cause)"
+        );
+
+        // Safe markdown subset for prompt/outcome drawers — and the Outcome
+        // drawer must route through it too (raw `##` / `**` source text is a
+        // visual-QA defect).
         assert!(
             TRACE_HTML.contains("renderMarkdownSafe"),
             "markdown renderer missing"
+        );
+        let drawer_idx = TRACE_HTML
+            .find("function renderBriefDrawer")
+            .expect("renderBriefDrawer missing");
+        let drawer_window = &TRACE_HTML[drawer_idx..drawer_idx + 1400];
+        assert!(
+            drawer_window.contains("drawer.innerHTML = renderMarkdownSafe(text)"),
+            "both drawer modes must render through renderMarkdownSafe"
+        );
+        assert!(
+            !drawer_window.contains("drawer.textContent = text"),
+            "Outcome drawer must not dump raw markdown source text"
         );
 
         // Wrap/Expand controls on the Arguments and Raw Log panels.
@@ -1117,6 +1160,17 @@ mod tests {
         assert!(
             TRACE_HTML.contains("setFollowLive(false);\n          selectTurn(idx, 0);"),
             "manual timeline clicks must switch Follow off"
+        );
+
+        // A sidebar session click also disengages Follow so polling never
+        // snaps the user away from the historical session they picked.
+        let card_idx = TRACE_HTML
+            .find("card.addEventListener('click'")
+            .expect("task card click handler missing");
+        let card_window = &TRACE_HTML[card_idx..card_idx + 300];
+        assert!(
+            card_window.contains("setFollowLive(false);"),
+            "sidebar session clicks must switch Follow off before selecting"
         );
     }
 
