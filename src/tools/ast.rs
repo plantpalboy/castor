@@ -84,6 +84,61 @@ fn display_of(path: &Path, root: &Path) -> String {
         .to_string()
 }
 
+/// Content sniff that distinguishes C++ from C for `.h` headers, which the
+/// extension alone cannot decide. Returns `true` when the source carries
+/// C++-only tokens: C++ keywords (`class`, `template`, `namespace`,
+/// `constexpr`, `nullptr`, `override`, `noexcept`), scope qualification
+/// (`::`, `std::`, `using`), extern "C" blocks, or C++ standard-library
+/// includes (`<cstring>`, `<vector>`, `<string>`, `<memory>`, `<atomic>`,
+/// `<mutex>`, `<algorithm>`). One pass, no fallback retries.
+fn source_looks_like_cpp(source: &str) -> bool {
+    const CXX_KEYWORDS: &[&str] = &[
+        "class ",
+        "template<",
+        "template <",
+        "namespace ",
+        "::",
+        "constexpr",
+        "nullptr",
+        "using ",
+        "override",
+        "noexcept",
+        "extern \"C\"",
+    ];
+    const CXX_INCLUDES: &[&str] = &[
+        "#include <cstd",
+        "#include <vector",
+        "#include <string",
+        "#include <memory",
+        "#include <atomic",
+        "#include <mutex",
+        "#include <algorithm",
+    ];
+    if CXX_KEYWORDS.iter().any(|tok| source.contains(tok)) {
+        return true;
+    }
+    // Include tokens are line-anchored: whitespace between `#include` and the
+    // `<` is legal, and a `<vector` inside prose or a string literal must not
+    // flip a C header to C++. `<cstd` is a PREFIX (matching `<cstring>`,
+    // `<cstdint>`, `<cstdio>`, ...); the rest are exact header names.
+    source.lines().any(|line| {
+        let trimmed = line.trim_start();
+        let Some(after) = trimmed.strip_prefix("#include") else {
+            return false;
+        };
+        let Some(after) = after.trim_start().strip_prefix('<') else {
+            return false;
+        };
+        CXX_INCLUDES.iter().any(|inc| {
+            if *inc == "#include <cstd" {
+                after.starts_with("cstd")
+            } else {
+                after.starts_with(&inc["#include <".len()..])
+            }
+        })
+    })
+}
+
 /// Resolve a file path to its canonical `SupportLang` via
 /// `SupportLang::from_path` with comprehensive extension fallbacks covering
 /// all 27 bundled tree-sitter grammars (including `.htm`, `.yml`, `.bash`,
@@ -91,10 +146,25 @@ fn display_of(path: &Path, root: &Path) -> String {
 /// etc.). Returns `None` for unrecognized extensions (e.g. `.txt`, `.md`, or
 /// arbitrary non-code files).
 pub fn infer_lang_by_extension(path: &Path) -> Option<SupportLang> {
+    // A `.h` header is ambiguous between C and C++ at the extension level
+    // (`SupportLang::from_path` resolves it to C unconditionally): sniff the
+    // source content once and pick the grammar that matches. Falls back to C
+    // when the file is unreadable (not yet written) or carries no C++-only
+    // tokens.
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    if ext == "h" {
+        if let Ok(content) = fs::read_to_string(path) {
+            return Some(if source_looks_like_cpp(&content) {
+                SupportLang::Cpp
+            } else {
+                SupportLang::C
+            });
+        }
+        return Some(SupportLang::C);
+    }
     if let Some(lang) = SupportLang::from_path(path) {
         return Some(lang);
     }
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
         "rs" => Some(SupportLang::Rust),
         "py" | "pyi" => Some(SupportLang::Python),
@@ -102,7 +172,7 @@ pub fn infer_lang_by_extension(path: &Path) -> Option<SupportLang> {
         "ts" | "mts" | "cts" => Some(SupportLang::TypeScript),
         "tsx" => Some(SupportLang::Tsx),
         "go" => Some(SupportLang::Go),
-        "c" | "h" => Some(SupportLang::C),
+        "c" => Some(SupportLang::C),
         "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => Some(SupportLang::Cpp),
         "java" => Some(SupportLang::Java),
         "cs" => Some(SupportLang::CSharp),
@@ -916,6 +986,42 @@ pub fn count_syntax_errors(path: &Path, content: &str) -> Option<usize> {
     let mut errors = Vec::new();
     collect_syntax_errors(&doc.root(), &source, &mut errors, 256);
     Some(errors.len())
+}
+
+/// Count of ERROR/MISSING nodes of `content` that overlap the 1-based line
+/// window `[lo, hi]`. This is the span-scoped worsening metric: only syntax
+/// breakage inside the edited region counts, so parser quirks elsewhere in
+/// the file (macro bodies, embedded blocks, pre-existing breakage) can never
+/// veto an unrelated valid edit. Returns `None` when the file's language is
+/// unresolvable or the content has no grammar (empty/Markdown), in which
+/// case the caller must not gate on this metric.
+pub fn count_syntax_errors_in_span(
+    path: &Path,
+    content: &str,
+    lo: usize,
+    hi: usize,
+) -> Option<usize> {
+    if content.trim().is_empty() {
+        return None;
+    }
+    let lang = infer_lang_by_extension(path)?;
+    if lang == SupportLang::Markdown {
+        return None;
+    }
+    let source = if lang == SupportLang::Html {
+        html_validation_text(content)
+    } else {
+        content.to_string()
+    };
+    let doc = lang.ast_grep(&source);
+    let mut errors = Vec::new();
+    collect_syntax_errors(&doc.root(), &source, &mut errors, 256);
+    Some(
+        errors
+            .iter()
+            .filter(|e| e.line >= lo && e.line <= hi)
+            .count(),
+    )
 }
 
 fn walk_for_errors<'a>(
@@ -2093,6 +2199,131 @@ mod tests {
             summary.errors.iter().any(|e| e.contains("read failed")),
             "unreadable .ts file must be surfaced: {:?}",
             summary.errors
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- Slice 2B: `.h` C-vs-C++ detection and span-scoped error counting ----
+
+    #[test]
+    fn h_header_with_cpp_tokens_selects_cpp() {
+        let (root, _guard) = test_root("h_cpp");
+        let file = root.join("widget.h");
+        fs::write(
+            &file,
+            "#include <vector>\nnamespace app {\nclass Widget {\npublic:\n    virtual void draw() = 0;\n};\n}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            infer_lang_by_extension(&file),
+            Some(SupportLang::Cpp),
+            "C++ tokens in a .h must select the C++ grammar"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn h_header_with_only_c_tokens_selects_c() {
+        let (root, _guard) = test_root("h_c");
+        let file = root.join("native.h");
+        fs::write(
+            &file,
+            "#ifndef NATIVE_H\n#define NATIVE_H\nint add(int a, int b);\n#endif\n",
+        )
+        .unwrap();
+        assert_eq!(
+            infer_lang_by_extension(&file),
+            Some(SupportLang::C),
+            "a plain C header must stay on the C grammar"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn h_header_sniff_covers_each_cpp_token_class() {
+        // One representative source per token class from the spec; each must
+        // flip the .h to Cpp on its own.
+        let samples = [
+            "class Foo {};",
+            "template<typename T> struct S {};",
+            "template <class T> using A = T;",
+            "namespace n { int x; }",
+            "int f(); ::n::x = 1;",
+            "constexpr int N = 3;",
+            "int* p = nullptr;",
+            "using Int = int;",
+            "virtual void f() override;",
+            "void g() noexcept;",
+            "extern \"C\" void h();",
+            "#include <cstdint>",
+            "#include <vector>",
+            "#include <string>",
+            "#include <memory>",
+            "#include <atomic>",
+            "#include <mutex>",
+            "#include <algorithm>",
+        ];
+        let (root, _guard) = test_root("h_sniff");
+        for (i, sample) in samples.iter().enumerate() {
+            let file = root.join(format!("s{i}.h"));
+            fs::write(&file, format!("{sample}\n")).unwrap();
+            assert_eq!(
+                infer_lang_by_extension(&file),
+                Some(SupportLang::Cpp),
+                "token class {sample:?} must select Cpp"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn h_include_sniff_is_line_anchored() {
+        // `<vector` inside prose or a string literal must NOT flip the header
+        // to C++: only `#include <...>` lines count.
+        let (root, _guard) = test_root("h_anchor");
+        let file = root.join("prose.h");
+        fs::write(
+            &file,
+            "// see <vector> for details\nconst char* s = \"<algorithm>\";\nint f(void);\n",
+        )
+        .unwrap();
+        assert_eq!(
+            infer_lang_by_extension(&file),
+            Some(SupportLang::C),
+            "non-include occurrences of C++ includes must not flip the language"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn count_syntax_errors_in_span_is_scoped() {
+        let (root, _guard) = test_root("span_count");
+        let file = root.join("lib.rs");
+        // One clean function, one broken function several lines below.
+        let broken = "fn a() {\n    let x = 1;\n}\nfn b() {\n    let y = ;\n}\n";
+        fs::write(&file, broken).unwrap();
+
+        // Window around the CLEAN region: zero errors in-span.
+        assert_eq!(
+            crate::tools::ast::count_syntax_errors_in_span(&file, broken, 1, 3),
+            Some(0)
+        );
+        // Window around the BROKEN region: the error counts.
+        assert!(
+            crate::tools::ast::count_syntax_errors_in_span(&file, broken, 4, 6)
+                .unwrap_or(0)
+                > 0
+        );
+        // Whole-file window counts everything.
+        assert!(
+            crate::tools::ast::count_syntax_errors_in_span(&file, broken, 1, 10)
+                .unwrap_or(0)
+                > 0
         );
 
         let _ = fs::remove_dir_all(&root);

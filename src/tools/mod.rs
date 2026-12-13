@@ -89,9 +89,13 @@ impl CompositeExecutor {
         extensions: Option<ExtensionBridge>,
     ) -> Result<Self, fs::FsError> {
         let root = crate::platform::to_host_path(workspace_root.into());
-        let state_dir = crate::config::load().ok().map(|l| l.config.state_dir);
+        let loaded = crate::config::load().ok();
+        let state_dir = loaded.as_ref().map(|l| l.config.state_dir.clone());
+        let ast_gate_mode = loaded
+            .as_ref()
+            .map_or_default(|l| l.config.ast_gate_mode);
         let policy = sandbox::SandboxPolicy::for_workspace(&root, state_dir.as_deref());
-        let fs = FsExecutor::with_policy(policy);
+        let fs = FsExecutor::with_policy(policy).with_ast_gate_mode(ast_gate_mode);
         let searx_base =
             searxng_url.or_else(|| crate::tools::web::DEFAULT_SEARXNG.map(str::to_string));
         let web = WebClient::with_base_urls(searx_base, None);

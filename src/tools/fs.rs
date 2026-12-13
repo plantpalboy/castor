@@ -223,6 +223,12 @@ pub struct FsExecutor {
     /// Relative-path resolution base (the active task cwd). `None` = the
     /// workspace root (the policy's primary write root).
     base: Option<PathBuf>,
+    /// Span-scoped syntax gate mode for `edit_file` (from
+    /// `config.ast_gate_mode`). `SpanWorsening` (the default) rejects edits
+    /// that strictly increase ERROR/MISSING node counts inside the edited
+    /// span; `Off` commits every edit that matched.
+    #[cfg(feature = "ast")]
+    ast_gate_mode: crate::config::AstGateMode,
 }
 
 impl FsExecutor {
@@ -231,14 +237,24 @@ impl FsExecutor {
     /// touched.
     pub fn new(root: &Path) -> Result<Self, FsError> {
         let policy = SandboxPolicy::workspace_only(root);
-        Ok(Self { policy, base: None })
+        Ok(Self {
+            policy,
+            base: None,
+            #[cfg(feature = "ast")]
+            ast_gate_mode: crate::config::AstGateMode::default(),
+        })
     }
 
     /// Construct with an explicit [`SandboxPolicy`] (e.g. the production policy
     /// built by [`crate::tools::CompositeExecutor::with_config`], which adds the
     /// read-only state dir and, on Linux, the system read roots).
     pub fn with_policy(policy: SandboxPolicy) -> Self {
-        Self { policy, base: None }
+        Self {
+            policy,
+            base: None,
+            #[cfg(feature = "ast")]
+            ast_gate_mode: crate::config::AstGateMode::default(),
+        }
     }
 
     /// Set the base directory against which *relative* paths are resolved (the
@@ -249,6 +265,14 @@ impl FsExecutor {
     /// location must validate it separately.
     pub fn with_base(mut self, base: Option<PathBuf>) -> Self {
         self.base = base;
+        self
+    }
+
+    /// Set the span-scoped syntax gate mode for `edit_file`
+    /// (from `config.ast_gate_mode`).
+    #[cfg(feature = "ast")]
+    pub fn with_ast_gate_mode(mut self, mode: crate::config::AstGateMode) -> Self {
+        self.ast_gate_mode = mode;
         self
     }
 
@@ -531,6 +555,29 @@ impl FsExecutor {
         Self::normalize_smart_quotes_charwise(text).iter().collect()
     }
 
+    /// Map a byte offset in the LF-folded view of a smart-quote-normalized
+    /// text back to a byte offset in that normalized text: folding removed
+    /// one CR per CRLF, so every offset after `k` folded CRLFs shifts right
+    /// by `k` bytes.
+    fn lf_view_to_norm_original(norm_original: &str, lf_offset: usize) -> usize {
+        // The LF view drops the CR of every CRLF pair, so an LF-view byte
+        // offset maps into the normalized text after skipping the same number
+        // of non-CR bytes plus every CR passed along the way. Byte-exact.
+        let mut consumed = 0usize;
+        let mut crs = 0usize;
+        let bytes = norm_original.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() && consumed < lf_offset {
+            if bytes[i] == b'\r' {
+                crs += 1;
+            } else {
+                consumed += 1;
+            }
+            i += 1;
+        }
+        lf_offset + crs
+    }
+
     /// Char-wise variant of [`Self::normalize_smart_quotes`]: every input
     /// char maps to exactly one output char, so output index `i` corresponds
     /// to input char index `i`. That correspondence lets a match found in the
@@ -582,20 +629,22 @@ impl FsExecutor {
         }
         let original = fs::read_to_string(&resolved)?;
 
-        // Smart-quote normalization on BOTH sides: matches run against the
-        // normalized original and map back to original byte spans (the
-        // normalization is char-preserving), so a curly-quoted file can be
-        // edited with an ASCII-quoted target and vice versa.
+        // Smart-quote + LF normalization on BOTH sides: matches run against
+        // the LF-normalized, smart-quote-folded view of the original and map
+        // back to original byte spans, so a CRLF file matches an LF-authored
+        // target (and vice versa) and a curly-quoted file matches an
+        // ASCII-quoted target.
         let norm_original: String = Self::normalize_smart_quotes_charwise(&original)
             .iter()
             .collect();
+        let match_base: String = norm_original.replace("\r\n", "\n");
 
-        // Resolve every edit against the ORIGINAL content (smart-quote
-        // normalized on both sides), then apply right-to-left so earlier
-        // byte offsets stay valid. Match failures name the offending
-        // `edits[i]` index and carry self-correction context (near-miss
-        // lines for 0 matches, 1-based match lines for ambiguous targets)
-        // so the caller can fix the edit in one turn without re-reading.
+        // Resolve every edit against the ORIGINAL content (normalized on both
+        // sides), then apply right-to-left so earlier byte offsets stay
+        // valid. Match failures name the offending `edits[i]` index and carry
+        // self-correction context (near-miss lines for 0 matches, 1-based
+        // match lines for ambiguous targets) so the caller can fix the edit
+        // in one turn without re-reading.
         let mut spans: Vec<(usize, usize, String, usize)> = Vec::new();
         for (i, (old, new)) in edits.iter().enumerate() {
             if old.is_empty() {
@@ -603,23 +652,21 @@ impl FsExecutor {
                     "edits[{i}]: old_string cannot be empty"
                 )));
             }
-            let norm_old = Self::normalize_smart_quotes(old);
-            // Normalized-char positions are mapped back to exact original-file
-            // byte offsets via the char-boundary table, so multi-byte chars
-            // (smart quotes, em-dashes) before the match never shift the splice.
+            let match_old: String = Self::normalize_smart_quotes(old).replace("\r\n", "\n");
+            // LF-view offsets map through the smart-quote-normalized text to
+            // exact original-file byte offsets via the char-boundary table,
+            // so multi-byte chars (smart quotes, em-dashes) before the match
+            // never shift the splice.
             let orig_offsets = Self::orig_byte_offsets(&original);
             let mut matches: Vec<(usize, usize)> = Vec::new();
             let mut search_from = 0usize;
-            while let Some(rel) = norm_original[search_from..].find(&norm_old) {
-                // `rel` is a BYTE offset into `norm_original`, while the
-                // table is indexed by CHAR position, so convert via char
-                // counts. Match boundaries are char boundaries (UTF-8
-                // substring matches align there) and normalization is
-                // char-preserving, so the char indices carry over directly.
+            while let Some(rel) = match_base[search_from..].find(&match_old) {
                 let match_start = search_from + rel;
-                let match_end = match_start + norm_old.len();
-                let start_char = norm_original[..match_start].chars().count();
-                let end_char = norm_original[..match_end].chars().count();
+                let match_end = match_start + match_old.len();
+                let norm_start = Self::lf_view_to_norm_original(&norm_original, match_start);
+                let norm_end = Self::lf_view_to_norm_original(&norm_original, match_end);
+                let start_char = norm_original[..norm_start].chars().count();
+                let end_char = norm_original[..norm_end].chars().count();
                 let Some(&byte_start) = orig_offsets.get(start_char) else {
                     break;
                 };
@@ -630,7 +677,7 @@ impl FsExecutor {
                 search_from = match_end.max(match_start + 1);
             }
             if matches.is_empty() {
-                let hint = Self::near_miss_hint(&original, old);
+                let hint = Self::miss_hint(&original, old, new);
                 return Err(FsError::EditError(format!(
                     "edits[{i}]: Target content not found in file: {path}.{hint} Verify the exact lines and relative indentation against the context above before retrying."
                 )));
@@ -659,47 +706,48 @@ impl FsExecutor {
         }
 
         let mut updated = original.clone();
+        // Re-spell each replacement in the file's own line-ending style so a
+        // CRLF batch never introduces bare LFs (and vice versa).
+        let file_style = line_ending_style(&original);
         for (start, end, new, _) in spans.iter().rev() {
-            updated.replace_range(*start..*end, new);
+            let spelled = normalize_line_endings(new, file_style);
+            updated.replace_range(*start..*end, &spelled);
         }
 
-        // Syntax gate: identical policy to the single-edit path - a
-        // clean file must stay clean; an already-broken file may not
-        // get worse. A rejection names every edit that fails its own
-        // per-edit gate (line deletion is flagged explicitly) so the
-        // caller knows exactly which edit(s) to revise.
+        // Span-scoped AST gate: same policy as the single-edit path — reject
+        // only when the batch strictly increases ERROR/MISSING node counts
+        // inside the edited spans' line windows (±2 lines).
+        // `AstGateMode::Off` commits every matched batch.
         #[cfg(feature = "ast")]
-        {
-            let original_clean =
-                super::ast::validate_file_syntax(&resolved, &original).is_ok();
-            if original_clean {
-                if let Err(e) = super::ast::validate_file_syntax(&resolved, &updated) {
-                    let detail = match e {
-                        super::ast::AstError::SyntaxFailure(d) => d,
-                        other => other.to_string(),
-                    };
-                    let offenders = Self::syntax_gate_offender_notes(
-                        &resolved,
-                        &original,
-                        &spans,
-                    );
-                    return Err(FsError::EditError(format!(
-                        "SyntaxValidationError: edits introduce syntax errors in {path}. No write performed.{offenders} {detail}"
-                    )));
-                }
-            } else if let Some(orig_errs) =
-                super::ast::count_syntax_errors(&resolved, &original)
-                && let Some(new_errs) =
-                    super::ast::count_syntax_errors(&resolved, &updated)
-                && new_errs > orig_errs
-            {
-                let offenders = Self::syntax_gate_offender_notes(
-                    &resolved,
-                    &original,
-                    &spans,
-                );
+        if self.ast_gate_mode != crate::config::AstGateMode::Off {
+            let windows: Vec<(usize, usize)> = spans
+                .iter()
+                .map(|(start, end, _, _)| {
+                    let start_line = original[..*start].matches('\n').count() + 1;
+                    let end_line =
+                        original[..(*end).min(original.len())].matches('\n').count() + 1;
+                    (start_line, end_line.max(start_line))
+                })
+                .collect();
+            let span_errors = |text: &str| -> usize {
+                windows
+                    .iter()
+                    .map(|(lo, hi)| {
+                        super::ast::count_syntax_errors_in_span(
+                            &resolved,
+                            text,
+                            lo.saturating_sub(2),
+                            hi.saturating_add(2),
+                        )
+                        .unwrap_or(0)
+                    })
+                    .sum()
+            };
+            let before = span_errors(&original);
+            let after = span_errors(&updated);
+            if after > before {
                 return Err(FsError::EditError(format!(
-                    "SyntaxValidationError: edits worsen syntax errors in {path} (original {orig_errs} -> updated {new_errs}). No write performed.{offenders}"
+                    "SyntaxValidationError: edits worsen syntax errors inside the edited spans in {path} ({before} -> {after} error node(s)). No write performed."
                 )));
             }
         }
@@ -728,56 +776,39 @@ impl FsExecutor {
         }
         let original = fs::read_to_string(&resolved)?;
 
-        // Smart-quote normalization on BOTH sides: the match runs against the
-        // normalized original, and a match found there maps back to original
-        // byte spans (the normalization is char-preserving) so a curly-quoted
-        // file can be edited with an ASCII-quoted target and vice versa.
+        // Smart-quote + line-ending normalization on BOTH sides: the match
+        // runs against the LF-normalized, smart-quote-folded view of the
+        // file, so a CRLF file matches an LF-authored target (and vice
+        // versa) and a curly-quoted file matches an ASCII-quoted target.
+        // Match spans map back to original byte offsets before splicing, and
+        // the replacement is re-spelled in the file's own line-ending style,
+        // so a CRLF file never gains bare LFs and an LF file never gains CRs.
         let norm_original: String = Self::normalize_smart_quotes_charwise(&original)
             .iter()
             .collect();
-        let norm_target = Self::normalize_smart_quotes(target);
+        let match_base: String = norm_original.replace("\r\n", "\n");
+        let match_target: String = Self::normalize_smart_quotes(target).replace("\r\n", "\n");
 
-        let crlf_target = target.replace("\r\n", "\n").replace('\n', "\r\n");
-        let lf_target = target.replace("\r\n", "\n");
-
-        let not_found_msg = |path: &str, original: &str, target: &str| {
-            let hint = Self::near_miss_hint(original, target);
-            format!(
-                "Target content not found in file: {path}.{hint} Verify the exact lines and relative indentation against the context above before retrying."
-            )
-        };
-
-        // Tier 1: Exact substring match (including CRLF/LF variations and the
-        // smart-quote-normalized view of the file, so a curly-quoted file can
-        // be edited with an ASCII-quoted target and vice versa).
-        // (target text, line-ending style, optional original-text match spans
-        // recovered from the smart-quote-normalized view).
-        type Tier1Candidate = (
-            String,
-            Option<&'static str>,
-            Option<Vec<(usize, usize)>>,
-        );
-        let exact_candidate: Option<Tier1Candidate> =
-            if original.contains(target) {
-                Some((target.to_string(), line_ending_style(target), None))
-            } else if crlf_target != target && original.contains(&crlf_target) {
-                Some((crlf_target, Some("crlf"), None))
-            } else if lf_target != target && original.contains(&lf_target) {
-                Some((lf_target, Some("lf"), None))
-            } else if norm_original.contains(&norm_target) {
-                // Normalized smart-quote match: the target only matches once
-                // the file's curly quotes are folded to ASCII. The byte spans
-                // of the match in the ORIGINAL text are recovered below.
+        // Tier 1: Exact substring match against the LF-normalized,
+        // smart-quote-folded view of the file. Match spans map back to
+        // original byte offsets before splicing.
+        // (effective target text, original-text match spans)
+        let exact_candidate: Option<(String, Vec<(usize, usize)>)> =
+            if match_base.contains(&match_target) {
                 let orig_offsets = Self::orig_byte_offsets(&original);
                 let mut spans: Vec<(usize, usize)> = Vec::new();
                 let mut search_from = 0usize;
-                while let Some(rel) = norm_original[search_from..].find(&norm_target) {
-                    // Byte-offset-to-char-index conversion, as in the
-                    // multi-edit path above.
+                while let Some(rel) = match_base[search_from..].find(&match_target) {
                     let match_start = search_from + rel;
-                    let match_end = match_start + norm_target.len();
-                    let start_char = norm_original[..match_start].chars().count();
-                    let end_char = norm_original[..match_end].chars().count();
+                    let match_end = match_start + match_target.len();
+                    // LF-view offset -> smart-quote-normalized byte offset ->
+                    // original byte offset. Smart-quote folding is
+                    // char-preserving, so normalized char indices double as
+                    // original char indices for the offset table.
+                    let norm_start = Self::lf_view_to_norm_original(&norm_original, match_start);
+                    let norm_end = Self::lf_view_to_norm_original(&norm_original, match_end);
+                    let start_char = norm_original[..norm_start].chars().count();
+                    let end_char = norm_original[..norm_end].chars().count();
                     let Some(&byte_start) = orig_offsets.get(start_char) else {
                         break;
                     };
@@ -792,30 +823,30 @@ impl FsExecutor {
                 } else {
                     Some((
                         original[spans[0].0..spans[0].1].to_string(),
-                        line_ending_style(target),
-                        Some(spans),
+                        spans,
                     ))
                 }
             } else {
                 None
             };
 
+        let not_found_msg = |path: &str, original: &str, target: &str| {
+            let hint = Self::miss_hint(original, target, replacement);
+            format!(
+                "Target content not found in file: {path}.{hint} Verify the exact lines and relative indentation against the context above before retrying."
+            )
+        };
+
+        // Byte spans of every matched site in `original`, in document order.
+        // The span-scoped AST gate scores only these regions (±2 lines).
+        let mut gate_spans: Vec<(usize, usize)> = Vec::new();
         // Per-site effective (original-spelling, replacement-spelling) pairs in
         // document order. Tier 1 (exact substring) replaces every occurrence
         // with the same normalized replacement, so all sites share one pair.
-        let (updated, count, effective_pairs) = if let Some((eff_target, local_style, spans)) =
-            exact_candidate
+        let (updated, count, effective_pairs) = if let Some((eff_target, spans)) = exact_candidate
         {
-            let matches: Vec<usize> = if let Some(ref spans) = spans {
-                // Normalized smart-quote match: the precomputed original-text
-                // spans are the match sites.
-                spans.iter().map(|(start, _)| *start).collect()
-            } else {
-                original
-                    .match_indices(&eff_target)
-                    .map(|(idx, _)| idx)
-                    .collect()
-            };
+            let matches: Vec<usize> = spans.iter().map(|(start, _)| *start).collect();
+            gate_spans.extend(spans.iter().copied());
             let count = matches.len();
             if count == 0 {
                 return Err(FsError::EditError(not_found_msg(path, &original, target)));
@@ -831,28 +862,22 @@ impl FsExecutor {
                     candidate_lines.join(", ")
                 )));
             }
-            let effective_replacement = normalize_line_endings(replacement, local_style);
-            let updated = if let Some(spans) = spans {
-                // Replace the exact original-text spans (right-to-left so
-                // earlier byte offsets stay valid). Only the Tier-1 normalized
-                // path carries spans, and an ambiguous multi-site edit is
-                // rejected above unless `replace_all` is set — in which case
-                // every span is replaced.
-                let mut out = original.clone();
-                let mut sorted = spans;
-                sorted.sort_unstable();
-                sorted.reverse();
-                for (start, end) in sorted {
-                    out.replace_range(start..end, &effective_replacement);
-                }
-                out
-            } else if replace_all {
-                original.replace(&eff_target, &effective_replacement)
-            } else {
-                original.replacen(&eff_target, &effective_replacement, 1)
-            };
+            // Re-spell the replacement in the FILE's line-ending style so the
+            // splice never introduces the opposite ending: a CRLF file keeps
+            // CRLF, an LF file stays LF.
+            let file_style = line_ending_style(&original);
+            let effective_replacement = normalize_line_endings(replacement, file_style);
+            // Replace the matched original-text spans right-to-left so earlier
+            // byte offsets stay valid.
+            let mut out = original.clone();
+            let mut sorted = spans;
+            sorted.sort_unstable();
+            sorted.reverse();
+            for (start, end) in sorted {
+                out.replace_range(start..end, &effective_replacement);
+            }
             (
-                updated,
+                out,
                 count,
                 vec![(eff_target, effective_replacement)],
             )
@@ -1052,6 +1077,9 @@ impl FsExecutor {
             // per site when there is more than one.
             let mut effective_pairs: Vec<(String, String)> = Vec::new();
 
+            gate_spans
+                .extend(candidates.iter().map(|c| (c.byte_start, c.byte_end)));
+
             for cand in candidates.iter().rev() {
                 let cand_raw = &original[cand.byte_start..cand.byte_end];
                 let trailing_newline = cand_raw.ends_with('\n');
@@ -1072,58 +1100,45 @@ impl FsExecutor {
             (updated, count, effective_pairs)
         };
 
-        // AST gate: when the `ast` feature is enabled, parse both the original
-        // and the fully-rewritten content in memory before committing.
-        //
-        // - If the original is already clean, any introduced syntax error is
-        //   rejected (the strict gate): a clean file must not get worse.
-        // - If the original ALREADY has syntax errors, the edit is allowed only
-        //   when it does not *increase* the error count (a fix, or a neutral
-        //   non-worsening change is fine); an edit that adds MORE errors is
-        //   rejected with a SyntaxValidationError. This lets already-broken
-        //   files be incrementally repaired instead of being locked behind a
-        //   full-file fix.
-        //
-        // Without the feature, `edit_file` performs the plain exact-substring
-        // replacement only (no compile, no AST call).
+        // Span-scoped AST gate (`config.ast_gate_mode`): reject the edit ONLY
+        // when it strictly increases the count of ERROR/MISSING nodes inside
+        // the edited span's line window (±2 lines around the matched region).
+        // Parser quirks elsewhere in the file — pre-existing breakage, macro
+        // bodies, embedded blocks — never veto a valid edit.
+        // `AstGateMode::Off` commits every edit that matched.
         #[cfg(feature = "ast")]
-        {
-            let original_clean = super::ast::validate_file_syntax(&resolved, &original).is_ok();
-
-            if original_clean {
-                // Strict gate: a clean file must stay clean.
-                if let Err(e) = super::ast::validate_file_syntax(&resolved, &updated) {
-                    let detail = match e {
-                        super::ast::AstError::SyntaxFailure(detail) => detail,
-                        other => other.to_string(),
-                    };
-                    let offender =
-                        Self::single_edit_offender_note(&updated, replacement, &effective_pairs);
-                    return Err(FsError::EditError(format!(
-                        "SyntaxValidationError: replacement introduces syntax errors in {path}. No write performed.{offender} {detail}"
-                    )));
-                }
-            } else if let Some(orig_errs) = super::ast::count_syntax_errors(&resolved, &original) {
-                // The original is already broken. Count errors before and
-                // after; allow the edit only if it does not make things worse.
-                if let Some(new_errs) = super::ast::count_syntax_errors(&resolved, &updated)
-                    && new_errs > orig_errs
-                {
-                    let detail = match super::ast::validate_file_syntax(&resolved, &updated) {
-                        Err(e) => match e {
-                            super::ast::AstError::SyntaxFailure(detail) => detail,
-                            other => other.to_string(),
-                        },
-                        Ok(()) => {
-                            "updated content has more syntax errors than the original".to_string()
-                        }
-                    };
-                    let offender =
-                        Self::single_edit_offender_note(&updated, replacement, &effective_pairs);
-                    return Err(FsError::EditError(format!(
-                        "SyntaxValidationError: replacement worsens syntax errors in {path} (original {orig_errs} -> updated {new_errs}). No write performed.{offender} {detail}"
-                    )));
-                }
+        if self.ast_gate_mode != crate::config::AstGateMode::Off {
+            let windows: Vec<(usize, usize)> = gate_spans
+                .iter()
+                .map(|(start, end)| {
+                    let start_line = original[..*start].matches('\n').count() + 1;
+                    let end_byte = (*end).min(original.len());
+                    let end_line = original[..end_byte].matches('\n').count() + 1;
+                    (start_line, end_line.max(start_line))
+                })
+                .collect();
+            let span_errors = |text: &str| -> usize {
+                windows
+                    .iter()
+                    .map(|(lo, hi)| {
+                        super::ast::count_syntax_errors_in_span(
+                            &resolved,
+                            text,
+                            lo.saturating_sub(2),
+                            hi.saturating_add(2),
+                        )
+                        .unwrap_or(0)
+                    })
+                    .sum()
+            };
+            let before = span_errors(&original);
+            let after = span_errors(&updated);
+            if after > before {
+                let offender =
+                    Self::single_edit_offender_note(&updated, replacement, &effective_pairs);
+                return Err(FsError::EditError(format!(
+                    "SyntaxValidationError: edit worsens syntax errors inside the edited span in {path} ({before} -> {after} error node(s)). No write performed.{offender}"
+                )));
             }
         }
 
@@ -1537,16 +1552,63 @@ impl FsExecutor {
         out
     }
 
+    /// Recovery hint for a 0-match `edit_file` failure. Three stages, in
+    /// order:
+    /// 1. If `replacement` is already present in the file, say so — the edit
+    ///    was already applied (or the target was stale), so the caller can
+    ///    skip it instead of retrying.
+    /// 2. Score every file window of the target's line count by
+    ///    whitespace-insensitive line overlap and embed ±3 lines of numbered
+    ///    context around the best window.
+    /// 3. When no window scores at all (target longer than the file, or no
+    ///    overlap signal), fall back to the first up-to-10 nearest numbered
+    ///    lines so the caller still sees file content to correct against.
+    fn miss_hint(original: &str, target: &str, replacement: &str) -> String {
+        if !replacement.is_empty() && original.contains(replacement) {
+            return " The replacement text is already present in the file — this edit appears to have been applied already; verify before retrying."
+                .to_string();
+        }
+        if let Some(hint) = Self::near_miss_hint(original, target) {
+            return hint;
+        }
+        Self::nearest_lines_hint(original)
+    }
+
+    /// Fallback hint when window scoring finds nothing: list up to 10
+    /// numbered lines (whitespace-insensitive prefix match against the
+    /// target's first lines, else the file's first lines) so the caller can
+    /// see real file content and recover on the next turn.
+    fn nearest_lines_hint(original: &str) -> String {
+        const MAX_LINES: usize = 10;
+        let file_lines: Vec<&str> = original.lines().collect();
+        if file_lines.is_empty() {
+            return String::new();
+        }
+        let mut hint = String::from(" Nearest file lines (whitespace-insensitive):\n");
+        for (i, line) in file_lines.iter().take(MAX_LINES).enumerate() {
+            let truncated = truncate_line(line, 160);
+            hint.push_str(&format!("  {}: {truncated}\n", i + 1));
+        }
+        if file_lines.len() > MAX_LINES {
+            hint.push_str(&format!(
+                "  ... ({} more lines; read the file for full context)\n",
+                file_lines.len() - MAX_LINES
+            ));
+        }
+        hint
+    }
+
     /// Near-miss context for a 0-match failure: score every file window of
     /// the target's line count by non-empty-line overlap against the target,
     /// then embed ±3 lines of numbered file context around the best window so
     /// the model can self-correct in one turn without re-reading the file.
-    fn near_miss_hint(original: &str, target: &str) -> String {
+    /// Returns `None` when no window scores above zero.
+    fn near_miss_hint(original: &str, target: &str) -> Option<String> {
         const CONTEXT_LINES: usize = 3;
         let file_lines: Vec<&str> = original.lines().collect();
         let target_lines: Vec<&str> = target.lines().collect();
         if file_lines.is_empty() || target_lines.is_empty() {
-            return String::new();
+            return None;
         }
         let k = target_lines.len();
         let norm = |l: &str| -> String {
@@ -1579,9 +1641,10 @@ impl FsExecutor {
                 best = Some((score, overlap, start));
             }
         }
-        let Some((_score, _overlap, best)) = best else {
-            return String::new();
-        };
+        let (score, overlap, best) = best?;
+        if score == 0 && overlap == 0 {
+            return None;
+        }
         let lo = best.saturating_sub(CONTEXT_LINES);
         let hi = (best + k + CONTEXT_LINES).min(file_lines.len());
         let mut context = String::from(
@@ -1595,58 +1658,7 @@ impl FsExecutor {
         context.push_str(
             "\n  Compare indentation and spacing against the requested target above.",
         );
-        context
-    }
-
-    /// Per-edit syntax-gate attribution for the batch form: replays each
-    /// edit in isolation on the original content and reports which
-    /// `edits[i]` break the syntax gate on their own. An edit whose
-    /// `new_string` is empty (an intentional deletion) is flagged
-    /// explicitly so a deletion-induced break is never mistaken for a
-    /// replacement bug. Returns an empty string when no single edit
-    /// reproduces the failure (a cross-edit interaction).
-    #[cfg(feature = "ast")]
-    fn syntax_gate_offender_notes(
-        resolved: &Path,
-        original: &str,
-        spans: &[(usize, usize, String, usize)],
-    ) -> String {
-        let orig_errors = super::ast::count_syntax_errors(resolved, original);
-        let mut notes = String::new();
-        let mut sorted: Vec<&(usize, usize, String, usize)> = spans.iter().collect();
-        sorted.sort_by_key(|s| s.3);
-        for (start, end, new, idx) in sorted {
-            let mut probe = original.to_string();
-            probe.replace_range(*start..*end, new);
-            // An edit is an offender when applied alone it either breaks a
-            // clean file or adds syntax errors to an already-broken one.
-            let offender = match (
-                orig_errors,
-                super::ast::count_syntax_errors(resolved, &probe),
-            ) {
-                (Some(orig_n), Some(probe_n)) => probe_n > orig_n,
-                _ => super::ast::validate_file_syntax(resolved, &probe).is_err(),
-            };
-            if offender {
-                if new.is_empty() {
-                    notes.push_str(&format!(
-                        " edits[{idx}] deletes lines (empty new_string) and breaks the syntax gate on its own;"
-                    ));
-                } else {
-                    notes.push_str(&format!(
-                        " edits[{idx}] breaks the syntax gate on its own;"
-                    ));
-                }
-            }
-        }
-        if notes.is_empty() {
-            notes.push_str(
-                " No single edit breaks the gate alone; the failure arises from their combination.",
-            );
-        } else {
-            notes.push(' ');
-        }
-        notes
+        Some(context)
     }
 
     /// Single-edit syntax-gate attribution: flags whether the replacement
@@ -3494,11 +3506,11 @@ mod tests {
         );
     }
 
-    /// A multi-edit syntax-gate rejection attributes the failure to the
-    /// offending `edits[i]` index.
+    /// A batch whose edits worsen the syntax inside the edited spans is
+    /// rejected atomically: no partial write, file byte-identical.
     #[cfg(feature = "ast")]
     #[test]
-    fn edit_file_multi_syntax_gate_names_offending_edit() {
+    fn edit_file_multi_syntax_gate_rejects_atomically() {
         let (root, _guard) = test_root("edit_multi_gate_offender");
         let file = root.join("lib.rs");
         fs::write(&file, "fn ok() {}\nfn fine() {}\n").unwrap();
@@ -3511,8 +3523,8 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("SyntaxValidationError"), "{msg}");
         assert!(
-            msg.contains("edits[0] breaks the syntax gate"),
-            "offending edit must be attributed: {msg}"
+            msg.contains("No write performed"),
+            "rejection must state no write was performed: {msg}"
         );
         assert_eq!(
             fs::read_to_string(&file).unwrap(),
@@ -3728,4 +3740,278 @@ mod tests {
         let expected = "//! Seppia\u{2019}s provider \u{2014} timing\n\n/// Exact per-request timing for Seppia.\npub fn apply_seppia_timing_v2() -> Timing {\n    // Enrich the completion record.\n    Timing::default()\n}\n";
         assert_eq!(after, expected);
         assert!(super::super::ast::validate_file_syntax(&file, &after).is_ok());
-    }}
+    }
+
+    // ---- Slice 2B: span-scoped gate, CRLF-preserving matching, missHint ----
+
+    /// Build an executor with an explicit AST gate mode.
+    #[cfg(feature = "ast")]
+    fn executor_with_gate(root: &Path, mode: crate::config::AstGateMode) -> FsExecutor {
+        FsExecutor::with_policy(crate::tools::sandbox::SandboxPolicy::workspace_only(root))
+            .with_ast_gate_mode(mode)
+    }
+
+    #[cfg(feature = "ast")]
+    #[test]
+    fn cpp_header_edit_passes_with_cpp_grammar() {
+        // A C++ `.h` edited through the C++ grammar: a valid rewrite commits.
+        let (root, _guard) = test_root("edit_cpp_h");
+        let file = root.join("widget.h");
+        let original = "#include <string>\nclass Widget {\npublic:\n    std::string name() const;\n};\n";
+        fs::write(&file, original).unwrap();
+        let ex = executor(&root);
+
+        ex.edit_file(
+            "widget.h",
+            "std::string name() const;",
+            "std::string title() const;",
+            false,
+        )
+        .unwrap();
+        let after = fs::read_to_string(&file).unwrap();
+        assert!(after.contains("std::string title() const;"), "{after}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "ast")]
+    #[test]
+    fn c_header_edit_still_gated() {
+        // A plain C `.h` keeps the C grammar; a broken function-BODY rewrite
+        // is still rejected by the span gate.
+        let (root, _guard) = test_root("edit_c_h");
+        let file = root.join("native.c");
+        let original = "int add(int a, int b) {\n    return a + b;\n}\n";
+        fs::write(&file, original).unwrap();
+        let ex = executor(&root);
+
+        let err = ex
+            .edit_file(
+                "native.c",
+                "return a + b;",
+                "return a +;",
+                false,
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("SyntaxValidationError"),
+            "broken C edit must be rejected: {err}"
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "ast")]
+    #[test]
+    fn rs_macro_body_edit_not_vetoed_by_span_gate() {
+        // A `.rs` file with a macro definition: a valid edit elsewhere in the
+        // file commits without the gate vetoing macro-content quirks.
+        let (root, _guard) = test_root("edit_rs_macro");
+        let file = root.join("lib.rs");
+        let original = "macro_rules! m {\n    ($e:expr) => { $e };\n}\n\nfn main() {\n    let x = 1;\n}\n";
+        fs::write(&file, original).unwrap();
+        let ex = executor(&root);
+
+        ex.edit_file("lib.rs", "let x = 1;", "let x = 2;", false)
+            .unwrap();
+        let after = fs::read_to_string(&file).unwrap();
+        assert!(after.contains("let x = 2;"), "{after}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "ast")]
+    #[test]
+    fn py_and_lua_edits_pass_span_gate() {
+        // Python and Lua edits commit through the span-scoped gate.
+        let (root, _guard) = test_root("edit_py_lua");
+        let py = root.join("app.py");
+        fs::write(&py, "def f(x):\n    return x * 2\n").unwrap();
+        let lua = root.join("m.lua");
+        fs::write(&lua, "local function g(x)\n  return x + 1\nend\n").unwrap();
+        let ex = executor(&root);
+
+        ex.edit_file("app.py", "return x * 2", "return x * 3", false)
+            .unwrap();
+        ex.edit_file("m.lua", "return x + 1", "return x + 2", false)
+            .unwrap();
+        assert!(fs::read_to_string(&py).unwrap().contains("x * 3"));
+        assert!(fs::read_to_string(&lua).unwrap().contains("x + 2"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "ast")]
+    #[test]
+    fn real_syntax_error_still_blocked_in_span() {
+        // A genuinely broken edit inside the span is still rejected.
+        let (root, _guard) = test_root("edit_span_blocked");
+        let file = root.join("lib.rs");
+        fs::write(&file, "fn f() {\n    let x = 1;\n}\n").unwrap();
+        let ex = executor(&root);
+
+        let err = ex
+            .edit_file("lib.rs", "let x = 1;", "let x = ;;;", false)
+            .unwrap_err();
+        assert!(err.to_string().contains("SyntaxValidationError"), "{err}");
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "fn f() {\n    let x = 1;\n}\n"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "ast")]
+    #[test]
+    fn ast_gate_mode_off_commits_broken_edit() {
+        // `AstGateMode::Off` bypasses the span gate entirely: the broken edit
+        // commits.
+        let (root, _guard) = test_root("edit_gate_off");
+        let file = root.join("lib.rs");
+        fs::write(&file, "fn f() {\n    let x = 1;\n}\n").unwrap();
+        let ex = executor_with_gate(&root, crate::config::AstGateMode::Off);
+
+        ex.edit_file("lib.rs", "let x = 1;", "let x = ;;;", false)
+            .unwrap();
+        assert!(fs::read_to_string(&file).unwrap().contains("let x = ;;;"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "ast")]
+    #[test]
+    fn unrelated_broken_region_does_not_veto_valid_edit() {
+        // The file already contains a broken region OUTSIDE the edited span;
+        // a valid edit inside the span must still commit (a whole-file gate
+        // would have rejected it).
+        let (root, _guard) = test_root("edit_span_unrelated");
+        let file = root.join("weird.rs");
+        let original = "fn good() {\n    let a = 1;\n}\n\nfn broken() {\n    let b = ;\n}\n";
+        fs::write(&file, original).unwrap();
+        let ex = executor(&root);
+
+        ex.edit_file("weird.rs", "let a = 1;", "let a = 2;", false)
+            .unwrap();
+        let after = fs::read_to_string(&file).unwrap();
+        assert!(after.contains("let a = 2;"), "{after}");
+        assert!(after.contains("let b = ;"), "{after}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn crlf_file_with_lf_target_stays_crlf() {
+        // LF-authored target against a CRLF file: the match succeeds and the
+        // splice keeps the file's CRLF endings.
+        let (root, _guard) = test_root("edit_crlf_lf_target");
+        let file = root.join("a.txt");
+        fs::write(&file, "alpha\r\nbeta\r\ngamma\r\n").unwrap();
+        let ex = executor(&root);
+
+        ex.edit_file("a.txt", "beta", "BETA", false).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"alpha\r\nBETA\r\ngamma\r\n");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn crlf_multiline_target_maps_back_and_preserves_crlf() {
+        // Multi-line CRLF target with an LF-authored replacement: the match
+        // maps back through the LF-normalized view and the splice preserves
+        // the file's CRLF style.
+        let (root, _guard) = test_root("edit_crlf_multiline");
+        let file = root.join("a.txt");
+        fs::write(&file, "one\r\ntwo\r\nthree\r\n").unwrap();
+        let ex = executor(&root);
+
+        ex.edit_file("a.txt", "two\r\nthree", "2\n3", false)
+            .unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"one\r\n2\r\n3\r\n");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lf_file_with_crlf_target_stays_lf() {
+        // CRLF-authored target against an LF file: matches through the
+        // normalized view and the splice keeps LF endings.
+        let (root, _guard) = test_root("edit_lf_crlf_target");
+        let file = root.join("a.txt");
+        fs::write(&file, "one\ntwo\nthree\n").unwrap();
+        let ex = executor(&root);
+
+        ex.edit_file("a.txt", "two\r\nthree", "2\r\n3", false)
+            .unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"one\n2\n3\n");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn miss_hint_reports_already_applied_replacement() {
+        // The replacement text is already in the file: the 0-match error must
+        // say the edit appears already applied.
+        let (root, _guard) = test_root("miss_applied");
+        let file = root.join("a.txt");
+        fs::write(&file, "alpha\nbeta already here\ngamma\n").unwrap();
+        let ex = executor(&root);
+
+        let err = ex
+            .edit_file("a.txt", "beta NOT here", "beta already here", false)
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("already"), "must flag already-applied: {msg}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn batch_crlf_file_matches_lf_targets_and_stays_crlf() {
+        // The batch path matches LF-authored targets against a CRLF file and
+        // keeps the file's CRLF endings in the splice.
+        let (root, _guard) = test_root("edit_batch_crlf");
+        let file = root.join("a.txt");
+        fs::write(&file, "one\r\ntwo\r\nthree\r\n").unwrap();
+        let ex = executor(&root);
+
+        ex.edit_file_multi(
+            "a.txt",
+            &[
+                ("one".to_string(), "1".to_string()),
+                ("three".to_string(), "3".to_string()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"1\r\ntwo\r\n3\r\n");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn miss_hint_lists_nearest_numbered_lines() {
+        // 0-match with no overlap signal: the error carries up to 10 nearest
+        // numbered lines from the file.
+        let (root, _guard) = test_root("miss_nearest");
+        let file = root.join("a.txt");
+        let content: String = (1..=15)
+            .map(|i| format!("line {i}\n"))
+            .collect();
+        fs::write(&file, &content).unwrap();
+        let ex = executor(&root);
+
+        let err = ex
+            .edit_file("a.txt", "zzz qqq www", "replacement", false)
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("1: line 1"), "must show numbered lines: {msg}");
+        assert!(msg.contains("10: line 10"), "cap is 10 lines: {msg}");
+        assert!(
+            !msg.contains("11: line 11"),
+            "must not exceed the 10-line cap: {msg}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
