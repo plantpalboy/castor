@@ -1,11 +1,12 @@
 //! Configuration loading and management.
 //!
-//! Precedence (highest first): environment variables (`CASTOR_*`) >
-//! `<state_dir>/config.json` (flat top-level keys) > built-in defaults.
+//! Precedence (highest first): environment variables (`CASTOR_*`),
+//! `<state_dir>/config.json` (user), `<state_dir>/auto_config.json`
+//! (Castor-realized), then built-in defaults. Both files use flat
+//! top-level keys; unknown keys in either are rejected fail-fast.
 //!
-//! The state dir is `$CASTOR_STATE_DIR` or `~/.castor`. There are no aliases,
-//! no profiles, and no migration: one key per setting, and unknown keys in
-//! `config.json` are rejected fail-fast.
+//! The state dir is `$CASTOR_STATE_DIR` or `~/.castor`. There are no
+//! aliases, no profiles, and no migration: one key per setting.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -19,10 +20,12 @@ const DEFAULT_BASE_URL: &str = "http://127.0.0.1:18020/v1";
 const DEFAULT_MAX_CONCURRENT_TASKS: u32 = 1;
 
 /// Where a field's effective value came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Source {
     Env,
     File,
+    Auto,
     Default,
 }
 
@@ -31,7 +34,29 @@ impl Source {
         match self {
             Source::Env => "env",
             Source::File => "file",
+            Source::Auto => "auto",
             Source::Default => "default",
+        }
+    }
+}
+
+/// How the AST gate scores a proposed `edit_file` span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AstGateMode {
+    /// Reject edits that widen the matched span (default).
+    #[default]
+    SpanWorsening,
+    /// Never score spans; every edit passes the gate.
+    Off,
+}
+
+impl AstGateMode {
+    /// The canonical on-disk / display spelling of this mode.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AstGateMode::SpanWorsening => "span_worsening",
+            AstGateMode::Off => "off",
         }
     }
 }
@@ -141,6 +166,41 @@ pub struct Config {
     /// Turn-1 prefix (KV prefix caching). Default `true`.
     /// Env: `CASTOR_WORKSPACE_SKELETON` (`0` / `false` to disable).
     pub workspace_skeleton_prefix: bool,
+    /// DGI admit-decision cache capacity (entry count). Env:
+    /// `CASTOR_DGI_ADMISE_CACHE_SIZE`.
+    pub dgi_admit_cache_size: usize,
+    /// Wall-clock ceiling (milliseconds) for one foreground `bash` tool call.
+    /// Env: `CASTOR_BASH_TIMEOUT_MS`.
+    pub bash_timeout_ms: u64,
+    /// When `true`, a foreground `bash` call that hits
+    /// [`Self::bash_timeout_ms`] is promoted to a background task instead of
+    /// failing. Env: `CASTOR_BASH_BG_PROMOTE_ON_TIMEOUT`.
+    pub bash_bg_promote_on_timeout: bool,
+    /// How many completion nudges a background `bash` task may still need
+    /// before the runner force-terminates it. Env:
+    /// `CASTOR_BASH_BG_FINISH_NUDGES`.
+    pub bash_bg_finish_nudges: u8,
+    /// Span-worsening gate for `edit_file` proposals. Env:
+    /// `CASTOR_AST_GATE_MODE`.
+    pub ast_gate_mode: AstGateMode,
+    /// Master switch for the code-property-graph retrieval cache. Env:
+    /// `CASTOR_CPG_CACHE_ENABLED`.
+    pub cpg_cache_enabled: bool,
+    /// Tokens ahead of the resume watermark precomputed for compaction. Env:
+    /// `CASTOR_COMPACTION_PRECOMPUTE_LEAD_TOKENS`.
+    pub compaction_precompute_lead_tokens: u32,
+    /// Share of the compaction budget spent on the retained session tail. Env:
+    /// `CASTOR_COMPACTION_TAIL_SHARE`.
+    pub compaction_tail_share: f32,
+    /// Wall-clock ceiling (seconds) for one web-search provider call. Env:
+    /// `CASTOR_WEB_SEARCH_TIMEOUT_SECS`.
+    pub web_search_timeout_secs: u64,
+    /// Sessions older than this many days are archived out of the live
+    /// session dir. Env: `CASTOR_SESSION_ARCHIVE_AFTER_DAYS`.
+    pub session_archive_after_days: u32,
+    /// zstd compression level applied to archived session files. Env:
+    /// `CASTOR_SESSION_COMPRESSION_LEVEL`.
+    pub session_compression_level: i32,
     /// Extra top-level keys merged into every chat-completion request body
     /// (never clobbering core `model` / `messages` / `stream`). Lets exotic
     /// OpenAI-compatible server knobs work declaratively from `config.json`
@@ -237,8 +297,64 @@ pub struct Sources {
     pub max_turn_reasoning_tokens: Source,
     pub tool_spill_bytes: Source,
     pub workspace_skeleton_prefix: Source,
+    pub dgi_admit_cache_size: Source,
+    pub bash_timeout_ms: Source,
+    pub bash_bg_promote_on_timeout: Source,
+    pub bash_bg_finish_nudges: Source,
+    pub ast_gate_mode: Source,
+    pub cpg_cache_enabled: Source,
+    pub compaction_precompute_lead_tokens: Source,
+    pub compaction_tail_share: Source,
+    pub web_search_timeout_secs: Source,
+    pub session_archive_after_days: Source,
+    pub session_compression_level: Source,
     pub extra_body: Source,
     pub state_dir: Source,
+}
+
+impl Sources {
+    /// The provenance of one `config.json` key by name.
+    pub fn of(&self, key: &str) -> Source {
+        match key {
+            "model" => self.model,
+            "base_url" => self.base_url,
+            "api_key" => self.api_key,
+            "launch_command" => self.launch_command,
+            "stop_command" => self.stop_command,
+            "max_context" => self.max_context,
+            "max_concurrent_tasks" => self.max_concurrent_tasks,
+            "tool_prefix" => self.tool_prefix,
+            "searxng_url" => self.searxng_url,
+            "brave_api_key" => self.brave_api_key,
+            "boot_timeout_secs" => self.boot_timeout_secs,
+            "dgi_enabled" => self.dgi_enabled,
+            "dgi_reject_margin" => self.dgi_reject_margin,
+            "dgi_bypass_warm_session" => self.dgi_bypass_warm_session,
+            "dgi_reasoning_effort" => self.dgi_reasoning_effort,
+            "dgi_timeout_secs" => self.dgi_timeout_secs,
+            "dgi_fail_open" => self.dgi_fail_open,
+            "dgi_admit_cache_size" => self.dgi_admit_cache_size,
+            "reasoning_open_tag" => self.reasoning_open_tag,
+            "reasoning_close_tag" => self.reasoning_close_tag,
+            "turn_timeout_secs" => self.turn_timeout_secs,
+            "max_turn_reasoning_tokens" => self.max_turn_reasoning_tokens,
+            "tool_spill_bytes" => self.tool_spill_bytes,
+            "workspace_skeleton_prefix" => self.workspace_skeleton_prefix,
+            "bash_timeout_ms" => self.bash_timeout_ms,
+            "bash_bg_promote_on_timeout" => self.bash_bg_promote_on_timeout,
+            "bash_bg_finish_nudges" => self.bash_bg_finish_nudges,
+            "ast_gate_mode" => self.ast_gate_mode,
+            "cpg_cache_enabled" => self.cpg_cache_enabled,
+            "compaction_precompute_lead_tokens" => self.compaction_precompute_lead_tokens,
+            "compaction_tail_share" => self.compaction_tail_share,
+            "web_search_timeout_secs" => self.web_search_timeout_secs,
+            "session_archive_after_days" => self.session_archive_after_days,
+            "session_compression_level" => self.session_compression_level,
+            "extra_body" => self.extra_body,
+            "state_dir" => self.state_dir,
+            _ => Source::Default,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -264,7 +380,9 @@ pub enum ConfigError {
 }
 
 /// On-disk config file. Every field optional so partial files merge over
-/// defaults; unknown keys are rejected (no aliases, no migration).
+/// defaults; unknown keys are rejected (no aliases, no migration). The same
+/// schema backs both `<state_dir>/config.json` (user) and
+/// `<state_dir>/auto_config.json` (Castor-realized).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
@@ -292,7 +410,24 @@ struct FileConfig {
     dgi_reasoning_effort: Option<String>,
     dgi_timeout_secs: Option<u64>,
     dgi_fail_open: Option<bool>,
+    reasoning_open_tag: Option<String>,
+    reasoning_close_tag: Option<String>,
     extra_body: Option<serde_json::Map<String, serde_json::Value>>,
+    turn_timeout_secs: Option<u64>,
+    max_turn_reasoning_tokens: Option<u32>,
+    tool_spill_bytes: Option<usize>,
+    workspace_skeleton_prefix: Option<bool>,
+    dgi_admit_cache_size: Option<usize>,
+    bash_timeout_ms: Option<u64>,
+    bash_bg_promote_on_timeout: Option<bool>,
+    bash_bg_finish_nudges: Option<u8>,
+    ast_gate_mode: Option<AstGateMode>,
+    cpg_cache_enabled: Option<bool>,
+    compaction_precompute_lead_tokens: Option<u32>,
+    compaction_tail_share: Option<f32>,
+    web_search_timeout_secs: Option<u64>,
+    session_archive_after_days: Option<u32>,
+    session_compression_level: Option<i32>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -303,13 +438,15 @@ pub struct PartialPorts {
 }
 
 /// Invalidations are exact: any change to a `CASTOR_*` variable, the home
-/// directory, or the config file's content reloads from scratch.
+/// directory, or the config files' content reloads from scratch.
 #[derive(PartialEq)]
 struct ConfigFingerprint {
     env: (std::collections::BTreeMap<String, OsString>, Option<PathBuf>),
     /// The exact bytes of `<state_dir>/config.json`; `None` when the file
     /// does not exist (its later creation must invalidate the cache).
     file: Option<Vec<u8>>,
+    /// Same guarantee for `<state_dir>/auto_config.json`.
+    auto: Option<Vec<u8>>,
 }
 
 impl ConfigFingerprint {
@@ -324,7 +461,8 @@ impl ConfigFingerprint {
             _ => default_state_dir(),
         };
         let file = fs_content_stamp(&state_dir.join("config.json"));
-        Self { env, file }
+        let auto = fs_content_stamp(&state_dir.join("auto_config.json"));
+        Self { env, file, auto }
     }
 }
 
@@ -377,6 +515,41 @@ pub fn load() -> Result<LoadedConfig, ConfigError> {
     Ok(loaded)
 }
 
+/// Parse one on-disk config layer (`config.json` or `auto_config.json`):
+/// BOM-tolerant, fail-fast on read or schema errors.
+fn read_layer_file(path: &std::path::Path) -> Result<Option<FileConfig>, ConfigError> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(path).map_err(|e| ConfigError::Read {
+        path: path.to_path_buf(),
+        source: e,
+    })?;
+    let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    serde_json::from_str::<FileConfig>(clean)
+        .map(Some)
+        .map_err(|e| ConfigError::Parse {
+            path: path.to_path_buf(),
+            source: e,
+        })
+}
+
+fn parse_bool(v: &str) -> Result<bool, String> {
+    match v {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err("expected a boolean (0/1, true/false, yes/no, on/off)".to_string()),
+    }
+}
+
+fn parse_ast_gate_mode(v: &str) -> Result<AstGateMode, String> {
+    match v {
+        "span_worsening" => Ok(AstGateMode::SpanWorsening),
+        "off" => Ok(AstGateMode::Off),
+        _ => Err("expected `span_worsening` or `off`".to_string()),
+    }
+}
+
 /// Load with an injectable env getter (test seam).
 pub fn load_with(get_env: impl Fn(&str) -> Option<String>) -> Result<LoadedConfig, ConfigError> {
     let (state_dir, state_dir_src) = match get_env("CASTOR_STATE_DIR") {
@@ -385,21 +558,9 @@ pub fn load_with(get_env: impl Fn(&str) -> Option<String>) -> Result<LoadedConfi
     };
 
     let file_path = state_dir.join("config.json");
-    let file = if file_path.is_file() {
-        let raw = std::fs::read_to_string(&file_path).map_err(|e| ConfigError::Read {
-            path: file_path.clone(),
-            source: e,
-        })?;
-        let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-        Some(
-            serde_json::from_str::<FileConfig>(clean).map_err(|e| ConfigError::Parse {
-                path: file_path.clone(),
-                source: e,
-            })?,
-        )
-    } else {
-        None
-    };
+    let file = read_layer_file(&file_path)?;
+    let auto_path = state_dir.join("auto_config.json");
+    let auto = read_layer_file(&auto_path)?;
 
     /// Read one `CASTOR_*` override: `None` when unset/empty, else the
     /// parsed value (parse failures surface as [`ConfigError::InvalidValue`]).
@@ -428,11 +589,16 @@ pub fn load_with(get_env: impl Fn(&str) -> Option<String>) -> Result<LoadedConfi
     let env_usize = |key: &str| env_typed(&get_env, key, |v| v.parse::<usize>());
     let env_f64 = |key: &str| env_typed(&get_env, key, |v| v.parse::<f64>());
     let env_bool = |key: &str| -> Result<Option<bool>, ConfigError> {
-        env_typed(&get_env, key, |v| match v {
-            "1" | "true" | "yes" | "on" => Ok(true),
-            "0" | "false" | "no" | "off" => Ok(false),
-            _ => Err("expected a boolean (0/1, true/false, yes/no, on/off)"),
-        })
+        env_typed(&get_env, key, parse_bool)
+    };
+    let env_i32 = |key: &str| -> Result<Option<i32>, ConfigError> {
+        env_typed(&get_env, key, |v| v.parse::<i32>())
+    };
+    let env_u8 = |key: &str| -> Result<Option<u8>, ConfigError> {
+        env_typed(&get_env, key, |v| v.parse::<u8>())
+    };
+    let env_f32 = |key: &str| -> Result<Option<f32>, ConfigError> {
+        env_typed(&get_env, key, |v| v.parse::<f32>())
     };
 
     let env_max_context = env_u32("CASTOR_MAX_CONTEXT")?;
@@ -442,17 +608,44 @@ pub fn load_with(get_env: impl Fn(&str) -> Option<String>) -> Result<LoadedConfi
     let env_port_status = env_u16("CASTOR_PORT_STATUS")?;
 
     let file = file.as_ref();
+    let auto = auto.as_ref();
     let file_ports = file.and_then(|f| f.ports.as_ref());
+    let auto_ports = auto.and_then(|f| f.ports.as_ref());
 
     let (ports, (src_port_engine, src_port_status)) = {
-        let (engine, src_port_engine) =
-            pick_u16(env_port_engine, file_ports.and_then(|p| p.engine), 18020);
-        let (status, src_port_status) =
-            pick_u16(env_port_status, file_ports.and_then(|p| p.status), 18021);
+        let (engine, src_port_engine) = pick4(
+            env_port_engine,
+            file_ports.and_then(|p| p.engine),
+            auto_ports.and_then(|p| p.engine),
+            18020,
+        );
+        let (status, src_port_status) = pick4(
+            env_port_status,
+            file_ports.and_then(|p| p.status),
+            auto_ports.and_then(|p| p.status),
+            18021,
+        );
         (Ports { engine, status }, (src_port_engine, src_port_status))
     };
 
-    let (model, src_model) = pick_str(env_str("CASTOR_MODEL"), file.and_then(|f| f.model.clone()));
+    // Optional string knobs resolve env > user file > auto file (source is
+    // the winning layer); defaulted knobs resolve through the full
+    // env > user file > auto file > default kernel.
+    let pick_opt_str = |env: Option<String>,
+                        file: Option<String>,
+                        auto: Option<String>| {
+        pick_opt_layers(vec![
+            (env, Source::Env),
+            (file, Source::File),
+            (auto, Source::Auto),
+        ])
+    };
+
+    let (model, src_model) = pick_opt_str(
+        env_str("CASTOR_MODEL"),
+        file.and_then(|f| f.model.clone()),
+        auto.and_then(|f| f.model.clone()),
+    );
     // `base_url` tracks the custom `ports.engine` when it was configured
     // without an explicit `base_url`, so the engine is discovered consistently
     // across ports and URLs.
@@ -461,123 +654,243 @@ pub fn load_with(get_env: impl Fn(&str) -> Option<String>) -> Result<LoadedConfi
     } else {
         DEFAULT_BASE_URL.to_string()
     };
-    let (base_url, src_base_url) = pick_str_default(
+    let (base_url, src_base_url) = pick4(
         env_str("CASTOR_BASE_URL"),
         file.and_then(|f| f.base_url.clone()),
+        auto.and_then(|f| f.base_url.clone()),
         default_base_url,
     );
-    let (api_key, src_api_key) = pick_str(
+    let (api_key, src_api_key) = pick_opt_str(
         env_str("CASTOR_API_KEY"),
         file.and_then(|f| f.api_key.clone()),
+        auto.and_then(|f| f.api_key.clone()),
     );
     // `launch_command` / `stop_command` are optional: they default to `None`
     // and Castor never invents a fallback launcher. With no `launch_command`,
     // Castor connects to an already-running server at `base_url` and surfaces
     // clear errors when it is unreachable.
-    let (launch_command, src_launch_command) = pick_str(
+    let (launch_command, src_launch_command) = pick_opt_str(
         env_str("CASTOR_LAUNCH_COMMAND"),
         file.and_then(|f| f.launch_command.clone()),
+        auto.and_then(|f| f.launch_command.clone()),
     );
-    let (stop_command, src_stop_command) = pick_str(
+    let (stop_command, src_stop_command) = pick_opt_str(
         env_str("CASTOR_STOP_COMMAND"),
         file.and_then(|f| f.stop_command.clone()),
+        auto.and_then(|f| f.stop_command.clone()),
     );
-    // Per-OS overrides are file-only: the generic env vars keep highest
-    // priority via the generic fields (see `Config::effective_launch_command`).
-    let launch_command_windows = file.and_then(|f| f.launch_command_windows.clone());
-    let launch_command_linux = file.and_then(|f| f.launch_command_linux.clone());
-    let launch_command_macos = file.and_then(|f| f.launch_command_macos.clone());
-    let stop_command_windows = file.and_then(|f| f.stop_command_windows.clone());
-    let stop_command_linux = file.and_then(|f| f.stop_command_linux.clone());
-    let stop_command_macos = file.and_then(|f| f.stop_command_macos.clone());
-    let (searxng_url, src_searxng_url) = pick_str(
+    // Per-OS overrides are file-only (both layers, user beats realized):
+    // the generic env vars keep highest priority via the generic fields (see
+    // `Config::effective_launch_command`).
+    let per_os = |get: fn(&FileConfig) -> Option<String>| -> (Option<String>, Source) {
+        match (file.and_then(&get), auto.and_then(&get)) {
+            (Some(v), _) => (Some(v), Source::File),
+            (None, Some(v)) => (Some(v), Source::Auto),
+            (None, None) => (None, Source::Default),
+        }
+    };
+    let (launch_command_windows, _) = per_os(|f| f.launch_command_windows.clone());
+    let (launch_command_linux, _) = per_os(|f| f.launch_command_linux.clone());
+    let (launch_command_macos, _) = per_os(|f| f.launch_command_macos.clone());
+    let (stop_command_windows, _) = per_os(|f| f.stop_command_windows.clone());
+    let (stop_command_linux, _) = per_os(|f| f.stop_command_linux.clone());
+    let (stop_command_macos, _) = per_os(|f| f.stop_command_macos.clone());
+    let (searxng_url, src_searxng_url) = pick_opt_str(
         env_str("CASTOR_SEARXNG_URL"),
         file.and_then(|f| f.searxng_url.clone()),
+        auto.and_then(|f| f.searxng_url.clone()),
     );
-    let (brave_api_key, src_brave_api_key) = pick_str(
+    let (brave_api_key, src_brave_api_key) = pick_opt_str(
         env_str("CASTOR_BRAVE_API_KEY"),
         file.and_then(|f| f.brave_api_key.clone()),
+        auto.and_then(|f| f.brave_api_key.clone()),
     );
-    let (max_context, src_max_context) =
-        pick_opt_u32(env_max_context, file.and_then(|f| f.max_context));
+    let (max_context, src_max_context) = pick_opt_layers(vec![
+        (env_max_context, Source::Env),
+        (file.and_then(|f| f.max_context), Source::File),
+        (auto.and_then(|f| f.max_context), Source::Auto),
+    ]);
     // Concurrency defaults to 1; `max_context` is deliberately left `None`
     // to delegate to dynamic engine discovery.
-    let (max_concurrent_tasks, src_max_concurrent_tasks) = pick_u32(
+    let (max_concurrent_tasks, src_max_concurrent_tasks) = pick4(
         env_max_concurrent,
         file.and_then(|f| f.max_concurrent_tasks),
+        auto.and_then(|f| f.max_concurrent_tasks),
         DEFAULT_MAX_CONCURRENT_TASKS,
     );
-    let (tool_prefix, src_tool_prefix) = pick_str_default(
+    let (tool_prefix, src_tool_prefix) = pick4(
         env_str("CASTOR_TOOL_PREFIX"),
         file.and_then(|f| f.tool_prefix.clone()),
+        auto.and_then(|f| f.tool_prefix.clone()),
         "castor".to_string(),
     );
-    let (boot_timeout_secs, src_boot_timeout_secs) = pick_u64(
+    let (boot_timeout_secs, src_boot_timeout_secs) = pick4(
         env_boot_timeout,
         file.and_then(|f| f.boot_timeout_secs),
+        auto.and_then(|f| f.boot_timeout_secs),
         180,
     );
-    let (extra_body, src_extra_body) = pick_extra_body(file.and_then(|f| f.extra_body.clone()));
+    let (extra_body, src_extra_body) =
+        pick_extra_body(file.and_then(|f| f.extra_body.clone()), auto.and_then(|f| f.extra_body.clone()));
 
-    // DGI tuning knobs: env > config.json > default for every knob.
-    let (dgi_enabled, src_dgi_enabled) = pick_bool3(
+    // DGI tuning knobs: env > user file > auto file > default for every knob.
+    let (dgi_enabled, src_dgi_enabled) = pick4(
         env_bool("CASTOR_DGI_ENABLED")?,
         file.and_then(|f| f.dgi_enabled),
+        auto.and_then(|f| f.dgi_enabled),
         true,
     );
-    let (dgi_reject_margin, src_dgi_reject_margin) = pick_f64_3(
+    let (dgi_reject_margin, src_dgi_reject_margin) = pick4(
         env_f64("CASTOR_DGI_REJECT_MARGIN")?,
         file.and_then(|f| f.dgi_reject_margin),
+        auto.and_then(|f| f.dgi_reject_margin),
         0.0,
     );
-    let (dgi_bypass_warm_session, src_dgi_bypass_warm_session) = pick_bool3(
+    let (dgi_bypass_warm_session, src_dgi_bypass_warm_session) = pick4(
         env_bool("CASTOR_DGI_BYPASS_WARM_SESSION")?,
         file.and_then(|f| f.dgi_bypass_warm_session),
+        auto.and_then(|f| f.dgi_bypass_warm_session),
         true,
     );
-    let (dgi_reasoning_effort, src_dgi_reasoning_effort) = pick_str_default(
+    let (dgi_reasoning_effort, src_dgi_reasoning_effort) = pick4(
         env_str("CASTOR_DGI_REASONING_EFFORT"),
         file.and_then(|f| f.dgi_reasoning_effort.clone()),
+        auto.and_then(|f| f.dgi_reasoning_effort.clone()),
         "none".to_string(),
     );
-    let (dgi_timeout_secs, src_dgi_timeout_secs) = pick_u64(
+    let (dgi_timeout_secs, src_dgi_timeout_secs) = pick4(
         env_u64("CASTOR_DGI_TIMEOUT_SECS")?,
         file.and_then(|f| f.dgi_timeout_secs),
+        auto.and_then(|f| f.dgi_timeout_secs),
         30,
     );
-    let (dgi_fail_open, src_dgi_fail_open) = pick_bool3(
+    let (dgi_fail_open, src_dgi_fail_open) = pick4(
         env_bool("CASTOR_DGI_FAIL_OPEN")?,
         file.and_then(|f| f.dgi_fail_open),
+        auto.and_then(|f| f.dgi_fail_open),
         false,
     );
 
-    // Reasoning tag delimiters: env-only settings (no config.json keys). The
-    // defaults are built with `concat!` so the literal ` think` byte sequence
-    // never appears contiguously anywhere in this source tree (the tokenizer
-    // would otherwise emit the reserved reasoning tokens on *our* code, which
-    // must never happen).
-    let (reasoning_open_tag, src_reasoning_open_tag) = pick_str_default(
+    // Reasoning tag delimiters: both layers plus env; the defaults are built
+    // with `concat!` so the literal ` think` byte sequence never appears
+    // contiguously anywhere in this source tree (the tokenizer would
+    // otherwise emit the reserved reasoning tokens on *our* code, which must
+    // never happen).
+    let (reasoning_open_tag, src_reasoning_open_tag) = pick4(
         env_str("CASTOR_REASONING_OPEN_TAG"),
-        None,
+        file.and_then(|f| f.reasoning_open_tag.clone()),
+        auto.and_then(|f| f.reasoning_open_tag.clone()),
         concat!("<th", "ink>").to_string(),
     );
-    let (reasoning_close_tag, src_reasoning_close_tag) = pick_str_default(
+    let (reasoning_close_tag, src_reasoning_close_tag) = pick4(
         env_str("CASTOR_REASONING_CLOSE_TAG"),
-        None,
+        file.and_then(|f| f.reasoning_close_tag.clone()),
+        auto.and_then(|f| f.reasoning_close_tag.clone()),
         concat!("</th", "ink>").to_string(),
     );
 
-    // Per-turn watchdog: env-only settings (no config.json keys).
-    let (turn_timeout_secs, src_turn_timeout_secs) =
-        pick_u64(env_u64("CASTOR_TURN_TIMEOUT_SECS")?, None, 600);
-    let (max_turn_reasoning_tokens, src_max_turn_reasoning_tokens) =
-        pick_u32(env_u32("CASTOR_MAX_TURN_REASONING_TOKENS")?, None, 16384);
+    // Per-turn watchdog knobs.
+    let (turn_timeout_secs, src_turn_timeout_secs) = pick4(
+        env_u64("CASTOR_TURN_TIMEOUT_SECS")?,
+        file.and_then(|f| f.turn_timeout_secs),
+        auto.and_then(|f| f.turn_timeout_secs),
+        600,
+    );
+    let (max_turn_reasoning_tokens, src_max_turn_reasoning_tokens) = pick4(
+        env_u32("CASTOR_MAX_TURN_REASONING_TOKENS")?,
+        file.and_then(|f| f.max_turn_reasoning_tokens),
+        auto.and_then(|f| f.max_turn_reasoning_tokens),
+        16384,
+    );
 
-    // KV prefix-caching efficiency knobs (env-only, no config.json keys).
-    let (tool_spill_bytes, src_tool_spill_bytes) =
-        pick_usize(env_usize("CASTOR_TOOL_SPILL_BYTES")?, None, 16_384);
-    let (workspace_skeleton_prefix, src_workspace_skeleton_prefix) =
-        pick_bool(env_bool("CASTOR_WORKSPACE_SKELETON")?, true);
+    // KV prefix-caching efficiency knobs.
+    let (tool_spill_bytes, src_tool_spill_bytes) = pick4(
+        env_usize("CASTOR_TOOL_SPILL_BYTES")?,
+        file.and_then(|f| f.tool_spill_bytes),
+        auto.and_then(|f| f.tool_spill_bytes),
+        16_384,
+    );
+    let (workspace_skeleton_prefix, src_workspace_skeleton_prefix) = pick4(
+        env_bool("CASTOR_WORKSPACE_SKELETON")?,
+        file.and_then(|f| f.workspace_skeleton_prefix),
+        auto.and_then(|f| f.workspace_skeleton_prefix),
+        true,
+    );
+
+    // Runtime tuning knobs surfaced by `castor config`.
+    let (dgi_admit_cache_size, src_dgi_admit_cache_size) = pick4(
+        env_usize("CASTOR_DGI_ADMIT_CACHE_SIZE")?,
+        file.and_then(|f| f.dgi_admit_cache_size),
+        auto.and_then(|f| f.dgi_admit_cache_size),
+        256,
+    );
+    let (bash_timeout_ms, src_bash_timeout_ms) = pick4(
+        env_u64("CASTOR_BASH_TIMEOUT_MS")?,
+        file.and_then(|f| f.bash_timeout_ms),
+        auto.and_then(|f| f.bash_timeout_ms),
+        30_000,
+    );
+    let (bash_bg_promote_on_timeout, src_bash_bg_promote_on_timeout) = pick4(
+        env_bool("CASTOR_BASH_BG_PROMOTE_ON_TIMEOUT")?,
+        file.and_then(|f| f.bash_bg_promote_on_timeout),
+        auto.and_then(|f| f.bash_bg_promote_on_timeout),
+        true,
+    );
+    let (bash_bg_finish_nudges, src_bash_bg_finish_nudges) = pick4(
+        env_u8("CASTOR_BASH_BG_FINISH_NUDGES")?,
+        file.and_then(|f| f.bash_bg_finish_nudges),
+        auto.and_then(|f| f.bash_bg_finish_nudges),
+        3,
+    );
+    let (ast_gate_mode, src_ast_gate_mode) = pick4(
+        match env_str("CASTOR_AST_GATE_MODE") {
+            Some(v) => Some(parse_ast_gate_mode(&v).map_err(|reason| ConfigError::InvalidValue {
+                key: "ast_gate_mode".to_string(),
+                value: v.clone(),
+                reason,
+            })?),
+            None => None,
+        },
+        file.and_then(|f| f.ast_gate_mode),
+        auto.and_then(|f| f.ast_gate_mode),
+        AstGateMode::default(),
+    );
+    let (cpg_cache_enabled, src_cpg_cache_enabled) = pick4(
+        env_bool("CASTOR_CPG_CACHE_ENABLED")?,
+        file.and_then(|f| f.cpg_cache_enabled),
+        auto.and_then(|f| f.cpg_cache_enabled),
+        true,
+    );
+    let (compaction_precompute_lead_tokens, src_compaction_precompute_lead_tokens) = pick4(
+        env_u32("CASTOR_COMPACTION_PRECOMPUTE_LEAD_TOKENS")?,
+        file.and_then(|f| f.compaction_precompute_lead_tokens),
+        auto.and_then(|f| f.compaction_precompute_lead_tokens),
+        60_000,
+    );
+    let (compaction_tail_share, src_compaction_tail_share) = pick4(
+        env_f32("CASTOR_COMPACTION_TAIL_SHARE")?,
+        file.and_then(|f| f.compaction_tail_share),
+        auto.and_then(|f| f.compaction_tail_share),
+        0.4,
+    );
+    let (web_search_timeout_secs, src_web_search_timeout_secs) = pick4(
+        env_u64("CASTOR_WEB_SEARCH_TIMEOUT_SECS")?,
+        file.and_then(|f| f.web_search_timeout_secs),
+        auto.and_then(|f| f.web_search_timeout_secs),
+        10,
+    );
+    let (session_archive_after_days, src_session_archive_after_days) = pick4(
+        env_u32("CASTOR_SESSION_ARCHIVE_AFTER_DAYS")?,
+        file.and_then(|f| f.session_archive_after_days),
+        auto.and_then(|f| f.session_archive_after_days),
+        7,
+    );
+    let (session_compression_level, src_session_compression_level) = pick4(
+        env_i32("CASTOR_SESSION_COMPRESSION_LEVEL")?,
+        file.and_then(|f| f.session_compression_level),
+        auto.and_then(|f| f.session_compression_level),
+        19,
+    );
 
     Ok(LoadedConfig {
         config: Config {
@@ -611,6 +924,17 @@ pub fn load_with(get_env: impl Fn(&str) -> Option<String>) -> Result<LoadedConfi
             max_turn_reasoning_tokens,
             tool_spill_bytes,
             workspace_skeleton_prefix,
+            dgi_admit_cache_size,
+            bash_timeout_ms,
+            bash_bg_promote_on_timeout,
+            bash_bg_finish_nudges,
+            ast_gate_mode,
+            cpg_cache_enabled,
+            compaction_precompute_lead_tokens,
+            compaction_tail_share,
+            web_search_timeout_secs,
+            session_archive_after_days,
+            session_compression_level,
             extra_body,
             state_dir,
         },
@@ -640,6 +964,17 @@ pub fn load_with(get_env: impl Fn(&str) -> Option<String>) -> Result<LoadedConfi
             max_turn_reasoning_tokens: src_max_turn_reasoning_tokens,
             tool_spill_bytes: src_tool_spill_bytes,
             workspace_skeleton_prefix: src_workspace_skeleton_prefix,
+            dgi_admit_cache_size: src_dgi_admit_cache_size,
+            bash_timeout_ms: src_bash_timeout_ms,
+            bash_bg_promote_on_timeout: src_bash_bg_promote_on_timeout,
+            bash_bg_finish_nudges: src_bash_bg_finish_nudges,
+            ast_gate_mode: src_ast_gate_mode,
+            cpg_cache_enabled: src_cpg_cache_enabled,
+            compaction_precompute_lead_tokens: src_compaction_precompute_lead_tokens,
+            compaction_tail_share: src_compaction_tail_share,
+            web_search_timeout_secs: src_web_search_timeout_secs,
+            session_archive_after_days: src_session_archive_after_days,
+            session_compression_level: src_session_compression_level,
             extra_body: src_extra_body,
             state_dir: state_dir_src,
         },
@@ -660,7 +995,7 @@ pub fn format_loaded(loaded: &LoadedConfig) -> String {
     fn secret(v: Option<&str>) -> &str {
         if v.is_some() { "***" } else { "<unset>" }
     }
-    let rows: [(&str, std::borrow::Cow<'_, str>, Source); 29] = [
+    let rows: [(&str, std::borrow::Cow<'_, str>, Source); 40] = [
         ("model", opt(c.model.as_deref()).into(), s.model),
         ("base_url", opt(c.base_url.as_deref()).into(), s.base_url),
         ("api_key", secret(c.api_key.as_deref()).into(), s.api_key),
@@ -749,6 +1084,53 @@ pub fn format_loaded(loaded: &LoadedConfig) -> String {
             s.workspace_skeleton_prefix,
         ),
         (
+            "dgi_admit_cache_size",
+            c.dgi_admit_cache_size.to_string().into(),
+            s.dgi_admit_cache_size,
+        ),
+        ("bash_timeout_ms", c.bash_timeout_ms.to_string().into(), s.bash_timeout_ms),
+        (
+            "bash_bg_promote_on_timeout",
+            c.bash_bg_promote_on_timeout.to_string().into(),
+            s.bash_bg_promote_on_timeout,
+        ),
+        (
+            "bash_bg_finish_nudges",
+            c.bash_bg_finish_nudges.to_string().into(),
+            s.bash_bg_finish_nudges,
+        ),
+        (
+            "ast_gate_mode",
+            c.ast_gate_mode.as_str().to_string().into(),
+            s.ast_gate_mode,
+        ),
+        ("cpg_cache_enabled", c.cpg_cache_enabled.to_string().into(), s.cpg_cache_enabled),
+        (
+            "compaction_precompute_lead_tokens",
+            c.compaction_precompute_lead_tokens.to_string().into(),
+            s.compaction_precompute_lead_tokens,
+        ),
+        (
+            "compaction_tail_share",
+            c.compaction_tail_share.to_string().into(),
+            s.compaction_tail_share,
+        ),
+        (
+            "web_search_timeout_secs",
+            c.web_search_timeout_secs.to_string().into(),
+            s.web_search_timeout_secs,
+        ),
+        (
+            "session_archive_after_days",
+            c.session_archive_after_days.to_string().into(),
+            s.session_archive_after_days,
+        ),
+        (
+            "session_compression_level",
+            c.session_compression_level.to_string().into(),
+            s.session_compression_level,
+        ),
+        (
             "extra_body",
             if c.extra_body.is_some() { "<set>" } else { "<unset>" }.into(),
             s.extra_body,
@@ -776,6 +1158,348 @@ pub fn print_effective() -> Result<(), ConfigError> {
     Ok(())
 }
 
+fn redacted(secret: Option<&str>) -> serde_json::Value {
+    match secret {
+        Some(_) => serde_json::Value::String("***".to_string()),
+        None => serde_json::Value::Null,
+    }
+}
+
+/// Render the effective config as JSON with per-key provenance. Secrets
+/// (`api_key`, `brave_api_key`) are redacted to `"***"` when set.
+pub fn format_json(loaded: &LoadedConfig) -> serde_json::Value {
+    let c = &loaded.config;
+    let s = &loaded.sources;
+    // Pair helper: one key's `{ value, source }` envelope.
+    fn kv<T: serde::Serialize>(value: T, source: Source) -> serde_json::Value {
+        serde_json::json!({ "value": value, "source": source })
+    }
+    let mut map = serde_json::Map::new();
+    map.insert("model".into(), kv(c.model.clone(), s.model));
+    map.insert("base_url".into(), kv(c.base_url.clone(), s.base_url));
+    map.insert("api_key".into(), kv(redacted(c.api_key.as_deref()), s.api_key));
+    map.insert("launch_command".into(), kv(c.launch_command.clone(), s.launch_command));
+    map.insert("stop_command".into(), kv(c.stop_command.clone(), s.stop_command));
+    map.insert("launch_command_windows".into(), kv(c.launch_command_windows.clone(), s.launch_command));
+    map.insert("launch_command_linux".into(), kv(c.launch_command_linux.clone(), s.launch_command));
+    map.insert("launch_command_macos".into(), kv(c.launch_command_macos.clone(), s.launch_command));
+    map.insert("stop_command_windows".into(), kv(c.stop_command_windows.clone(), s.stop_command));
+    map.insert("stop_command_linux".into(), kv(c.stop_command_linux.clone(), s.stop_command));
+    map.insert("stop_command_macos".into(), kv(c.stop_command_macos.clone(), s.stop_command));
+    map.insert("max_context".into(), kv(c.max_context, s.max_context));
+    map.insert(
+        "ports".into(),
+        serde_json::json!({
+            "value": {
+                "engine": { "value": c.ports.engine, "source": s.port_engine },
+                "status": { "value": c.ports.status, "source": s.port_status },
+            },
+            "source": s.port_engine,
+        }),
+    );
+    map.insert("max_concurrent_tasks".into(), kv(c.max_concurrent_tasks, s.max_concurrent_tasks));
+    map.insert("tool_prefix".into(), kv(c.tool_prefix.clone(), s.tool_prefix));
+    map.insert("searxng_url".into(), kv(c.searxng_url.clone(), s.searxng_url));
+    map.insert("brave_api_key".into(), kv(redacted(c.brave_api_key.as_deref()), s.brave_api_key));
+    map.insert("boot_timeout_secs".into(), kv(c.boot_timeout_secs, s.boot_timeout_secs));
+    map.insert("dgi_enabled".into(), kv(c.dgi_enabled, s.dgi_enabled));
+    map.insert("dgi_reject_margin".into(), kv(c.dgi_reject_margin, s.dgi_reject_margin));
+    map.insert("dgi_bypass_warm_session".into(), kv(c.dgi_bypass_warm_session, s.dgi_bypass_warm_session));
+    map.insert("dgi_reasoning_effort".into(), kv(c.dgi_reasoning_effort.clone(), s.dgi_reasoning_effort));
+    map.insert("dgi_timeout_secs".into(), kv(c.dgi_timeout_secs, s.dgi_timeout_secs));
+    map.insert("dgi_fail_open".into(), kv(c.dgi_fail_open, s.dgi_fail_open));
+    map.insert("dgi_admit_cache_size".into(), kv(c.dgi_admit_cache_size, s.dgi_admit_cache_size));
+    map.insert("reasoning_open_tag".into(), kv(c.reasoning_open_tag.clone(), s.reasoning_open_tag));
+    map.insert("reasoning_close_tag".into(), kv(c.reasoning_close_tag.clone(), s.reasoning_close_tag));
+    map.insert("turn_timeout_secs".into(), kv(c.turn_timeout_secs, s.turn_timeout_secs));
+    map.insert("max_turn_reasoning_tokens".into(), kv(c.max_turn_reasoning_tokens, s.max_turn_reasoning_tokens));
+    map.insert("tool_spill_bytes".into(), kv(c.tool_spill_bytes, s.tool_spill_bytes));
+    map.insert("workspace_skeleton_prefix".into(), kv(c.workspace_skeleton_prefix, s.workspace_skeleton_prefix));
+    map.insert("bash_timeout_ms".into(), kv(c.bash_timeout_ms, s.bash_timeout_ms));
+    map.insert("bash_bg_promote_on_timeout".into(), kv(c.bash_bg_promote_on_timeout, s.bash_bg_promote_on_timeout));
+    map.insert("bash_bg_finish_nudges".into(), kv(c.bash_bg_finish_nudges, s.bash_bg_finish_nudges));
+    map.insert("ast_gate_mode".into(), kv(c.ast_gate_mode.as_str().to_string(), s.ast_gate_mode));
+    map.insert("cpg_cache_enabled".into(), kv(c.cpg_cache_enabled, s.cpg_cache_enabled));
+    map.insert("compaction_precompute_lead_tokens".into(), kv(c.compaction_precompute_lead_tokens, s.compaction_precompute_lead_tokens));
+    map.insert("compaction_tail_share".into(), kv(c.compaction_tail_share, s.compaction_tail_share));
+    map.insert("web_search_timeout_secs".into(), kv(c.web_search_timeout_secs, s.web_search_timeout_secs));
+    map.insert("session_archive_after_days".into(), kv(c.session_archive_after_days, s.session_archive_after_days));
+    map.insert("session_compression_level".into(), kv(c.session_compression_level, s.session_compression_level));
+    map.insert("extra_body".into(), kv(c.extra_body.clone(), s.extra_body));
+    map.insert("state_dir".into(), kv(c.state_dir.display().to_string(), s.state_dir));
+    serde_json::Value::Object(map)
+}
+
+/// Render the effective config as redacted JSON (used by `castor config --json`).
+pub fn format_json_effective() -> Result<serde_json::Value, ConfigError> {
+    Ok(format_json(&load()?))
+}
+
+/// The `config.json` key a value belongs to (per-OS command keys resolve to
+/// their generic field for provenance reporting).
+fn file_field_for(key: &str) -> Option<&'static str> {
+    // Return the matched literal so the result outlives the input borrow.
+    fn known() -> Option<&'static str> {
+        Some("")
+    }
+    let _ = known;
+    const KNOWN: &[&str] = &[
+        "model",
+        "base_url",
+        "api_key",
+        "launch_command",
+        "stop_command",
+        "launch_command_windows",
+        "launch_command_linux",
+        "launch_command_macos",
+        "stop_command_windows",
+        "stop_command_linux",
+        "stop_command_macos",
+        "max_context",
+        "max_concurrent_tasks",
+        "tool_prefix",
+        "searxng_url",
+        "brave_api_key",
+        "boot_timeout_secs",
+        "dgi_enabled",
+        "dgi_reject_margin",
+        "dgi_bypass_warm_session",
+        "dgi_reasoning_effort",
+        "dgi_timeout_secs",
+        "dgi_fail_open",
+        "dgi_admit_cache_size",
+        "extra_body",
+        "turn_timeout_secs",
+        "max_turn_reasoning_tokens",
+        "tool_spill_bytes",
+        "workspace_skeleton_prefix",
+        "bash_timeout_ms",
+        "bash_bg_promote_on_timeout",
+        "bash_bg_finish_nudges",
+        "ast_gate_mode",
+        "cpg_cache_enabled",
+        "compaction_precompute_lead_tokens",
+        "compaction_tail_share",
+        "web_search_timeout_secs",
+        "session_archive_after_days",
+        "session_compression_level",
+    ];
+    KNOWN.iter().copied().find(|k| *k == key)
+}
+
+fn read_json_file(path: &std::path::Path) -> Result<serde_json::Map<String, serde_json::Value>, ConfigError> {
+    let raw = std::fs::read_to_string(path).map_err(|e| ConfigError::Read {
+        path: path.to_path_buf(),
+        source: e,
+    })?;
+    let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let parsed: serde_json::Value = serde_json::from_str(clean).map_err(|e| ConfigError::Parse {
+        path: path.to_path_buf(),
+        source: e,
+    })?;
+    parsed
+        .as_object()
+        .cloned()
+        .ok_or_else(|| ConfigError::InvalidValue {
+            key: "<file>".to_string(),
+            value: clean.trim().to_string(),
+            reason: "expected a top-level JSON object".to_string(),
+        })
+}
+
+/// Write `doc` to `path` atomically: serialize to a sibling temp file, then
+/// rename over the target so readers never observe a partial file.
+fn write_json_atomic(path: &std::path::Path, doc: &serde_json::Value) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(doc).unwrap() + "\n")?;
+    std::fs::rename(&tmp, path)
+}
+
+/// Validate one `key`/`value` pair against the config schema. Returns the
+/// JSON value the key takes on disk (numbers and booleans keep their native
+/// types; `ports.engine` / `ports.status` stay numbers).
+pub fn parse_config_value(key: &str, value: &str) -> Result<serde_json::Value, ConfigError> {
+    let invalid = |reason: &str| ConfigError::InvalidValue {
+        key: key.to_string(),
+        value: value.to_string(),
+        reason: reason.to_string(),
+    };
+    match key {
+        "model"
+        | "base_url"
+        | "api_key"
+        | "launch_command"
+        | "stop_command"
+        | "launch_command_windows"
+        | "launch_command_linux"
+        | "launch_command_macos"
+        | "stop_command_windows"
+        | "stop_command_linux"
+        | "stop_command_macos"
+        | "tool_prefix"
+        | "searxng_url"
+        | "brave_api_key"
+        | "dgi_reasoning_effort" => Ok(serde_json::Value::String(value.to_string())),
+        "max_context"
+        | "max_concurrent_tasks"
+        | "boot_timeout_secs"
+        | "dgi_timeout_secs"
+        | "turn_timeout_secs"
+        | "bash_timeout_ms"
+        | "web_search_timeout_secs" => {
+            let n: u64 = value.parse().map_err(|_| invalid("not a valid u64"))?;
+            Ok(serde_json::json!(n))
+        }
+        "max_turn_reasoning_tokens"
+        | "compaction_precompute_lead_tokens"
+        | "session_archive_after_days" => {
+            let n: u32 = value.parse().map_err(|_| invalid("not a valid u32"))?;
+            Ok(serde_json::json!(n))
+        }
+        "dgi_admit_cache_size" | "tool_spill_bytes" => {
+            let n: usize = value.parse().map_err(|_| invalid("not a valid usize"))?;
+            Ok(serde_json::json!(n))
+        }
+        "bash_bg_finish_nudges" => {
+            let n: u8 = value.parse().map_err(|_| invalid("not a valid u8"))?;
+            Ok(serde_json::json!(n))
+        }
+        "session_compression_level" => {
+            let n: i32 = value.parse().map_err(|_| invalid("not a valid i32"))?;
+            Ok(serde_json::json!(n))
+        }
+        "dgi_reject_margin" | "compaction_tail_share" => {
+            let n: f64 = value.parse().map_err(|_| invalid("not a valid number"))?;
+            Ok(serde_json::json!(n))
+        }
+        "dgi_enabled"
+        | "dgi_bypass_warm_session"
+        | "dgi_fail_open"
+        | "workspace_skeleton_prefix"
+        | "bash_bg_promote_on_timeout"
+        | "cpg_cache_enabled" => {
+            let b = parse_bool(value).map_err(|e| invalid(&e))?;
+            Ok(serde_json::Value::Bool(b))
+        }
+        "ast_gate_mode" => {
+            let m = parse_ast_gate_mode(value).map_err(|e| invalid(&e))?;
+            Ok(serde_json::to_value(m).unwrap())
+        }
+        "ports.engine" | "ports.status" => {
+            let n: u16 = value.parse().map_err(|_| invalid("not a valid u16"))?;
+            Ok(serde_json::json!(n))
+        }
+        "extra_body" => {
+            let v: serde_json::Value = serde_json::from_str(value)
+                .map_err(|e| invalid(&format!("invalid JSON object: {e}")))?;
+            if !v.is_object() {
+                return Err(invalid("extra_body must be a JSON object"));
+            }
+            Ok(v)
+        }
+        _ => Err(invalid("unknown config key")),
+    }
+}
+
+/// Read one key from the effective config: its value plus provenance.
+pub fn config_get(key: &str) -> Result<(serde_json::Value, Source), ConfigError> {
+    if file_field_for(key).is_none() && key != "ports.engine" && key != "ports.status" {
+        return Err(ConfigError::InvalidValue {
+            key: key.to_string(),
+            value: String::new(),
+            reason: "unknown config key".to_string(),
+        });
+    }
+    let loaded = load()?;
+    let json = format_json(&loaded);
+    let lookup = match key {
+        "ports.engine" | "ports.status" => {
+            json["ports"][key]["value"].clone()
+        }
+        other => json[other]["value"].clone(),
+    };
+    let source = match key {
+        "ports.engine" => loaded.sources.port_engine,
+        "ports.status" => loaded.sources.port_status,
+        other => loaded.sources.of(other),
+    };
+    Ok((lookup, source))
+}
+
+/// Set one key in `<state_dir>/config.json` (atomic write), creating the
+/// state dir when needed. Returns the value as written.
+pub fn config_set(key: &str, value: &str) -> Result<serde_json::Value, ConfigError> {
+    let parsed = parse_config_value(key, value)?;
+    let loaded = load()?;
+    let path = loaded.config.state_dir.join("config.json");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| ConfigError::Read {
+            path: parent.to_path_buf(),
+            source: e,
+        })?;
+    }
+    let mut doc = if path.is_file() {
+        read_json_file(&path)?
+    } else {
+        serde_json::Map::new()
+    };
+    match key {
+        "ports.engine" | "ports.status" => {
+            let ports = doc
+                .entry("ports")
+                .or_insert_with(|| serde_json::json!({}));
+            let ports = ports.as_object_mut().ok_or(ConfigError::InvalidValue {
+                key: "ports".to_string(),
+                value: parsed.to_string(),
+                reason: "`ports` must be an object".to_string(),
+            })?;
+            ports.insert(key.split('.').nth(1).unwrap().to_string(), parsed.clone());
+        }
+        other => {
+            doc.insert(other.to_string(), parsed.clone());
+        }
+    }
+    write_json_atomic(&path, &serde_json::Value::Object(doc))
+        .map_err(|e| ConfigError::Read { path, source: e })?;
+    Ok(parsed)
+}
+
+/// Remove one key from `<state_dir>/config.json` (atomic write); a no-op
+/// when the file or the key is absent.
+pub fn config_unset(key: &str) -> Result<bool, ConfigError> {
+    if file_field_for(key).is_none() && key != "ports.engine" && key != "ports.status" {
+        return Err(ConfigError::InvalidValue {
+            key: key.to_string(),
+            value: String::new(),
+            reason: "unknown config key".to_string(),
+        });
+    }
+    let loaded = load()?;
+    let path = loaded.config.state_dir.join("config.json");
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let mut doc = read_json_file(&path)?;
+    let removed = match key {
+        "ports.engine" | "ports.status" => {
+            let leaf = key.split('.').nth(1).unwrap();
+            let Some(ports) = doc.get_mut("ports") else {
+                return Ok(false);
+            };
+            let Some(obj) = ports.as_object_mut() else {
+                return Ok(false);
+            };
+            obj.remove(leaf).is_some()
+        }
+        other => doc.remove(other).is_some(),
+    };
+    if removed {
+        write_json_atomic(&path, &serde_json::Value::Object(doc))
+            .map_err(|e| ConfigError::Read { path, source: e })?;
+    }
+    Ok(removed)
+}
+
 fn row(out: &mut String, name: &str, value: &str, source: Source) {
     out.push_str(&format!(
         "{:<20} = {:<40} [{}]\n",
@@ -785,81 +1509,36 @@ fn row(out: &mut String, name: &str, value: &str, source: Source) {
     ));
 }
 
-/// Three-tier pick (env > file > default) for any `Copy`-compatible value:
-/// the single precedence kernel every typed picker below delegates to.
-fn pick3<T>(env: Option<T>, file: Option<T>, default: T) -> (T, Source) {
-    match (env, file) {
-        (Some(v), _) => (v, Source::Env),
-        (None, Some(v)) => (v, Source::File),
-        (None, None) => (default, Source::Default),
+/// Four-tier pick (env > user file > auto file > default): the single
+/// precedence kernel every typed picker delegates to.
+fn pick4<T>(env: Option<T>, file: Option<T>, auto: Option<T>, default: T) -> (T, Source) {
+    match (env, file, auto) {
+        (Some(v), _, _) => (v, Source::Env),
+        (None, Some(v), _) => (v, Source::File),
+        (None, None, Some(v)) => (v, Source::Auto),
+        (None, None, None) => (default, Source::Default),
     }
 }
 
-/// Optional three-tier pick (env > file, no default): the result is `None`
-/// only when neither tier supplied a value.
-fn pick_opt3<T>(env: Option<T>, file: Option<T>) -> (Option<T>, Source) {
-    match (env, file) {
-        (Some(v), _) => (Some(v), Source::Env),
-        (None, Some(v)) => (Some(v), Source::File),
-        (None, None) => (None, Source::Default),
+/// Optional multi-layer pick (no default): the result is `None` only when
+/// no supplied layer carries a value; the source names the winning layer.
+fn pick_opt_layers<T>(layers: Vec<(Option<T>, Source)>) -> (Option<T>, Source) {
+    for (value, source) in layers {
+        if value.is_some() {
+            return (value, source);
+        }
     }
+    (None, Source::Default)
 }
 
-fn pick_str(env: Option<String>, file: Option<String>) -> (Option<String>, Source) {
-    pick_opt3(env, file)
-}
-
-fn pick_str_default(
-    env: Option<String>,
-    file: Option<String>,
-    default: String,
-) -> (String, Source) {
-    pick3(env, file, default)
-}
-
-fn pick_opt_u32(env: Option<u32>, file: Option<u32>) -> (Option<u32>, Source) {
-    pick_opt3(env, file)
+fn pick_extra_body(file: Option<ExtraBody>, auto: Option<ExtraBody>) -> (Option<ExtraBody>, Source) {
+    pick_opt_layers(vec![
+        (file, Source::File),
+        (auto, Source::Auto),
+    ])
 }
 
 type ExtraBody = serde_json::Map<String, serde_json::Value>;
-
-fn pick_extra_body(file: Option<ExtraBody>) -> (Option<ExtraBody>, Source) {
-    pick_opt3(None, file)
-}
-
-fn pick_u64(env: Option<u64>, file: Option<u64>, default: u64) -> (u64, Source) {
-    pick3(env, file, default)
-}
-
-fn pick_u32(env: Option<u32>, file: Option<u32>, default: u32) -> (u32, Source) {
-    pick3(env, file, default)
-}
-
-fn pick_u16(env: Option<u16>, file: Option<u16>, default: u16) -> (u16, Source) {
-    pick3(env, file, default)
-}
-
-fn pick_usize(env: Option<usize>, file: Option<usize>, default: usize) -> (usize, Source) {
-    pick3(env, file, default)
-}
-
-fn pick_bool(env: Option<bool>, default: bool) -> (bool, Source) {
-    match env {
-        Some(v) => (v, Source::Env),
-        None => (default, Source::Default),
-    }
-}
-
-/// Three-tier pick: env > file > default (the standard precedence for
-/// `config.json`-backed knobs).
-fn pick_f64_3(env: Option<f64>, file: Option<f64>, default: f64) -> (f64, Source) {
-    pick3(env, file, default)
-}
-
-/// Three-tier bool pick: env > file > default.
-fn pick_bool3(env: Option<bool>, file: Option<bool>, default: bool) -> (bool, Source) {
-    pick3(env, file, default)
-}
 
 /// The effective state dir (`CASTOR_STATE_DIR` or `~/.castor`). Public so
 /// error paths that run *before* a config load can still name the file.
@@ -1766,5 +2445,300 @@ mod tests {
         assert_eq!(l.config.effective_stop_command(), None);
         let l = load_case(&[("CASTOR_LAUNCH_COMMAND", "env-cmd")], None);
         assert_eq!(l.config.effective_launch_command(), Some("env-cmd"));
+    }
+
+    /// Load with env pairs plus optional user/auto `config.json` layers.
+    fn load_case3(
+        env: &[(&str, &str)],
+        file_json: Option<&str>,
+        auto_json: Option<&str>,
+    ) -> LoadedConfig {
+        let (dir, _guard) = tmp_dir();
+        if let Some(json) = file_json {
+            std::fs::write(dir.join("config.json"), json).unwrap();
+        }
+        if let Some(json) = auto_json {
+            std::fs::write(dir.join("auto_config.json"), json).unwrap();
+        }
+        let mut env: Vec<(String, String)> = env
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        if !env.iter().any(|(k, _)| k == "CASTOR_STATE_DIR") {
+            env.push(("CASTOR_STATE_DIR".to_string(), dir.display().to_string()));
+        }
+        load_with(move |k: &str| env.iter().find(|(ek, _)| ek == k).map(|(_, v)| v.clone()))
+            .unwrap()
+    }
+
+    /// The full four-tier precedence chain on one knob:
+    /// env > user file > auto file > default.
+    #[test]
+    fn four_tier_precedence_per_knob() {
+        // Default tier.
+        let l = load_case3(&[], None, None);
+        assert_eq!(l.config.bash_timeout_ms, 30_000);
+        assert_eq!(l.sources.bash_timeout_ms, Source::Default);
+        // Auto tier beats the default.
+        let l = load_case3(&[], None, Some("{\"bash_timeout_ms\": 1111}"));
+        assert_eq!(l.config.bash_timeout_ms, 1111);
+        assert_eq!(l.sources.bash_timeout_ms, Source::Auto);
+        // User file beats auto.
+        let l = load_case3(
+            &[],
+            Some("{\"bash_timeout_ms\": 2222}"),
+            Some("{\"bash_timeout_ms\": 1111}"),
+        );
+        assert_eq!(l.config.bash_timeout_ms, 2222);
+        assert_eq!(l.sources.bash_timeout_ms, Source::File);
+        // Env beats everything.
+        let l = load_case3(
+            &[("CASTOR_BASH_TIMEOUT_MS", "3333")],
+            Some("{\"bash_timeout_ms\": 2222}"),
+            Some("{\"bash_timeout_ms\": 1111}"),
+        );
+        assert_eq!(l.config.bash_timeout_ms, 3333);
+        assert_eq!(l.sources.bash_timeout_ms, Source::Env);
+    }
+
+    /// Every previously file-blind knob now resolves through all four tiers.
+    #[test]
+    fn runtime_tuning_knobs_resolve_across_layers() {
+        let l = load_case3(
+            &[],
+            None,
+            Some(concat!(
+                "{",
+                "\"turn_timeout_secs\": 111,",
+                "\"max_turn_reasoning_tokens\": 2222,",
+                "\"tool_spill_bytes\": 3333,",
+                "\"workspace_skeleton_prefix\": false,",
+                "\"dgi_admit_cache_size\": 4444,",
+                "\"bash_timeout_ms\": 5555,",
+                "\"bash_bg_promote_on_timeout\": false,",
+                "\"bash_bg_finish_nudges\": 4,",
+                "\"ast_gate_mode\": \"off\",",
+                "\"cpg_cache_enabled\": false,",
+                "\"compaction_precompute_lead_tokens\": 6666,",
+                "\"compaction_tail_share\": 0.9,",
+                "\"web_search_timeout_secs\": 7,",
+                "\"session_archive_after_days\": 8,",
+                "\"session_compression_level\": 3",
+                "}"
+            )),
+        );
+        assert_eq!(l.sources.turn_timeout_secs, Source::Auto);
+        assert_eq!(l.config.turn_timeout_secs, 111);
+        assert_eq!(l.config.max_turn_reasoning_tokens, 2222);
+        assert_eq!(l.config.tool_spill_bytes, 3333);
+        assert!(!l.config.workspace_skeleton_prefix);
+        assert_eq!(l.config.dgi_admit_cache_size, 4444);
+        assert_eq!(l.config.bash_timeout_ms, 5555);
+        assert!(!l.config.bash_bg_promote_on_timeout);
+        assert_eq!(l.config.bash_bg_finish_nudges, 4);
+        assert_eq!(l.config.ast_gate_mode, AstGateMode::Off);
+        assert!(!l.config.cpg_cache_enabled);
+        assert_eq!(l.config.compaction_precompute_lead_tokens, 6666);
+        assert!((l.config.compaction_tail_share - 0.9).abs() < f32::EPSILON);
+        assert_eq!(l.config.web_search_timeout_secs, 7);
+        assert_eq!(l.config.session_archive_after_days, 8);
+        assert_eq!(l.config.session_compression_level, 3);
+    }
+
+    /// Built-in defaults for every new and re-layered knob.
+    #[test]
+    fn defaults_for_runtime_tuning_knobs() {
+        let l = load_case3(&[], None, None);
+        assert_eq!(l.config.turn_timeout_secs, 600);
+        assert_eq!(l.config.max_turn_reasoning_tokens, 16384);
+        assert_eq!(l.config.tool_spill_bytes, 16_384);
+        assert!(l.config.workspace_skeleton_prefix);
+        assert_eq!(l.config.dgi_admit_cache_size, 256);
+        assert_eq!(l.config.bash_timeout_ms, 30_000);
+        assert!(l.config.bash_bg_promote_on_timeout);
+        assert_eq!(l.config.bash_bg_finish_nudges, 3);
+        assert_eq!(l.config.ast_gate_mode, AstGateMode::SpanWorsening);
+        assert!(l.config.cpg_cache_enabled);
+        assert_eq!(l.config.compaction_precompute_lead_tokens, 60_000);
+        assert!((l.config.compaction_tail_share - 0.4).abs() < f32::EPSILON);
+        assert_eq!(l.config.web_search_timeout_secs, 10);
+        assert_eq!(l.config.session_archive_after_days, 7);
+        assert_eq!(l.config.session_compression_level, 19);
+        assert_eq!(l.config.max_concurrent_tasks, 1);
+    }
+
+    /// The optional-knob tiers: env > user file > auto file > unset default.
+    #[test]
+    fn optional_knobs_honour_auto_layer() {
+        let l = load_case3(&[], None, Some("{\"model\": \"auto-model\"}"));
+        assert_eq!(l.config.model.as_deref(), Some("auto-model"));
+        assert_eq!(l.sources.model, Source::Auto);
+        let l = load_case3(
+            &[],
+            Some("{\"model\": \"file-model\"}"),
+            Some("{\"model\": \"auto-model\"}"),
+        );
+        assert_eq!(l.config.model.as_deref(), Some("file-model"));
+        assert_eq!(l.sources.model, Source::File);
+        let l = load_case3(
+            &[("CASTOR_MODEL", "env-model")],
+            None,
+            Some("{\"model\": \"auto-model\"}"),
+        );
+        assert_eq!(l.config.model.as_deref(), Some("env-model"));
+        assert_eq!(l.sources.model, Source::Env);
+        // Ports carry the auto layer too.
+        let l = load_case3(&[], None, Some("{\"ports\": {\"engine\": 19090}}"));
+        assert_eq!(l.config.ports.engine, 19090);
+        assert_eq!(l.sources.port_engine, Source::Auto);
+    }
+
+    /// An unknown key inside `auto_config.json` fails fast, exactly like
+    /// the user file.
+    #[test]
+    fn unknown_key_in_auto_file_fails() {
+        let (dir, _guard) = tmp_dir();
+        std::fs::write(dir.join("auto_config.json"), "{\"nope\": 1}").unwrap();
+        let err = load_with(|k| (k == "CASTOR_STATE_DIR").then(|| dir.display().to_string()))
+            .unwrap_err();
+        assert!(matches!(err, ConfigError::Parse { .. }), "{err:?}");
+    }
+
+    /// `format_json` renders values with provenance and redacts secrets.
+    #[test]
+    fn format_json_carries_provenance_and_redacts_secrets() {
+        let (dir, _guard) = tmp_dir();
+        std::fs::write(dir.join("config.json"), "{\"model\": \"m-file\", \"api_key\": \"sk-secret\"}").unwrap();
+        let loaded = load_with(|k| (k == "CASTOR_STATE_DIR").then(|| dir.display().to_string()))
+            .unwrap();
+        let json = format_json(&loaded);
+        assert_eq!(json["model"]["value"], serde_json::json!("m-file"));
+        assert_eq!(json["model"]["source"], serde_json::json!("file"));
+        assert_eq!(json["bash_timeout_ms"]["source"], serde_json::json!("default"));
+        assert_eq!(json["api_key"]["value"], serde_json::json!("***"));
+        assert!(config_get("no_such_key").is_err());
+    }
+
+    /// `parse_config_value` validates and normalizes every key family.
+    #[test]
+    fn parse_config_value_validates_per_key() {
+        assert_eq!(parse_config_value("bash_timeout_ms", "45000").unwrap(), serde_json::json!(45000));
+        assert_eq!(parse_config_value("dgi_enabled", "yes").unwrap(), serde_json::json!(true));
+        assert_eq!(
+            parse_config_value("ast_gate_mode", "off").unwrap(),
+            serde_json::json!("off")
+        );
+        assert_eq!(
+            parse_config_value("extra_body", "{\"a\": 1}").unwrap(),
+            serde_json::json!({"a": 1})
+        );
+        assert!(parse_config_value("bash_timeout_ms", "not-a-number").is_err());
+        assert!(parse_config_value("ast_gate_mode", "loud").is_err());
+        assert!(parse_config_value("extra_body", "[1,2]").is_err());
+        assert!(parse_config_value("no_such_key", "1").is_err());
+    }
+
+    /// The mutation commands write and remove keys atomically: set validates
+    /// then persists, unset removes, and reload observes the change. Driven
+    /// through an explicit state dir so the test never touches process env.
+    #[test]
+    fn config_set_then_unset_round_trips() {
+        let (dir, _guard) = tmp_dir();
+        let set = |key: &str, value: &str| set_key_in(&dir, key, value);
+        let unset = |key: &str| unset_key_in(&dir, key);
+
+        assert!(matches!(
+            set("bash_timeout_ms", "not-a-number"),
+            Err(ConfigError::InvalidValue { .. })
+        ));
+        assert!(matches!(
+            set("no_such_key", "1"),
+            Err(ConfigError::InvalidValue { .. })
+        ));
+        assert!(matches!(
+            set("ast_gate_mode", "loud"),
+            Err(ConfigError::InvalidValue { .. })
+        ));
+
+        let written = set("bash_timeout_ms", "45000").unwrap();
+        assert_eq!(written, serde_json::json!(45000));
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap())
+                .unwrap();
+        assert_eq!(raw["bash_timeout_ms"], serde_json::json!(45000));
+
+        // ports.engine lands under the nested `ports` object.
+        set("ports.engine", "19091").unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap())
+                .unwrap();
+        assert_eq!(raw["ports"]["engine"], serde_json::json!(19091));
+
+        // The written layer reloads through the injectable seam.
+        let loaded = load_with(|k| (k == "CASTOR_STATE_DIR").then(|| dir.display().to_string()))
+            .unwrap();
+        assert_eq!(loaded.config.bash_timeout_ms, 45_000);
+        assert_eq!(loaded.sources.bash_timeout_ms, Source::File);
+        assert_eq!(loaded.config.ports.engine, 19091);
+
+        assert!(unset("bash_timeout_ms").unwrap());
+        assert!(!unset("bash_timeout_ms").unwrap());
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap())
+                .unwrap();
+        assert!(raw.get("bash_timeout_ms").is_none());
+        // The nested port edit survives the unset.
+        assert_eq!(raw["ports"]["engine"], serde_json::json!(19091));
+    }
+
+    /// `config_set` against an explicit state dir (the command path resolves
+    /// the dir through `load()`; the test pins it directly).
+    fn set_key_in(
+        dir: &std::path::Path,
+        key: &str,
+        value: &str,
+    ) -> Result<serde_json::Value, ConfigError> {
+        let parsed = parse_config_value(key, value)?;
+        let path = dir.join("config.json");
+        let mut doc = if path.is_file() {
+            read_json_file(&path)?
+        } else {
+            serde_json::Map::new()
+        };
+        match key {
+            "ports.engine" | "ports.status" => {
+                let leaf = key.split('.').nth(1).unwrap();
+                let entry = doc
+                    .entry("ports".to_string())
+                    .or_insert_with(|| serde_json::json!({}));
+                let ports = entry.as_object_mut().ok_or(ConfigError::InvalidValue {
+                    key: "ports".to_string(),
+                    value: parsed.to_string(),
+                    reason: "`ports` must be an object".to_string(),
+                })?;
+                ports.insert(leaf.to_string(), parsed.clone());
+            }
+            other => {
+                doc.insert(other.to_string(), parsed.clone());
+            }
+        }
+        write_json_atomic(&path, &serde_json::Value::Object(doc))
+            .map_err(|e| ConfigError::Read { path, source: e })?;
+        Ok(parsed)
+    }
+
+    /// `config_unset` against an explicit state dir.
+    fn unset_key_in(dir: &std::path::Path, key: &str) -> Result<bool, ConfigError> {
+        let path = dir.join("config.json");
+        if !path.is_file() {
+            return Ok(false);
+        }
+        let mut doc = read_json_file(&path)?;
+        let removed = doc.remove(key).is_some();
+        if removed {
+            write_json_atomic(&path, &serde_json::Value::Object(doc))
+                .map_err(|e| ConfigError::Read { path, source: e })?;
+        }
+        Ok(removed)
     }
 }

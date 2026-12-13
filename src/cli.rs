@@ -60,8 +60,8 @@ pub enum Command {
         #[arg(long)]
         force: bool,
     },
-    /// Manage configuration
-    Config,
+    /// Inspect or modify configuration
+    Config(ConfigArgs),
     /// Install / register the Castor MCP server with a client
     Install {
         /// Target client: claude, antigravity, or all
@@ -131,9 +131,63 @@ pub enum Command {
     },
 }
 
+#[derive(Debug, clap::Args)]
+pub struct ConfigArgs {
+    /// Print the effective config as JSON (secrets redacted, with provenance)
+    #[arg(long)]
+    pub json: bool,
+    #[command(subcommand)]
+    pub action: Option<ConfigAction>,
+}
+
+#[derive(Debug, clap::Subcommand)]
+pub enum ConfigAction {
+    /// Print one key's effective value, provenance, and env override
+    Get { key: String },
+    /// Write one key into <state_dir>/config.json (validated, atomic)
+    Set { key: String, value: String },
+    /// Remove one key from <state_dir>/config.json
+    Unset { key: String },
+}
+
 /// Current wall-clock time as epoch milliseconds.
 fn now_epoch_ms() -> u64 {
     crate::platform::now_epoch_ms()
+}
+
+/// Dispatch `castor config`: effective-config rendering, JSON rendering, or
+/// one key read/write against `<state_dir>/config.json`.
+fn run_config(args: &ConfigArgs) -> Result<(), String> {
+    match &args.action {
+        None => {
+            if args.json {
+                let json = config::format_json_effective().map_err(|e| e.to_string())?;
+                println!("{}", serde_json::to_string_pretty(&json).map_err(|e| e.to_string())?);
+            } else {
+                config::print_effective().map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        }
+        Some(ConfigAction::Get { key }) => {
+            let (value, source) = config::config_get(key).map_err(|e| e.to_string())?;
+            println!("{} = {} [{}]", key, value, source.as_str());
+            Ok(())
+        }
+        Some(ConfigAction::Set { key, value }) => {
+            let written = config::config_set(key, value).map_err(|e| e.to_string())?;
+            println!("{key} = {written} (written to config.json)");
+            Ok(())
+        }
+        Some(ConfigAction::Unset { key }) => {
+            let removed = config::config_unset(key).map_err(|e| e.to_string())?;
+            if removed {
+                println!("{key} removed from config.json");
+            } else {
+                println!("{key} was not present in config.json");
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Run the `server` subcommand against the engine lifecycle.
@@ -575,8 +629,8 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        Command::Config => {
-            if let Err(e) = config::print_effective() {
+        Command::Config(args) => {
+            if let Err(e) = run_config(&args) {
                 eprintln!("castor: {e}");
                 std::process::exit(1);
             }
@@ -851,6 +905,17 @@ mod tests {
             max_turn_reasoning_tokens: 16384,
             tool_spill_bytes: 16384,
             workspace_skeleton_prefix: true,
+            dgi_admit_cache_size: 256,
+            bash_timeout_ms: 30_000,
+            bash_bg_promote_on_timeout: true,
+            bash_bg_finish_nudges: 3,
+            ast_gate_mode: config::AstGateMode::SpanWorsening,
+            cpg_cache_enabled: true,
+            compaction_precompute_lead_tokens: 60_000,
+            compaction_tail_share: 0.4,
+            web_search_timeout_secs: 10,
+            session_archive_after_days: 7,
+            session_compression_level: 19,
             extra_body: None,
             state_dir: state.root().to_path_buf(),
         }
