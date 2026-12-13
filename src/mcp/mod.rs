@@ -38,24 +38,23 @@ pub const TOOL_BASE_NAMES: [&str; 3] = [TOOL_COWORKER, TOOL_TASK, TOOL_SERVER];
 /// Input schema for the `coworker` tool.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct CoworkerParams {
-    /// Single-concern task, inquiry, or architectural instruction for the local peer engineer — the only channel for repository work. The cloud client never runs file, shell, git, cargo, test, or web tools against the repo itself; everything executes sandboxed here (code, diagnostics, and image/PDF inspection included).
+    /// Single-concern task, inquiry, or architectural instruction for the local peer engineer — the only channel for repository work.
     pub prompt: String,
-    /// Working directory for the peer's filesystem and shell tools (must be an explicit, valid directory). Cloud-side shell actions stay outside this sandbox: only the backgrounded task's wait command and host actions on paths outside this cwd are allowed.
+    /// Working directory for the peer's tools (must be an existing directory).
     pub cwd: String,
     /// Named persistent session ID (maintains KV-cache and conversation context across turns).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
-    /// Per-dispatch reasoning-effort tier (xhigh | high | medium | low). Run normal work at "high" so the peer has full deliberation budget for design arguments ("medium" at minimum for trivial tasks; avoid "low").
+    /// Per-dispatch reasoning-effort tier (xhigh | high | medium | low); default "high" for full deliberation budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
     /// Optional stdio extensions (e.g. `["uvx free-search-mcp"]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extensions: Option<Vec<String>>,
-    /// Explicit list of skill names to inject (there is no keyword
-    /// auto-matching: this is the only skill-selection mechanism).
+    /// Skill names to inject by name (there is no keyword auto-matching).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skills: Option<Vec<String>>,
-    /// Optional verification test/benchmark command.
+    /// Verification command the worker must run before reporting done.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_command: Option<String>,
     /// Task timeout in ms.
@@ -521,16 +520,16 @@ impl CastorMcpServer {
 
         // Honest background ack: the task is queued for a worker slot, not
         // "actively executing" — the ack must not contradict its own status
-        // line with a false live-execution claim.
+        // line with a false live-execution claim. The task id appears once
+        // as a field; the wait curl and CLI fallback name it by construction.
         let text = format!(
-            "### Castor Task Dispatched (Background Execution)\n\
-             - **Task ID**: `{task_id}` | **Session**: `{session_id}` | **Status**: `queued`\n\
-             - **Working Directory**: `{cwd}`\n\
-             Task `{task_id}` dispatched to a background worker; it will start \
-             executing when an execution slot is available.\n\
-             - **CLI Wait (Fallback)**: `castor wait {task_id}`\n\
-             - **Wait Command**: `{wait_cmd}`\n\
-             - **Status Command**: `{status_cmd}`"
+            "### Castor Task Queued (Background)\n\
+             - task_id: {task_id} | session: {session_id} | status: queued\n\
+             - cwd: {cwd}\n\
+             The task starts when an execution slot is available.\n\
+             - Wait: {wait_cmd}\n\
+             - CLI fallback: `castor wait <task_id>`\n\
+             - Status: `{status_cmd}`"
         );
 
         CallToolResult::success(vec![ContentBlock::text(text)])
@@ -967,10 +966,7 @@ fn status_text(
                 text.push('\n');
                 text.push_str(&live);
             }
-            text.push_str(&format!(
-                "\nWait (CLI fallback): castor wait {}\nWait: {wait}",
-                rec.id
-            ));
+            text.push_str(&format!("\nWait: {wait}"));
             text
         }
     }
@@ -1768,7 +1764,7 @@ mod tests {
         assert!(text.contains("status=queued"), "{text}");
         assert!(text.contains("turn=3"), "{text}");
         assert!(text.contains("prompt_tokens=1200"), "{text}");
-        assert!(text.contains("castor wait task_live"), "{text}");
+        assert!(text.contains("/task/task_live/wait?timeout_s=3600"), "{text}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2138,7 +2134,7 @@ mod tests {
         let rec = base();
         let text = status_text(&state, 18021, &rec);
         assert!(text.contains("status=queued"), "{text}");
-        assert!(text.contains("castor wait task_shape"), "{text}");
+        assert!(text.contains("/task/task_shape/wait?timeout_s=3600"), "{text}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

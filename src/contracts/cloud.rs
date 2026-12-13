@@ -197,26 +197,25 @@ actively executing.";
 /// `ServerParams` schema doc comments.
 pub const COWORKER_TOOL_DESCRIPTION: &str = "\
 Autonomous Senior Peer Engineer (Castor harness) — the sole executor of all \
-repository work: the cloud peer dispatches here instead of touching files, \
-git, cargo, tests, or the web itself. Executes single-concern slices across \
-a sandboxed environment: file I/O with native image & PDF inspection \
-(read_file, write_file, edit_file, list_dir, search_code), Git & Python via \
-the isolated shell (bash), and web research (web_search, web_fetch).";
+repository work; the cloud peer dispatches here instead of touching files, \
+git, cargo, tests, or the web itself. Runs single-concern slices in a \
+sandbox: file I/O with image & PDF inspection (read_file, write_file, \
+edit_file, list_dir, search_code), Git & Python via isolated bash, and web \
+research (web_search, web_fetch).";
 
 pub const COWORKER_TOOL_DESCRIPTION_AST: &str = "\
 Autonomous Senior Peer Engineer (Castor harness) — the sole executor of all \
-repository work: the cloud peer dispatches here instead of touching files, \
-git, cargo, tests, or the web itself. Executes single-concern slices across \
-a sandboxed environment: structural AST search/replace (ast_search, \
-ast_replace), file I/O with native image & PDF inspection (read_file, \
-write_file, edit_file, list_dir, search_code), Git & Python via the isolated \
-shell (bash), and web research (web_search, web_fetch).";
+repository work; the cloud peer dispatches here instead of touching files, \
+git, cargo, tests, or the web itself. Runs single-concern slices in a \
+sandbox: structural AST search/replace (ast_search, ast_replace), file I/O \
+with image & PDF inspection (read_file, write_file, edit_file, list_dir, \
+search_code), Git & Python via isolated bash, and web research (web_search, \
+web_fetch).";
 
 pub const TASK_TOOL_DESCRIPTION: &str = "\
-Manage coworker tasks and telemetry: inspect live turn metrics and output \
-(status), list tasks (list), view operational telemetry (stats), or cancel \
-tasks (cancel, cancel_all, kill). The cloud peer runs no repository work \
-directly — dispatch and observe here.";
+Manage coworker tasks and telemetry: live metrics and output (status), \
+list tasks (list), telemetry (stats), or cancel (cancel, cancel_all, kill). \
+The cloud peer dispatches work to the local peer and observes it here.";
 
 pub const SERVER_TOOL_DESCRIPTION: &str = "\
 Manage the local OpenAI-compatible serving engine lifecycle: check health \

@@ -150,8 +150,8 @@ async fn stdio_purity_initialize_and_tools_list() {
         .as_str()
         .unwrap_or("");
     assert!(
-        text.contains("Castor Task Dispatched"),
-        "coworker dispatch must return dispatch notification, got: {text}"
+        text.contains("Castor Task Queued"),
+        "coworker dispatch must return the background ack, got: {text}"
     );
 
     // Close stdin → server should exit cleanly.

@@ -521,15 +521,17 @@ async fn cancel_all_handler(State(server): State<StatusServer>) -> Response {
 /// worker's full final report so a >sync-window task never loses its
 /// complete response. Shared by the wait long-poll (terminal records) and
 /// the status endpoint.
+/// Serialize the terminal/active task payload for wait & status responses.
+/// `reason` and `output` appear only when set, so a completed record carries
+/// its full report exactly once (`output`) and never duplicates it as
+/// `reason`.
 fn task_response(rec: &TaskRecord) -> (StatusCode, String) {
     let now = now_ms();
     let elapsed_s = elapsed_seconds(rec, now);
-    let body = json!({
+    let mut body = json!({
         "found": true,
         "id": rec.id,
         "status": rec.status,
-        "reason": rec.reason,
-        "output": rec.output,
         "session_id": rec.session_id,
         "cwd": rec.cwd,
         "elapsed_s": elapsed_s,
@@ -537,6 +539,12 @@ fn task_response(rec: &TaskRecord) -> (StatusCode, String) {
         "started_at": rec.started_at,
         "ended_at": rec.ended_at,
     });
+    if let Some(reason) = &rec.reason {
+        body["reason"] = json!(reason);
+    }
+    if let Some(output) = &rec.output {
+        body["output"] = json!(output);
+    }
     (StatusCode::OK, body.to_string())
 }
 
@@ -1069,7 +1077,7 @@ mod tests {
         let rec = crate::task::registry::TaskRecord {
             id: "t1".into(),
             status: crate::task::registry::TaskStatus::Completed,
-            reason: Some("short".into()),
+            reason: None,
             output: Some("the full multi-paragraph report".into()),
             prompt: "p".into(),
             cwd: "/tmp".into(),
@@ -1087,7 +1095,81 @@ mod tests {
             v["output"],
             serde_json::json!("the full multi-paragraph report")
         );
-        assert_eq!(v["reason"], serde_json::json!("short"));
+        assert!(
+            v.get("reason").is_none(),
+            "completed wait payload must omit reason: {body}"
+        );
+    }
+
+    /// A failed record omits the null `output` and keeps its `reason`: the
+    /// wire shape never carries null-valued `reason`/`output` keys.
+    #[test]
+    fn task_response_omits_null_output_and_keeps_reason_on_failure() {
+        let rec = crate::task::registry::TaskRecord {
+            id: "t2".into(),
+            status: crate::task::registry::TaskStatus::Failed,
+            reason: Some("engine error".into()),
+            output: None,
+            prompt: "p".into(),
+            cwd: "/tmp".into(),
+            session_id: "s".into(),
+            pid: None,
+            pid_scope: None,
+            heartbeat: 0,
+            created_at: 0,
+            started_at: None,
+            ended_at: None,
+        };
+        let (_, body) = task_response(&rec);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["reason"], serde_json::json!("engine error"));
+        assert!(
+            v.get("output").is_none(),
+            "failed wait payload must omit null output: {body}"
+        );
+    }
+
+    /// End-to-end contract over HTTP: a completed `/task/:id/wait` JSON
+    /// omits `reason` (never duplicating `output`), and a failed wait
+    /// omits `output` while keeping its `reason`.
+    #[tokio::test]
+    async fn wait_json_never_doubles_output_and_omits_null_fields() {
+        let (state, _guard) = tmp_state();
+        let server = StatusServer::new(&state);
+        let reg = server.inner.registry.clone();
+        let addr = server.serve_ephemeral().await.unwrap();
+
+        let done = reg.create("do it", "/tmp", "s1").await.unwrap();
+        let report = "the full multi-paragraph report".to_string();
+        let _ = reg
+            .transition_with_output(
+                &done,
+                TaskStatus::Completed,
+                None,
+                Some(report.clone()),
+            )
+            .await
+            .unwrap();
+        let (_, body) = http_get(&addr, &format!("/task/{done}/wait")).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["output"], serde_json::json!(report));
+        assert!(
+            v.get("reason").is_none(),
+            "completed wait JSON must omit reason: {body}"
+        );
+
+        let failed = reg.create("do it", "/tmp", "s2").await.unwrap();
+        let _ = reg
+            .transition(&failed, TaskStatus::Failed, Some("engine error".into()))
+            .await
+            .unwrap();
+        let (_, body) = http_get(&addr, &format!("/task/{failed}/wait")).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["reason"], serde_json::json!("engine error"));
+        assert!(
+            v.get("output").is_none(),
+            "failed wait JSON must omit null output: {body}"
+        );
     }
 
     /// A dead pid (spawn a child, wait for it to exit).
@@ -1664,7 +1746,7 @@ mod tests {
         let output = run_wait_cli(&state, &id, 5, None).await.unwrap();
         let v: serde_json::Value = serde_json::from_str(&output).unwrap();
         assert_eq!(v["status"], "completed");
-        assert_eq!(v["reason"], "all done");
+        assert!(v.get("reason").is_none(), "completed wait must omit reason");
     }
 
     #[tokio::test]
@@ -1697,7 +1779,7 @@ mod tests {
             .unwrap();
         let v: serde_json::Value = serde_json::from_str(&output).unwrap();
         assert_eq!(v["status"], "completed");
-        assert_eq!(v["reason"], "http success");
+        assert!(v.get("reason").is_none(), "completed wait must omit reason");
     }
 
     #[tokio::test]
@@ -1726,7 +1808,7 @@ mod tests {
         let output = run_wait_cli(&state, &id, 5, Some(59999)).await.unwrap();
         let v: serde_json::Value = serde_json::from_str(&output).unwrap();
         assert_eq!(v["status"], "completed");
-        assert_eq!(v["reason"], "disk rescued");
+        assert!(v.get("reason").is_none(), "completed wait must omit reason");
     }
 
     /// Spin up an axum router on an ephemeral `127.0.0.1:0` and return the
@@ -1893,7 +1975,7 @@ mod tests {
         assert_eq!(status, 200);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["status"], "completed");
-        assert_eq!(v["reason"], "done elsewhere");
+        assert!(v.get("reason").is_none(), "completed wait must omit reason");
     }
 
     /// A corrupt task file on the wait path is a 400, never a 500 and never
@@ -2037,7 +2119,7 @@ mod tests {
         assert_eq!(status, 200);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["status"], "completed");
-        assert_eq!(v["reason"], "via disk");
+        assert!(v.get("reason").is_none(), "completed wait must omit reason");
     }
 
     /// The status endpoint's in-memory terminal fast path: a task completed
@@ -2059,7 +2141,7 @@ mod tests {
         assert_eq!(status, 200);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["status"], "completed");
-        assert_eq!(v["reason"], "done");
+        assert!(v.get("reason").is_none(), "completed status must omit reason");
     }
 
     /// `boot_reap` reconciles orphaned tasks and stale slot leases under the

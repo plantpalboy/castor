@@ -70,7 +70,10 @@ impl std::fmt::Display for TaskStatus {
 pub struct TaskRecord {
     pub id: String,
     pub status: TaskStatus,
-    /// Terminal reason (e.g. `"orphaned worker died"`); `None` while active.
+    /// Terminal reason: set only for non-completed terminal statuses
+    /// (`failed` / `cancelled` / `rejected_decomposition`, or a salvage note
+    /// on `completed_with_salvage`). `None` on clean `completed` records so
+    /// the full report is never duplicated on the wire. `None` while active.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// The worker's full final report (its last assistant message), persisted
@@ -415,7 +418,14 @@ impl TaskRegistry {
         }
 
         rec.status = new;
-        rec.reason = reason;
+        // `reason` is carried only by non-completed terminal statuses: a
+        // clean `completed` record keeps the full report in `output` alone,
+        // never duplicated as `reason`.
+        rec.reason = if new == TaskStatus::Completed {
+            None
+        } else {
+            reason
+        };
         // A non-terminal transition never clears a previously recorded
         // `output` (e.g. a salvaged report folded in before a follow-up
         // status stamp); only the terminal transition finalizes the record.
@@ -475,7 +485,15 @@ impl TaskRegistry {
         }
 
         rec.status = new;
-        rec.reason = reason;
+        // `reason` is carried only by non-completed terminal statuses (and
+        // salvage notes on `completed_with_salvage`): a clean `completed`
+        // record keeps the full report in `output` alone, never duplicated.
+        rec.reason = match (new, reason) {
+            (TaskStatus::Completed, _) => None,
+            (TaskStatus::CompletedWithSalvage, Some(r)) if output.is_none() => Some(r),
+            (TaskStatus::CompletedWithSalvage, _) => None,
+            (_, r) => r,
+        };
         rec.output = output;
         rec.heartbeat = now;
         if new == TaskStatus::Executing && rec.started_at.is_none() {
@@ -831,7 +849,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rec.output.as_deref(), Some(report));
-        assert_eq!(rec.reason.as_deref(), Some("short reason"));
+        assert_eq!(
+            rec.reason, None,
+            "a completed record must not duplicate the report as reason"
+        );
+        // The serialized record omits `reason` entirely: an async reader
+        // never sees the report twice.
+        let raw = serde_json::to_string(&rec).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(
+            v.get("reason").is_none(),
+            "completed record JSON must omit reason: {raw}"
+        );
         // A fresh registry read (disk mirror first) returns the full output.
         let reg2 = TaskRegistry::new(&state);
         let from_disk = reg2.get(&id).await.unwrap();

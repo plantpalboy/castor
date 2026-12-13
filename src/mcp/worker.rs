@@ -1085,10 +1085,13 @@ mod tests {
             .unwrap();
         assert_eq!(res, "Task successfully finished.");
 
-        // Verify task record is Completed.
+        // Verify task record is Completed. A clean completion carries the
+        // full report in `output` alone — `reason` stays empty so the
+        // report is never duplicated on the wire.
         let rec = registry.get(&task_id).await.unwrap();
         assert_eq!(rec.status, TaskStatus::Completed);
-        assert_eq!(rec.reason, Some("Task successfully finished.".to_string()));
+        assert_eq!(rec.output.as_deref(), Some("Task successfully finished."));
+        assert_eq!(rec.reason, None);
 
         // Verify event log was written.
         let logger = EventLogger::new(&state, "sess_1");
