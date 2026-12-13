@@ -393,6 +393,23 @@ mod bypass_tests {
     }
 
     #[test]
+    fn bypass_double_quoted_substitutions_blocked() {
+        // A double-quoted span still undergoes command substitution in bash:
+        // `$(...)` and backticks inside double quotes are live execution.
+        assert!(matches!(
+            validate("echo \"$(rm -rf /)\""),
+            Err(ShellPolicyError::ProtectedRoot(_, _))
+        ));
+        assert!(matches!(
+            validate("echo \"`rm -rf /home/user`\""),
+            Err(ShellPolicyError::ProtectedRoot(_, _))
+        ));
+        // A double-quoted span with no substitution is inert data.
+        assert!(validate("echo \"(rm -rf /)\"").is_ok());
+        assert!(validate("echo \"plain text\"").is_ok());
+    }
+
+    #[test]
     fn deeply_nested_groups_terminate() {
         assert!(matches!(
             validate("(((rm -rf /)))"),

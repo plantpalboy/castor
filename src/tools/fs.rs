@@ -838,7 +838,8 @@ impl FsExecutor {
         };
 
         // Byte spans of every matched site in `original`, in document order.
-        // The span-scoped AST gate scores only these regions (±2 lines).
+        // The span-scoped AST gate scores these regions plus the union of the
+        // post-edit inserted spans (±4-line cascade margin).
         let mut gate_spans: Vec<(usize, usize)> = Vec::new();
         // Per-site effective (original-spelling, replacement-spelling) pairs in
         // document order. Tier 1 (exact substring) replaces every occurrence
@@ -1102,32 +1103,44 @@ impl FsExecutor {
 
         // Span-scoped AST gate (`config.ast_gate_mode`): reject the edit ONLY
         // when it strictly increases the count of ERROR/MISSING nodes inside
-        // the edited span's line window (±2 lines around the matched region).
-        // Parser quirks elsewhere in the file — pre-existing breakage, macro
-        // bodies, embedded blocks — never veto a valid edit.
+        // the union of the pre-edit and post-edit line windows of every
+        // replacement site, each expanded by a ±4-line cascade margin so a
+        // deleted brace whose ERROR nodes cascade slightly below the edit is
+        // still caught. Parser quirks elsewhere in the file — pre-existing
+        // breakage, macro bodies, embedded blocks — never veto a valid edit.
         // `AstGateMode::Off` commits every edit that matched.
         #[cfg(feature = "ast")]
         if self.ast_gate_mode != crate::config::AstGateMode::Off {
-            let windows: Vec<(usize, usize)> = gate_spans
-                .iter()
-                .map(|(start, end)| {
-                    let start_line = original[..*start].matches('\n').count() + 1;
-                    let end_byte = (*end).min(original.len());
-                    let end_line = original[..end_byte].matches('\n').count() + 1;
-                    (start_line, end_line.max(start_line))
-                })
-                .collect();
+            // One window per matched site: the union of the matched region's
+            // line span in the pre-edit text and the inserted text's line span
+            // in the post-edit text, padded by ±4 lines on both ends. Walked
+            // in post-edit order: `effective_pairs` is reverse-document order,
+            // so the cursor advances through `updated` backwards.
+            let mut windows: Vec<(usize, usize)> = Vec::new();
+            let mut cursor = updated.len();
+            for (pre, post) in gate_spans.iter().zip(effective_pairs.iter()) {
+                let pre_start = pre.0;
+                let pre_end = pre.1.min(original.len());
+                let start_line = original[..pre_start].matches('\n').count() + 1;
+                let end_line = original[..pre_end].matches('\n').count() + 1;
+                let post_end = cursor;
+                let post_start = cursor.saturating_sub(post.1.len());
+                let post_start_line = updated[..post_start].matches('\n').count() + 1;
+                let post_end_line = updated[..post_end.min(updated.len())]
+                    .matches('\n')
+                    .count()
+                    + 1;
+                cursor = post_start;
+                let lo = start_line.min(post_start_line).saturating_sub(4);
+                let hi = end_line.max(post_end_line) + 4;
+                windows.push((lo, hi));
+            }
             let span_errors = |text: &str| -> usize {
                 windows
                     .iter()
                     .map(|(lo, hi)| {
-                        super::ast::count_syntax_errors_in_span(
-                            &resolved,
-                            text,
-                            lo.saturating_sub(2),
-                            hi.saturating_add(2),
-                        )
-                        .unwrap_or(0)
+                        super::ast::count_syntax_errors_in_span(&resolved, text, *lo, *hi)
+                            .unwrap_or(0)
                     })
                     .sum()
             };
@@ -1554,9 +1567,12 @@ impl FsExecutor {
 
     /// Recovery hint for a 0-match `edit_file` failure. Three stages, in
     /// order:
-    /// 1. If `replacement` is already present in the file, say so — the edit
-    ///    was already applied (or the target was stale), so the caller can
-    ///    skip it instead of retrying.
+    /// 1. If `replacement` is already present in the file — and is specific
+    ///    enough to identify (at least 12 chars, or multi-line) — say so: the
+    ///    edit was already applied (or the target was stale), so the caller
+    ///    can skip it instead of retrying. Short single-token replacements
+    ///    occur naturally in unedited files, so they never claim prior
+    ///    application.
     /// 2. Score every file window of the target's line count by
     ///    whitespace-insensitive line overlap and embed ±3 lines of numbered
     ///    context around the best window.
@@ -1564,7 +1580,8 @@ impl FsExecutor {
     ///    overlap signal), fall back to the first up-to-10 nearest numbered
     ///    lines so the caller still sees file content to correct against.
     fn miss_hint(original: &str, target: &str, replacement: &str) -> String {
-        if !replacement.is_empty() && original.contains(replacement) {
+        let specific = replacement.len() >= 12 || replacement.contains('\n');
+        if specific && !replacement.is_empty() && original.contains(replacement) {
             return " The replacement text is already present in the file — this edit appears to have been applied already; verify before retrying."
                 .to_string();
         }

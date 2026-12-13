@@ -1027,23 +1027,39 @@ impl WebClient {
         let status = resp.status();
         // One retry on transient server-side failures (5xx): a single retry
         // after a short injectable backoff covers the momentary-overload case
-        // without amplifying a genuinely broken endpoint.
+        // without amplifying a genuinely broken endpoint. The final URL is
+        // re-checked against the SSRF guard before the retry: the redirect
+        // chain may have steered it into a blocked address since the last
+        // hop check.
         let mut resp = if status.is_server_error() {
             tokio::time::sleep(self.fetch_retry_backoff).await;
             match reqwest::Url::parse(&final_url) {
-                Ok(retry_url) => self
-                    .client
-                    .get(retry_url)
-                    .header(
-                        "Accept",
-                        "text/html,application/xhtml+xml,application/pdf;q=0.9,application/json;q=0.8,text/plain;q=0.7,*/*;q=0.5",
-                    )
-                    .send()
-                    .await
-                    // The retry itself failed at transport level: surface the
-                    // original server response, which is the more actionable
-                    // error.
-                    .unwrap_or(resp),
+                Ok(retry_url) => {
+                    #[cfg(any(test, feature = "castor-test-support"))]
+                    if !self.allow_loopback
+                        && let Err(e) = self.check_ssrf(&retry_url, &final_url).await
+                    {
+                        return Err(e);
+                    }
+                    #[cfg(not(any(test, feature = "castor-test-support")))]
+                    self.check_ssrf(&retry_url, &final_url).await?;
+                    match self
+                        .client
+                        .get(retry_url)
+                        .header(
+                            "Accept",
+                            "text/html,application/xhtml+xml,application/pdf;q=0.9,application/json;q=0.8,text/plain;q=0.7,*/*;q=0.5",
+                        )
+                        .send()
+                        .await
+                    {
+                        // The retry itself failed at transport level: surface
+                        // the original server response, which is the more
+                        // actionable error.
+                        Ok(retried) => retried,
+                        Err(_) => resp,
+                    }
+                }
                 Err(_) => resp,
             }
         } else {

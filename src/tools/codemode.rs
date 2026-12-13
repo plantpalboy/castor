@@ -2,15 +2,17 @@
 //!
 //! A lazy, per-session persistent Python 3 worker executes model-written code
 //! over newline-delimited JSON-RPC on the worker's saved original stdin/stdout:
-//! the bootstrap redirects `sys.stdout` / `sys.stderr` into `io.StringIO`, so
-//! user `print()` can never corrupt protocol framing. The Python globals
-//! namespace persists across turns of the same session; the last expression of
-//! each chunk is evaluated (via Python `ast`) and its value returned. A
-//! `tools` proxy exposes the built-in Castor tools (`read_file`, `edit_file`,
-//! `write_file`, `list_dir`, `search_code`, `ast_search`, `ast_replace`,
-//! `bash`, `web_search`, `web_fetch`) and routes each call synchronously back
-//! into the Rust [`CompositeExecutor`], preserving the full sandbox, AST gate,
-//! and shell scanner enforcement. Recursive `tools.execute` is refused.
+//! the bootstrap redirects `sys.stdout` / `sys.stderr` into `io.StringIO`, and
+//! `sys.stdin` into an empty `io.StringIO` (stdin is a request-only channel),
+//! so user `print()` or `input()` can never corrupt protocol framing. The
+//! Python globals namespace persists across turns of the same session; the
+//! last expression of each chunk is evaluated (via Python `ast`) and its value
+//! returned. A `tools` proxy exposes the built-in Castor tools (`read_file`,
+//! `edit_file`, `write_file`, `list_dir`, `search_code`, `ast_search`,
+//! `ast_replace`, `bash`, `web_search`, `web_fetch`) and routes each call
+//! synchronously back into the Rust [`CompositeExecutor`], preserving the full
+//! sandbox, AST gate, and shell scanner enforcement. Recursive `tools.execute`
+//! and any proxy name outside `PROXY_TOOLS` are refused.
 //!
 //! Output is capped at [`MAX_OUTPUT_BYTES`] (16 KiB) with a truncation notice.
 //! Failures report the exact error plus the most recent
@@ -59,7 +61,7 @@ tools.execute is refused. Output is capped at 16 KiB; failures list the \
 already-executed ran_calls so retries never duplicate side effects.";
 
 /// The built-in tools the worker's `tools` proxy exposes. Recursive `execute`
-/// is never part of the proxy.
+/// and every name outside this list are refused by the worker.
 pub const PROXY_TOOLS: [&str; 10] = [
     "read_file",
     "edit_file",
@@ -72,6 +74,16 @@ pub const PROXY_TOOLS: [&str; 10] = [
     "web_search",
     "web_fetch",
 ];
+
+/// The `PROXY_TOOLS` list rendered as a Python set literal, embedded in the
+/// worker bootstrap so the allowlist exists exactly once.
+fn proxy_tools_py_set() -> String {
+    let items: Vec<String> = PROXY_TOOLS
+        .iter()
+        .map(|t| format!("'{t}'"))
+        .collect();
+    format!("{{{}}}", items.join(", "))
+}
 
 /// Resolve the Python 3 interpreter for this platform: `python` on Windows,
 /// `python3` elsewhere.
@@ -87,8 +99,10 @@ pub fn python_interpreter() -> &'static str {
 /// `python -u -X utf8 -c <BOOTSTRAP>` with cwd = the workspace root.
 ///
 /// It saves the original stdout binary layer, redirects `sys.stdout` /
-/// `sys.stderr` into `io.StringIO` so user `print()` never corrupts protocol
-/// framing, then serves newline-delimited JSON-RPC: one request line
+/// `sys.stderr` into `io.StringIO`, and `sys.stdin` into an empty
+/// `io.StringIO` (the request channel is read in Rust, so user `input()` can
+/// never consume protocol lines), then serves newline-delimited JSON-RPC: one
+/// request line
 /// `{"id":1,"source":...}` (or `{"id":1,"ok":...,"result"/"error":...}` when
 /// delivering the answer of a parked `tools` call) per turn, one response
 /// line per turn. Response shapes:
@@ -103,7 +117,8 @@ pub fn python_interpreter() -> &'static str {
 /// Source semantics: the chunk compiles in `exec` mode; when its final
 /// statement is a bare expression, its value (not `None`) is appended to the
 /// turn output as its repr (or as the string itself). User code may append
-/// text to the `castor_out` global to add to the turn output.
+/// text to the `castor_out` global to add to the turn output. `__PROXY_TOOLS__`
+/// is substituted with the `PROXY_TOOLS` set literal at spawn time.
 const BOOTSTRAP: &str = r#"
 import sys, io, ast, json, builtins, traceback
 
@@ -117,15 +132,33 @@ def _w(obj):
 
 sys.stdout = io.StringIO()
 sys.stderr = io.StringIO()
+# User code reading stdin gets an empty stream (an `input()` call hits EOF
+# instead of consuming the request channel); the server loop below reads the
+# real stdin directly.
+sys.stdin = io.StringIO()
 
 ran_calls = []
+_ledger_seq = 0
+
+def _record(name):
+    # Each entry's number is its position in the ledger at call time; the
+    # list itself is bounded so a long session cannot grow it without limit.
+    global _ledger_seq
+    _ledger_seq += 1
+    ran_calls.append({'n': _ledger_seq, 'tool': name, 'args': {}})
+    if len(ran_calls) > 64:
+        del ran_calls[0]
+    return _ledger_seq
+
 g = {'__name__': '__main__', '__builtins__': builtins, 'tools': None, 'ran_calls': ran_calls}
+
+PROXY_TOOLS = __PROXY_TOOLS__
 
 class _Tools:
     def __getattr__(self, name):
         def call(*args, **kwargs):
-            if name == 'execute':
-                raise RuntimeError('recursive tools.execute is refused')
+            if name == 'execute' or name not in PROXY_TOOLS:
+                raise RuntimeError('tool not exposed through the proxy: ' + name)
             if len(args) == 1 and isinstance(args[0], dict) and not kwargs:
                 merged = dict(args[0])
             else:
@@ -133,9 +166,10 @@ class _Tools:
                 if args:
                     merged['path'] = args[0]
             args_json = json.dumps(merged, default=str)
-            ran_calls.append({'n': len(ran_calls) + 1, 'tool': name, 'args': json.loads(args_json)})
-            _w({'tool_call': name, 'id': len(ran_calls), 'args_json': args_json})
-            reply = json.loads(sys.stdin.readline())
+            n = _record(name)
+            ran_calls[-1]['args'] = json.loads(args_json)
+            _w({'tool_call': name, 'id': n, 'args_json': args_json})
+            reply = json.loads(sys.__stdin__.readline())
             if not reply.get('ok', False):
                 err = str(reply.get('error') or 'tool call failed')
                 raise RuntimeError('tool call failed: ' + err)
@@ -174,7 +208,9 @@ def _run(src):
     return {'err': err, 'out': out, 'err_out': err_out}
 
 while True:
-    _line = sys.stdin.readline()
+    # The real stdin, read directly: the `sys.stdin` global belongs to user
+    # code and may have been rebound.
+    _line = sys.__stdin__.readline()
     if not _line:
         break
     try:
@@ -278,6 +314,7 @@ impl Worker {
     /// Spawn the Python worker, trying `python`/`python3` spellings in
     /// platform-preferred order.
     async fn spawn(workspace_root: &Path) -> Result<Self, ToolError> {
+        let bootstrap = BOOTSTRAP.replace("__PROXY_TOOLS__", &proxy_tools_py_set());
         let candidates = if cfg!(windows) {
             ["python", "python3"]
         } else {
@@ -290,7 +327,7 @@ impl Worker {
                 .arg("-X")
                 .arg("utf8")
                 .arg("-c")
-                .arg(BOOTSTRAP)
+                .arg(&bootstrap)
                 .current_dir(workspace_root)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -475,6 +512,9 @@ async fn run_request(
                 .unwrap_or_else(|| json!({ "id": 1, "source": code }));
             let mut line = request.to_string();
             line.push('\n');
+            // The worker's request channel is its real stdin: the bootstrap
+            // rebinds the `sys.stdin` global for user code, so protocol lines
+            // go to `sys.__stdin__` directly.
             worker
                 .stdin
                 .write_all(line.as_bytes())
@@ -615,9 +655,12 @@ mod tests {
     async fn failure_lists_capped_ran_calls() {
         let (ws, _guard) = temp_workspace();
         let exec = CompositeExecutor::new(&ws, None).unwrap();
+        // 200 proxy calls exceed the 64-entry retention cap: the ledger must
+        // stay bounded, the failure report must still show the newest entries,
+        // and the worker must survive the loop.
         let out = run(
             &exec,
-            "for i in range(12):\n    tools.list_dir()\nraise ValueError('boom')",
+            "for i in range(200):\n    tools.list_dir()\nraise ValueError('boom')",
         )
         .await
         .unwrap();
@@ -626,11 +669,33 @@ mod tests {
             out.contains("ran_calls already executed"),
             "ledger listed: {out}"
         );
-        // Capped at the 10 most recent: entries 3..=12 shown, 1..=2 dropped.
-        assert!(out.contains("12. list_dir"), "last entry shown: {out}");
-        assert!(out.contains("3. list_dir"), "cap window start: {out}");
-        assert!(!out.contains("\n1. list_dir"), "oldest dropped: {out}");
-        assert!(!out.contains("\n2. list_dir"), "oldest dropped: {out}");
+        // Capped at the 10 most recent: entries 191..=200 shown, older dropped.
+        assert!(out.contains("200. list_dir"), "last entry shown: {out}");
+        assert!(out.contains("191. list_dir"), "cap window start: {out}");
+        assert!(
+            !out.contains("\n190. list_dir"),
+            "entries outside the window are dropped: {out}"
+        );
+        assert!(
+            run(&exec, "len(ran_calls)").await.unwrap() == "64",
+            "the ledger retains at most 64 entries"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_refuses_unlisted_tools_and_input_cannot_read_stdin() {
+        let (ws, _guard) = temp_workspace();
+        let exec = CompositeExecutor::new(&ws, None).unwrap();
+        let out = run(&exec, "tools.job_output(job_id='x')").await.unwrap();
+        assert!(
+            out.contains("not exposed through the proxy"),
+            "unlisted tool refused: {out}"
+        );
+        let out = run(&exec, "input()").await.unwrap();
+        assert!(
+            out.contains("EOF when reading a line"),
+            "stdin is an empty StringIO: {out}"
+        );
     }
 
     #[tokio::test]
@@ -663,7 +728,7 @@ mod tests {
         let exec = CompositeExecutor::new(&ws, None).unwrap();
         let out = run(&exec, "tools.execute(code='print(1)')").await.unwrap();
         assert!(
-            out.contains("recursive tools.execute is refused"),
+            out.contains("not exposed through the proxy"),
             "recursion refused: {out}"
         );
     }

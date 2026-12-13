@@ -227,6 +227,9 @@ impl CompositeExecutor {
             message: format!("unknown job_id: {job_id}"),
         })?;
         let wait_ms = args.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+        // Clamp the wait to the tool layer's own ceiling: a caller-supplied
+        // duration can never park a tool call beyond one minute.
+        let wait_ms = wait_ms.min(60_000);
         if wait_ms > 0 {
             job.wait_exit(Duration::from_millis(wait_ms)).await;
         }
@@ -417,7 +420,7 @@ pub fn builtin_tool_schemas() -> Vec<ToolSchema> {
                 "type": "object",
                 "properties": {
                     "job_id": { "type": "string", "description": "Job id returned by bash (run_in_background or timeout promotion)" },
-                    "wait_ms": { "type": "integer", "description": "Wait up to this many milliseconds for the job to exit before reading (default: 0)" },
+                    "wait_ms": { "type": "integer", "description": "Wait up to this many milliseconds for the job to exit before reading (default: 0; clamped to 60000)" },
                     "tail_lines": { "type": "integer", "description": "Keep only the last N lines per stream (default: 80; 0 omits stream bodies)" }
                 },
                 "required": ["job_id"]
@@ -1342,13 +1345,27 @@ mod tests {
             .unwrap_or_default()
             .to_string();
         assert!(!job_id.is_empty());
-        let observed = executor
+        // Poll under a 5s deadline: the first background output read races the
+        // child's startup, and a chatty scheduler can stretch that under full
+        // parallel test load.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut observed = executor
             .execute(
                 "job_output",
                 &format!("{{\"job_id\": \"{job_id}\", \"wait_ms\": 50}}"),
             )
             .await
             .unwrap();
+        while !observed.text.contains("BG_SPACES") && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            observed = executor
+                .execute(
+                    "job_output",
+                    &format!("{{\"job_id\": \"{job_id}\", \"wait_ms\": 50}}"),
+                )
+                .await
+                .unwrap();
+        }
         assert!(
             observed.text.contains("BG_SPACES"),
             "spaced-cwd job output must stream: {}",

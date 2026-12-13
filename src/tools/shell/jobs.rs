@@ -48,12 +48,38 @@ struct JobState {
     /// `KILL_ON_JOB_CLOSE`. Kept alive for the lifetime of the registry entry;
     /// dropping it closes the handle and KILL_ON_JOB_CLOSE takes the tree down.
     #[cfg(windows)]
-    #[allow(dead_code)]
     job: Option<crate::platform::ProcessJob>,
     /// The child's pid, captured before the handle moves out.
     pid: u32,
     /// Wall-clock start instant, used for the registry's `active_jobs` ages.
     started: Instant,
+}
+
+impl JobState {
+    /// Terminate the child's whole process tree: POSIX `killpg` on the child's
+    /// process group, Windows `TerminateJobObject` on the child's job falling
+    /// back to `kill_process_tree` on the pid. Safe on an already-exited
+    /// child; a killed child makes its exit waiter's `wait()` complete, which
+    /// records the exit code and wakes every parked waiter.
+    fn terminate_tree(&self) {
+        #[cfg(unix)]
+        {
+            let pid = self.pid as i32;
+            if pid > 0 {
+                unsafe {
+                    libc::killpg(pid, libc::SIGKILL);
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            if let Some(job) = self.job.as_ref() {
+                job.terminate(137);
+            } else if self.pid > 0 {
+                crate::platform::kill_process_tree(self.pid);
+            }
+        }
+    }
 }
 
 /// A registered background job: a handle to its registry state.
@@ -112,15 +138,18 @@ impl BackgroundJob {
     }
 
     /// Wait until the child exits (or the wait deadline elapses), then return
-    /// the exit code. A deadline elapse while still running yields `None`.
+    /// the exit code. A deadline elapse while still running yields `None`. The
+    /// deadline is computed once, so a chatty job cannot stretch the wait past
+    /// the caller's budget.
     pub async fn wait_exit(&self, timeout: Duration) -> Option<i32> {
+        let deadline = tokio::time::Instant::now() + timeout;
         loop {
             if let Some(code) = self.exit_code() {
                 return Some(code);
             }
             tokio::select! {
                 _ = self.state.done.notified() => {}
-                _ = tokio::time::sleep(timeout) => return self.exit_code(),
+                _ = tokio::time::sleep_until(deadline) => return self.exit_code(),
             }
         }
     }
@@ -150,11 +179,25 @@ impl BackgroundJob {
     }
 
     /// Terminate the whole process tree: POSIX `killpg` on the child's process
-    /// group, Windows `TerminateJobObject` on the child's job. Safe to call on
-    /// an already-exited job. The kill is recorded as an immediate non-zero
-    /// exit so `active_jobs` drops the job without waiting for the exit
-    /// waiter to observe the signal.
+    /// group, Windows `TerminateJobObject` on the child's job, falling back to
+    /// `kill_process_tree` on the pid. Only jobs that have not exited are
+    /// signalled — an exited job's pid may already be recycled by another
+    /// process. The kill is recorded as an immediate non-zero exit so
+    /// `active_jobs` drops the job without waiting for the exit waiter to
+    /// observe the signal.
     pub fn kill(&self) {
+        {
+            let code = self.state.exit_code.lock().unwrap_or_else(|e| e.into_inner());
+            if code.is_some() {
+                return;
+            }
+        }
+        #[cfg(windows)]
+        {
+            if let Some(job) = self.state.job.as_ref() {
+                job.terminate(137);
+            }
+        }
         #[cfg(unix)]
         {
             let pid = self.state.pid as i32;
@@ -164,11 +207,9 @@ impl BackgroundJob {
                 }
             }
         }
-        #[cfg(windows)]
-        {
-            if self.state.pid > 0 {
-                crate::platform::kill_process_tree(self.state.pid);
-            }
+        #[cfg(not(unix))]
+        if self.state.pid > 0 {
+            crate::platform::kill_process_tree(self.state.pid);
         }
         let mut code = self.state.exit_code.lock().unwrap_or_else(|e| e.into_inner());
         if code.is_none() {
@@ -236,24 +277,7 @@ impl BackgroundJobRegistry {
 
         {
             let state = Arc::clone(&state);
-            tokio::spawn(async move {
-                let child = state.child.lock().await.take();
-                let Some(mut child) = child else {
-                    return;
-                };
-                match child.wait().await {
-                    Ok(status) => {
-                        *state.exit_code.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some(status.code().unwrap_or(1));
-                    }
-                    // A wait error means the child handle was lost or already
-                    // reaped; record a non-zero exit so waiters never park.
-                    Err(_) => {
-                        *state.exit_code.lock().unwrap_or_else(|e| e.into_inner()) = Some(1);
-                    }
-                }
-                state.done.notify_waiters();
-            });
+            tokio::spawn(wait_for_exit(state));
         }
 
         let id = self.next_id();
@@ -308,22 +332,7 @@ impl BackgroundJobRegistry {
 
         {
             let state = Arc::clone(&state);
-            tokio::spawn(async move {
-                let child = state.child.lock().await.take();
-                let Some(mut child) = child else {
-                    return;
-                };
-                match child.wait().await {
-                    Ok(status) => {
-                        *state.exit_code.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some(status.code().unwrap_or(1));
-                    }
-                    Err(_) => {
-                        *state.exit_code.lock().unwrap_or_else(|e| e.into_inner()) = Some(1);
-                    }
-                }
-                state.done.notify_waiters();
-            });
+            tokio::spawn(wait_for_exit(state));
         }
 
         let id = self.next_id();
@@ -388,16 +397,26 @@ impl BackgroundJobRegistry {
     }
 
     /// Terminate every live job tree and drop their handles. Called on
-    /// registry drop so no background child outlives the session: the Job
-    /// Object handles close with KILL_ON_JOB_CLOSE firing tree-wide, and the
-    /// direct `start_kill` covers POSIX process groups and any job-less child.
+    /// registry drop so no background child outlives the session: every job
+    /// without a recorded exit code is terminated by process-group kill /
+    /// Windows Job Object / process-tree kill — including the jobs whose
+    /// exit-waiter task already took the `Child` handle — then each job's
+    /// waiter and pump handles are aborted. The remaining `Child` handles
+    /// drop under `kill_on_drop` semantics, and Windows Job Object handles
+    /// close with KILL_ON_JOB_CLOSE firing tree-wide.
     pub fn shutdown_all(&self) {
-        let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        for state in jobs.values() {
-            if let Ok(mut child) = state.child.try_lock()
-                && let Some(child) = child.as_mut()
-            {
-                let _ = child.start_kill();
+        let jobs: Vec<Arc<JobState>> = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for state in jobs {
+            state.terminate_tree();
+            let mut pumps = state.pumps.lock().unwrap_or_else(|e| e.into_inner());
+            for pump in pumps.drain(..) {
+                pump.abort();
             }
         }
     }
@@ -423,6 +442,28 @@ impl Drop for BackgroundJobRegistry {
     fn drop(&mut self) {
         self.shutdown_all();
     }
+}
+
+/// Exit waiter: takes the child handle exactly once, records its exit code
+/// (or a non-zero fallback when the handle was lost), and wakes every waiter.
+/// Killing the process tree through the job state releases the `wait()` call.
+async fn wait_for_exit(state: Arc<JobState>) {
+    let child = state.child.lock().await.take();
+    let Some(mut child) = child else {
+        return;
+    };
+    match child.wait().await {
+        Ok(status) => {
+            *state.exit_code.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(status.code().unwrap_or(1));
+        }
+        // A wait error means the child handle was lost or already reaped;
+        // record a non-zero exit so waiters never park.
+        Err(_) => {
+            *state.exit_code.lock().unwrap_or_else(|e| e.into_inner()) = Some(1);
+        }
+    }
+    state.done.notify_waiters();
 }
 
 /// Stream a child pipe into the job's bounded buffer until EOF, then wake any
@@ -480,6 +521,7 @@ pub async fn spawn_background(
     command.arg("-c").arg(cmd).current_dir(&resolved);
     command.stdout(std::process::Stdio::piped());
     command.stderr(std::process::Stdio::piped());
+    command.kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
 
@@ -554,14 +596,12 @@ mod tests {
         let job = spawn_background(&registry, "sleep 300", &dir).await.unwrap();
         assert!(job.is_running());
         job.kill();
-        let code = job.wait_exit(Duration::from_secs(10)).await;
-        // Signalled or killed children report no exit code; either way the job
-        // must reach a terminal state within the window.
+        job.wait_exit(Duration::from_secs(10)).await;
+        // The exit waiter records the signal death as a terminal exit code.
         assert!(
-            job.wait_exit(Duration::from_millis(100)).await.is_some() || code.is_none_or(|_| true),
-            "a killed sleeper must terminate"
+            job.exit_code().is_some(),
+            "a killed sleeper must reach a terminal exit code"
         );
-        tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(
             !crate::platform::pid_alive(job.pid()),
             "the sleeper pid must be dead after kill: {}",
@@ -569,7 +609,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn registry_drop_kills_running_children() {
         let (dir, _guard) = temp_dir("castor_jobs_drop");
         let pid;
@@ -578,6 +618,9 @@ mod tests {
             let job = spawn_background(&registry, "sleep 300", &dir).await.unwrap();
             pid = job.pid();
             assert!(crate::platform::pid_alive(pid));
+            // Let the exit-waiter task take the `Child` handle: shutdown must
+            // still terminate the tree by pid, not rely on the handle.
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(
