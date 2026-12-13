@@ -1249,6 +1249,87 @@ mod tests {
         );
     }
 
+    /// The exact production promotion scenario: a Python one-liner prints
+    /// before the foreground timeout promotes it to `job-0`, sleeps past the
+    /// promotion instant, then prints again. Both markers must reach the job
+    /// and the job must transition to `exited (0)`.
+    #[tokio::test]
+    async fn promoted_python_marker_survives_promotion_and_exits_clean() {
+        let (ws, _guard) = temp_workspace();
+        let executor = CompositeExecutor::new(&ws, None).expect("failed to create executor");
+        // `python3` is the Unix spelling; the Windows host resolves `python`.
+        let command = if cfg!(windows) {
+            "python -c \"import time; print('BEFORE_PROMO', flush=True); time.sleep(4); print('AFTER_PROMO_OK', flush=True)\""
+        } else {
+            "python3 -c \"import time; print('BEFORE_PROMO', flush=True); time.sleep(4); print('AFTER_PROMO_OK', flush=True)\""
+        };
+        let promoted = executor
+            .execute(
+                "bash",
+                &serde_json::json!({"command": command, "timeout_ms": 2500}).to_string(),
+            )
+            .await
+            .expect("promotion returns Ok, not a tool error");
+        assert!(
+            promoted.text.contains("Command moved to background (job_id: "),
+            "expected the promotion notice: {}",
+            promoted.text
+        );
+        let job_id = promoted
+            .text
+            .split("job_id: ")
+            .nth(1)
+            .and_then(|rest| rest.split([',', ')']).next())
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        assert!(!job_id.is_empty(), "promotion notice must carry a job_id");
+
+        // The pre-promotion marker is already captured; the post-promotion
+        // marker can only arrive through the capture tasks that outlive the
+        // promotion. Poll with bounded waits until the job exits: a single
+        // long `wait_ms` would mask a job whose exit waiter never fires.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut observed = executor
+            .execute(
+                "job_output",
+                &format!("{{\"job_id\": \"{job_id}\", \"wait_ms\": 2000}}"),
+            )
+            .await
+            .expect("job_output on a promoted job succeeds");
+        while !observed.text.contains("exited with code") && tokio::time::Instant::now() < deadline {
+            observed = executor
+                .execute(
+                    "job_output",
+                    &format!("{{\"job_id\": \"{job_id}\", \"wait_ms\": 2000}}"),
+                )
+                .await
+                .expect("job_output on a promoted job succeeds");
+        }
+        assert!(
+            observed.text.contains("BEFORE_PROMO"),
+            "pre-promotion stdout must land in the job: {}",
+            observed.text
+        );
+        assert!(
+            observed.text.contains("AFTER_PROMO_OK"),
+            "post-promotion stdout must land in the job: {}",
+            observed.text
+        );
+        assert!(
+            observed.text.contains("exited with code 0"),
+            "the job must transition to a clean exit: {}",
+            observed.text
+        );
+        // An exited job leaves the active list.
+        let list = executor.execute("job_list", "{}").await.unwrap();
+        assert!(
+            !list.text.contains(&job_id),
+            "an exited job must leave job_list: {}",
+            list.text
+        );
+    }
+
     /// `run_in_background: true` spawns directly into the registry; `job_list`
     /// shows it and `job_kill` terminates the sleeper cleanly.
     #[tokio::test]

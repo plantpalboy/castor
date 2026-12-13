@@ -523,7 +523,10 @@ pub async fn execute(
             c
         }
     };
-    cmd_builder.stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd_builder
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     #[cfg(unix)]
     cmd_builder.process_group(0);
@@ -639,7 +642,15 @@ pub async fn execute(
         }
     }
 
-    let mut child = cmd_builder.spawn()?;
+    let mut child;
+    {
+        // A promoted child outlives this frame: if the registry or the runtime
+        // shuts down while it is still running, the handle dropping must take
+        // the child (and its whole Windows job tree) down with it instead of
+        // leaving an orphan that keeps the captured pipes open forever.
+        cmd_builder.kill_on_drop(true);
+        child = cmd_builder.spawn()?;
+    }
     #[cfg(windows)]
     let mut _job = child
         .raw_handle()

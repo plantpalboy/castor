@@ -5,6 +5,8 @@
 //! launch command parsed down to the underlying engine binary (path, mtime,
 //! size, sha256 prefix) and its CLI flags — with secret flag values redacted.
 //! Remote engines without a launch command record just the connection facts;
+//! leading shell wrappers (`cmd`/`cmd.exe` `/c`|`/k`, `sh`/`bash` with
+//! optional `-c`, `powershell`/`pwsh` with `-File`) are unwrapped first, then
 //! local launcher scripts (`.bat` / `.cmd` / `.sh`) are unwrapped one level to
 //! the executable they invoke, bounded to 64 KiB of script text.
 //!
@@ -74,6 +76,10 @@ pub fn engine_provenance_from_config(config: &Config) -> EngineProvenance {
 
     if let Some(cmd) = launch_command.as_deref() {
         let (bin, flags) = parse_command_line(cmd);
+        // Shell wrappers (`cmd /c …`, `bash -c …`, `pwsh -File …`) only
+        // forward to the real target: unwrap them before the launcher probe
+        // so provenance resolves the engine binary, not the interpreter.
+        let (bin, flags) = unwrap_shell_wrapper(bin, flags);
         if let Some(p) = bin {
             if is_launcher_script(&p) {
                 // Unwrap one launcher level; an unparseable launcher keeps the
@@ -124,6 +130,64 @@ fn is_launcher_script(path: &Path) -> bool {
         path.extension().and_then(|e| e.to_str()),
         Some("bat") | Some("cmd") | Some("sh")
     )
+}
+
+/// Strip a leading shell-wrapper invocation so the remaining `(program,
+/// flags)` name the real launch target. Handles `cmd`/`cmd.exe` with a
+/// `/c` or `/k` switch, `sh`/`bash` with `-c` (the script string is parsed
+/// recursively), and `powershell`/`pwsh` with `-File`/`-f`. Commands that
+/// are not a recognized wrapper are returned unchanged.
+fn unwrap_shell_wrapper(bin: Option<PathBuf>, flags: Vec<String>) -> (Option<PathBuf>, Vec<String>) {
+    let base = bin
+        .as_ref()
+        .map(|p| {
+            p.file_stem()
+                .map(|s| s.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_else(|| p.to_string_lossy().to_ascii_lowercase())
+        })
+        .unwrap_or_default();
+    match base.as_str() {
+        "cmd" => {
+            // `cmd [/d] [/e:off] [/v] … /c|/k <command>`: the first `/c` or
+            // `/k` switch introduces the command to run.
+            if let Some(pos) = flags.iter().position(|f| {
+                let head = f.trim_start_matches('/');
+                (head.eq_ignore_ascii_case("c") || head.eq_ignore_ascii_case("k")) && !f.contains(':')
+            }) {
+                return parse_command_line(&flags[pos + 1..].join(" "));
+            }
+            (bin, flags)
+        }
+        "sh" | "bash" => {
+            // `sh [-c|-lc] <command>`: with `-c` the command string is the
+            // next token and is parsed recursively; without it the next token
+            // is a script path the launcher probe already handles.
+            if flags
+                .first()
+                .is_some_and(|f| f == "-c" || f == "-lc")
+                && flags.len() > 1
+            {
+                return parse_command_line(&flags[1]);
+            }
+            (bin, flags)
+        }
+        "powershell" | "pwsh" => {
+            // `powershell[-exe] [-NoProfile …] -File <script> [args…]`: the
+            // `-File` token introduces the script; its arguments belong to
+            // the script invocation.
+            let file_pos = flags.iter().position(|f| {
+                let lower = f.to_ascii_lowercase();
+                lower == "-file" || lower == "-f"
+            });
+            if let Some(pos) = file_pos
+                && let Some(script) = flags.get(pos + 1)
+            {
+                return (Some(PathBuf::from(script)), flags[pos + 2..].to_vec());
+            }
+            (bin, flags)
+        }
+        _ => (bin, flags),
+    }
 }
 
 /// Split a command line into program + arguments with Windows-style quoting
@@ -422,6 +486,46 @@ mod tests {
         // prefix is stripped so the resolved binary is the engine itself.
         assert_eq!(bin, PathBuf::from("/opt/engines/vllm"));
         assert_eq!(flags, vec!["--model", "/srv/m", "--port", "8080"]);
+    }
+
+    #[test]
+    fn cmd_c_bat_wrapper_resolves_inner_binary_provenance() {
+        let dir = crate::platform::TempDirGuard::new("castor_prov_cmd_c");
+        let bin = dir.path().join("seppia-like.exe");
+        std::fs::write(&bin, b"engine payload for cmd /c provenance").unwrap();
+        let script = write_script(
+            dir.path(),
+            "start_engine.bat",
+            &format!(
+                "@echo off\r\nrem launch the engine\r\n\"{}\" --ctx 500224 --port 18020\r\n",
+                bin.to_string_lossy()
+            ),
+        );
+        let mut config = isolated_config();
+        config.launch_command = Some(format!(
+            "cmd /c {}",
+            script.to_string_lossy()
+        ));
+        let prov = engine_provenance_from_config(&config);
+        assert_eq!(
+            prov.binary_path.as_deref(),
+            Some(bin.to_string_lossy().as_ref()),
+            "cmd /c <bat> must unwrap to the inner engine binary, got: {:?}",
+            prov.binary_path
+        );
+        let (_, _, sha) = binary_fingerprint(&bin);
+        assert_eq!(
+            prov.binary_sha256_prefix.as_deref(),
+            sha.as_deref(),
+            "sha256 prefix must be the inner binary's"
+        );
+        assert_eq!(
+            prov.cli_flags,
+            vec!["--ctx".to_string(), "500224".to_string(), "--port".to_string(), "18020".to_string()],
+            "cli_flags must come from the inner invocation, got: {:?}",
+            prov.cli_flags
+        );
+        crate::config::remove_isolated_cfg_dir(&config.state_dir);
     }
 
     #[test]
