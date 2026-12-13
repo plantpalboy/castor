@@ -130,26 +130,45 @@ pub const CPG_CONTEXT_CHAR_CAP: usize = 10_000;
 /// Retrieve top relevant code symbols using the Code Property Graph & PageRank
 /// and format them into a bounded prompt context block (hard-capped at
 /// [`CPG_CONTEXT_CHAR_CAP`] characters).
+///
+/// `cache_enabled` gates the process-local graph cache: when false the graph
+/// is rebuilt from the live tree on every call and nothing is cached.
 #[cfg(feature = "ast")]
-pub fn build_prompt_retrieved_context(workspace: &Path, prompt: &str) -> String {
-    let graph = crate::tools::graph::CodePropertyGraph::build_from_workspace_for_prompt(
-        workspace, 120, prompt,
-    );
+pub fn build_prompt_retrieved_context(
+    workspace: &Path,
+    prompt: &str,
+    cache_enabled: bool,
+) -> String {
+    let graph = if cache_enabled {
+        crate::tools::graph::CodePropertyGraph::build_from_workspace_for_prompt(
+            workspace, 120, prompt,
+        )
+    } else {
+        // Bypass: build directly from the live tree, never consulting or
+        // populating the process-local cache.
+        crate::tools::graph::CodePropertyGraph::build_from_workspace_for_prompt_uncached(
+            workspace, 120, prompt,
+        )
+    };
     let relevant = graph.retrieve_relevant_symbols(prompt, 8);
     crate::tools::graph::render_graph_context(&relevant, CPG_CONTEXT_CHAR_CAP)
 }
 
 #[cfg(not(feature = "ast"))]
-pub fn build_prompt_retrieved_context(_workspace: &Path, _prompt: &str) -> String {
+pub fn build_prompt_retrieved_context(_workspace: &Path, _prompt: &str, _cache_enabled: bool) -> String {
     String::new()
 }
 
 /// Build workspace skeleton augmented with PageRank-retrieved code context
 /// when a prompt is provided.
-pub fn build_workspace_skeleton_with_prompt(workspace: &Path, prompt: Option<&str>) -> String {
+pub fn build_workspace_skeleton_with_prompt(
+    workspace: &Path,
+    prompt: Option<&str>,
+    cpg_cache_enabled: bool,
+) -> String {
     let mut base = build_workspace_skeleton(workspace);
     if let Some(p) = prompt {
-        let ctx = build_prompt_retrieved_context(workspace, p);
+        let ctx = build_prompt_retrieved_context(workspace, p, cpg_cache_enabled);
         if !ctx.is_empty() {
             base.push('\n');
             base.push_str(&ctx);
@@ -161,6 +180,39 @@ pub fn build_workspace_skeleton_with_prompt(workspace: &Path, prompt: Option<&st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With the cache disabled the graph is rebuilt from the live tree on
+    /// every call: the retrieved context always reflects the current file
+    /// contents, and the shared cache stays untouched.
+    #[cfg(feature = "ast")]
+    #[test]
+    fn cpg_cache_disabled_bypasses_and_sees_live_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(
+            tmp.path().join("a.rs"),
+            "pub fn cache_probe_original() {}\n",
+        )
+        .unwrap();
+        let prompt = "cache_probe_original";
+
+        let first = build_prompt_retrieved_context(tmp.path(), prompt, false);
+        assert!(first.contains("cache_probe_original"), "{first}");
+
+        fs::write(
+            tmp.path().join("a.rs"),
+            "pub fn cache_probe_renamed() {}\n",
+        )
+        .unwrap();
+        let second = build_prompt_retrieved_context(tmp.path(), prompt, false);
+        assert!(
+            second.contains("cache_probe_renamed"),
+            "a disabled cache must reflect the live tree: {second}"
+        );
+        assert!(
+            !second.contains("cache_probe_original"),
+            "the stale symbol must not survive a disabled-cache rebuild: {second}"
+        );
+    }
 
     #[test]
     fn tool_output_spill_below_threshold_returns_unchanged() {

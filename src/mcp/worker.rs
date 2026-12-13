@@ -270,6 +270,7 @@ pub async fn build_user_turn_augmentation(
     skeleton_enabled: bool,
     prompt: &str,
     test_command: Option<&str>,
+    cpg_cache_enabled: bool,
 ) -> String {
     let mut aug = String::new();
 
@@ -280,7 +281,11 @@ pub async fn build_user_turn_augmentation(
         let workspace_root = workspace_root.to_path_buf();
         let prompt = prompt.to_string();
         let ctx = tokio::task::spawn_blocking(move || {
-            runner::skeleton::build_prompt_retrieved_context(&workspace_root, &prompt)
+            runner::skeleton::build_prompt_retrieved_context(
+                &workspace_root,
+                &prompt,
+                cpg_cache_enabled,
+            )
         })
         .await
         .unwrap_or_default();
@@ -604,6 +609,7 @@ pub async fn run_job_with_engine(
         false,
         &spec.prompt,
         spec.test_command.as_deref(),
+        config.cpg_cache_enabled,
     )
     .await;
     // The user message: the raw prompt when there is no augmentation (preserves
@@ -2013,7 +2019,7 @@ mod tests {
         // is strictly binary and injects none), the augmentation is empty, so
         // the caller uses the raw prompt (preserving the fresh `[system, user]`
         // byte shape).
-        let empty_aug = build_user_turn_augmentation(&root, false, prompt_a, None).await;
+        let empty_aug = build_user_turn_augmentation(&root, false, prompt_a, None, true).await;
         assert!(
             empty_aug.is_empty(),
             "no CPG context and no DGI advisory -> empty augmentation"
@@ -2039,7 +2045,7 @@ mod tests {
         .unwrap();
 
         let prompt = "Need the calculate_sum implementation";
-        let aug = build_user_turn_augmentation(tmp.path(), true, prompt, None).await;
+        let aug = build_user_turn_augmentation(tmp.path(), true, prompt, None, true).await;
 
         assert!(
             !aug.is_empty(),
@@ -2108,7 +2114,7 @@ mod tests {
         let skeleton = "[Workspace Skeleton]\n- src/\n";
         let sys = build_worker_system_prompt(&root, false, skeleton, "");
         let cmd = "cargo test --lib";
-        let aug = build_user_turn_augmentation(&root, false, "fix the parser", Some(cmd)).await;
+        let aug = build_user_turn_augmentation(&root, false, "fix the parser", Some(cmd), true).await;
 
         assert!(
             aug.contains("[Required Verification Command]"),
@@ -2126,7 +2132,7 @@ mod tests {
         );
 
         // Whitespace-only commands are ignored (no empty contract block).
-        let blank = build_user_turn_augmentation(&root, false, "p", Some("   ")).await;
+        let blank = build_user_turn_augmentation(&root, false, "p", Some("   "), true).await;
         assert!(
             blank.is_empty(),
             "a blank test_command adds nothing: {blank}"

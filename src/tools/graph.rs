@@ -12,10 +12,12 @@
 //! (hard-capped at 10,000 characters) in the Turn-1 workspace skeleton,
 //! eliminating blind grepping and preventing partial-fix regressions.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ast_grep_core::Node;
 use ast_grep_core::tree_sitter::LanguageExt;
@@ -380,8 +382,8 @@ impl CodePropertyGraph {
     /// canonicalization fails); [`collect_source_files`] then skips symlinks and
     /// any directory whose canonical path escapes the canonical root, so
     /// traversal can never read files outside the workspace.
-    pub fn build_from_workspace(workspace_root: &Path, max_files: usize) -> Self {
-        Self::build_with_options(
+    pub fn build_from_workspace(workspace_root: &Path, max_files: usize) -> Arc<Self> {
+        Self::build_cached(
             workspace_root,
             max_files,
             CollectOptions {
@@ -398,9 +400,9 @@ impl CodePropertyGraph {
         workspace_root: &Path,
         max_files: usize,
         prompt: &str,
-    ) -> Self {
+    ) -> Arc<Self> {
         let query = PromptQuery::parse(prompt);
-        Self::build_with_options(
+        Self::build_cached(
             workspace_root,
             max_files,
             CollectOptions {
@@ -410,6 +412,64 @@ impl CodePropertyGraph {
         )
     }
 
+    /// Same as [`build_from_workspace_for_prompt`] but bypassing the
+    /// process-local graph cache: always rebuilds from the live tree and
+    /// never populates the cache.
+    pub fn build_from_workspace_for_prompt_uncached(
+        workspace_root: &Path,
+        max_files: usize,
+        prompt: &str,
+    ) -> Arc<Self> {
+        let query = PromptQuery::parse(prompt);
+        Arc::new(Self::build_with_options(
+            workspace_root,
+            max_files,
+            CollectOptions {
+                include_evals: query.wants_evals,
+                include_tests: query.wants_tests,
+            },
+        ))
+    }
+
+    /// Cache-aware build: returns the cached `Arc` when the entry for
+    /// `(canon_root, max_files, include_evals, include_tests)` still matches
+    /// the live file-set signature; otherwise rebuilds and replaces it.
+    fn build_cached(
+        workspace_root: &Path,
+        max_files: usize,
+        options: CollectOptions,
+    ) -> Arc<Self> {
+        // Canonicalize the root once so symlink containment is checked against
+        // a fully resolved base; fall back to the raw path if it cannot be
+        // resolved.
+        let canon_root =
+            dunce::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+        let key = GraphCacheKey {
+            canon_root: canon_root.clone(),
+            max_files,
+            include_evals: options.include_evals,
+            include_tests: options.include_tests,
+        };
+        let mut files = Vec::new();
+        collect_source_files(&canon_root, &mut files, max_files, &canon_root, options);
+        let signature = fingerprint_set(&files, &canon_root);
+        {
+            let mut cache = graph_cache().lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(graph) = cache.get(&key, signature) {
+                return graph;
+            }
+        }
+        let graph = Arc::new(Self::build_with_options(&canon_root, max_files, options));
+        // An unverifiable file set is simply never cached.
+        if let Some(signature) = signature {
+            graph_cache()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(key, GraphCacheEntry { graph: graph.clone(), signature });
+        }
+        graph
+    }
+
     fn build_with_options(
         workspace_root: &Path,
         max_files: usize,
@@ -417,20 +477,17 @@ impl CodePropertyGraph {
     ) -> Self {
         let mut graph = Self::new();
 
-        // Canonicalize the root once so symlink containment is checked against a
-        // fully resolved base; fall back to the raw path if it cannot be resolved.
-        let canon_root =
-            dunce::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+        let canon_root = workspace_root;
 
         let mut files = Vec::new();
-        collect_source_files(&canon_root, &mut files, max_files, &canon_root, options);
+        collect_source_files(canon_root, &mut files, max_files, canon_root, options);
 
         // Pass 1: index every file first so the symbol table is complete.
         let mut pending: Vec<(Range<usize>, String)> = Vec::new();
         for path in files {
             if let Ok(content) = fs::read_to_string(&path) {
                 let rel = path
-                    .strip_prefix(&canon_root)
+                    .strip_prefix(canon_root)
                     .unwrap_or(&path)
                     .to_path_buf();
                 let range = graph.index_file(&rel, &content);
@@ -1199,9 +1256,197 @@ fn collect_source_files(
     }
 }
 
+/// The query key of a cached graph: the canonical workspace root plus the
+/// collection options that shaped it.
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct GraphCacheKey {
+    canon_root: PathBuf,
+    max_files: usize,
+    include_evals: bool,
+    include_tests: bool,
+}
+
+/// A cached build: the shared graph plus the deterministic signature of the
+/// file set it was built from, re-verified against the live tree on every
+/// lookup.
+#[derive(Clone)]
+struct GraphCacheEntry {
+    graph: Arc<CodePropertyGraph>,
+    signature: u64,
+}
+
+/// Process-local bounded graph cache with least-recently-used eviction,
+/// shared across all `ast` callers.
+#[derive(Default)]
+struct GraphCache {
+    entries: HashMap<GraphCacheKey, GraphCacheEntry>,
+    /// Oldest first; every access moves a key to the back.
+    lru: VecDeque<GraphCacheKey>,
+}
+
+impl GraphCache {
+    /// Fetch a still-valid entry (signature re-verified against the live
+    /// file set) and mark it most-recently-used.
+    fn get(&mut self, key: &GraphCacheKey, live_signature: Option<u64>) -> Option<Arc<CodePropertyGraph>> {
+        let valid = live_signature == self.entries.get(key).map(|e| e.signature);
+        if !valid {
+            self.entries.remove(key);
+            self.lru.retain(|k| k != key);
+            return None;
+        }
+        self.lru.retain(|k| k != key);
+        self.lru.push_back(key.clone());
+        Some(self.entries.get(key).expect("validated above").graph.clone())
+    }
+
+    /// Insert a fresh entry, evicting least-recently-used entries past the
+    /// bound.
+    fn insert(&mut self, key: GraphCacheKey, entry: GraphCacheEntry) {
+        self.lru.retain(|k| k != &key);
+        self.lru.push_back(key.clone());
+        self.entries.insert(key, entry);
+        while self.entries.len() > GRAPH_CACHE_MAX_ENTRIES {
+            if let Some(oldest) = self.lru.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+static GRAPH_CACHE: OnceLock<Mutex<GraphCache>> = OnceLock::new();
+
+fn graph_cache() -> &'static Mutex<GraphCache> {
+    GRAPH_CACHE.get_or_init(Default::default)
+}
+
+/// Maximum retained entries in the process-local graph cache; eviction is
+/// least-recently-used.
+const GRAPH_CACHE_MAX_ENTRIES: usize = 8;
+
+/// Deterministic per-file fingerprint: rel path, mtime nanos, byte length.
+fn fingerprint(path: &Path, canon_root: &Path) -> Option<u64> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let rel = path
+        .strip_prefix(canon_root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    rel.hash(&mut hasher);
+    mtime.hash(&mut hasher);
+    meta.len().hash(&mut hasher);
+    Some(hasher.finish())
+}
+
+/// Signature of the whole collected file set, or `None` when any file's
+/// metadata cannot be read (never cache an unverifiable set).
+fn fingerprint_set(files: &[PathBuf], canon_root: &Path) -> Option<u64> {
+    let mut set = std::collections::hash_map::DefaultHasher::new();
+    for path in files {
+        fingerprint(path, canon_root)?.hash(&mut set);
+    }
+    Some(set.finish())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Test seam: reset the process-wide graph cache.
+    fn clear_graph_cache() {
+        graph_cache().lock().unwrap().entries.clear();
+        graph_cache().lock().unwrap().lru.clear();
+    }
+
+    /// A repeated build over an unchanged tree returns the identical cached
+    /// `Arc` (pointer identity) in well under the rebuild cost.
+    #[test]
+    fn cpg_cache_hit_returns_same_arc_fast() {
+        clear_graph_cache();
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join("lib.rs"),
+            "pub fn alpha() { beta(); }\npub fn beta() {}\n",
+        )
+        .unwrap();
+
+        let first = CodePropertyGraph::build_from_workspace(tmp.path(), 1000);
+        let start = std::time::Instant::now();
+        let second = CodePropertyGraph::build_from_workspace(tmp.path(), 1000);
+        let elapsed = start.elapsed();
+
+        assert!(Arc::ptr_eq(&first, &second), "a hit must reuse the cached Arc");
+        assert!(
+            elapsed < std::time::Duration::from_millis(1),
+            "a cache hit must be sub-millisecond, took {elapsed:?}"
+        );
+        clear_graph_cache();
+    }
+
+    /// Editing an indexed file changes the signature: the next build is a
+    /// fresh `Arc` carrying the edit.
+    #[test]
+    fn cpg_cache_invalidated_by_file_edit() {
+        clear_graph_cache();
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("a.rs"), "pub fn original() {}\n").unwrap();
+
+        let first = CodePropertyGraph::build_from_workspace(tmp.path(), 1000);
+        assert!(first.nodes.iter().any(|n| n.name == "original"));
+
+        // Past mtime granularity, then a distinguishable edit: the signature
+        // must change even when the byte length is coincidentally similar.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(tmp.path().join("a.rs"), "pub fn renamed() {}\n\n").unwrap();
+
+        let second = CodePropertyGraph::build_from_workspace(tmp.path(), 1000);
+        assert!(
+            !Arc::ptr_eq(&first, &second),
+            "a file edit must rebuild, not reuse the cached Arc"
+        );
+        assert!(second.nodes.iter().any(|n| n.name == "renamed"));
+        clear_graph_cache();
+    }
+
+    /// The cache is bounded: after more distinct roots than the cap, the
+    /// cache holds at most the cap and the oldest entry is evicted.
+    #[test]
+    fn cpg_cache_is_bounded_and_evicts() {
+        clear_graph_cache();
+        let base = tempfile::tempdir().unwrap();
+        let mut roots = Vec::new();
+        for i in 0..(GRAPH_CACHE_MAX_ENTRIES + 2) {
+            let root = base.path().join(format!("ws{i}"));
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("m.rs"), format!("pub fn sym{i}() {{}}\n")).unwrap();
+            roots.push(root);
+        }
+        let mut arcs = Vec::new();
+        for root in &roots {
+            arcs.push(CodePropertyGraph::build_from_workspace(root, 100));
+        }
+        assert!(graph_cache().lock().unwrap().len() <= GRAPH_CACHE_MAX_ENTRIES);
+        // The oldest root was evicted: rebuilding it produces a fresh Arc.
+        let rebuilt = CodePropertyGraph::build_from_workspace(&roots[0], 100);
+        assert!(
+            !Arc::ptr_eq(&arcs[0], &rebuilt),
+            "an evicted root must rebuild"
+        );
+        clear_graph_cache();
+    }
 
     #[test]
     fn test_graph_add_file_rust() {

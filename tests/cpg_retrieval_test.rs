@@ -87,12 +87,12 @@ fn test_cpg_context_rendering_bounded_token_cap() {
         "pub fn calculate_sum(a: i32, b: i32) -> i32 { a + b }\npub fn calculate_product(a: i32, b: i32) -> i32 { a * b }\n",
     ).unwrap();
 
-    let ctx = build_prompt_retrieved_context(tmp.path(), "Need calculate_sum implementation");
+    let ctx = build_prompt_retrieved_context(tmp.path(), "Need calculate_sum implementation", true);
     assert!(ctx.contains("[Retrieved Code Context]"));
     assert!(ctx.contains("calculate_sum"));
     assert!(ctx.len() <= 10_000);
 
-    let skel = build_workspace_skeleton_with_prompt(tmp.path(), Some("Need calculate_sum"));
+    let skel = build_workspace_skeleton_with_prompt(tmp.path(), Some("Need calculate_sum"), true);
     assert!(skel.contains("[Workspace Skeleton]"));
     assert!(skel.contains("[Retrieved Code Context]"));
 }
@@ -128,12 +128,12 @@ fn test_cpg_explicit_file_path_beats_evals_and_proxy_hubs() {
     )
     .unwrap();
 
-    let ctx_wait = build_prompt_retrieved_context(root, "Fix timeout bug in src/task/wait.rs");
+    let ctx_wait = build_prompt_retrieved_context(root, "Fix timeout bug in src/task/wait.rs", true);
     assert!(ctx_wait.contains("src/task/wait.rs#"));
     assert!(!ctx_wait.contains("evals/"));
     assert!(!ctx_wait.contains("mock_upstream_handler"));
 
-    let ctx_web = build_prompt_retrieved_context(root, "Investigate web.rs fetch logic");
+    let ctx_web = build_prompt_retrieved_context(root, "Investigate web.rs fetch logic", true);
     assert!(ctx_web.contains("src/tools/web.rs#"));
     assert!(!ctx_web.contains("evals/"));
 }
