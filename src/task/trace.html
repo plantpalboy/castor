@@ -3338,8 +3338,9 @@
       el('stripDecode').textContent = activeTps.decodeTps;
       el('stripTokens').textContent = `${fmtTokens(metrics.prompt_tokens || 0)} / ${fmtTokens(metrics.completion_tokens || 0)}`;
 
-      // Rationale
-      const reasoningText = (dispatch?.content || '').trim();
+      // Rationale: the engine's streamed reasoning text when present; the
+      // visible assistant content only as the last-resort fallback.
+      const reasoningText = (dispatch?.reasoning_content || dispatch?.content || '').trim();
       const reasoningTokens = metrics.reasoning_tokens || 0;
       const rationaleEl = el('execRationaleText');
       if (reasoningText) {

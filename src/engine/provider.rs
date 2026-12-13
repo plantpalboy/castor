@@ -1450,42 +1450,27 @@ async fn enrich_engine_timing_seppia(
     if SEPPIA_UNSUPPORTED_BASE_URLS.lock().unwrap().contains(&base) {
         return;
     }
-    // A completed completion is not committed to `/v1/stats` or `/v1/logs`
-    // the instant `[DONE]` reaches the stream: the first probe can observe
-    // a pre-commit snapshot (stale `last_request`, missing log record). The
-    // check retries with short backoff and returns on the first exact match.
-    const FLUSH_RACE_RETRIES: usize = 3;
-    const FLUSH_RACE_BACKOFF: [Duration; 3] = [
-        Duration::from_millis(15),
-        Duration::from_millis(30),
-        Duration::from_millis(60),
-    ];
-    for (attempt, backoff) in (0..FLUSH_RACE_RETRIES).zip(FLUSH_RACE_BACKOFF) {
-        match seppia_probe_stats(client, response_id).await {
-            SeppiaEnrich::Stats(last) => {
-                if let Some(t) = seppia_timing_from_value(&last)
-                    && apply_seppia_timing(timing, &t, prompt_tokens, completion_tokens)
-                {
-                    return;
-                }
+    // The fallback is a single fast probe: one attempt, no retry loop. When
+    // the engine has not committed its per-request record yet, the completion
+    // proceeds without enrichment — an exact metric is either measured
+    // exactly or left absent.
+    match seppia_probe_stats(client, response_id).await {
+        SeppiaEnrich::Stats(last) => {
+            if let Some(t) = seppia_timing_from_value(&last) {
+                apply_seppia_timing(timing, &t, prompt_tokens, completion_tokens);
             }
-            SeppiaEnrich::StatsMismatch => {
-                if let Some(id) = response_id
-                    && let Some(t) = seppia_probe_logs(client, id).await
-                    && apply_seppia_timing(timing, &t, prompt_tokens, completion_tokens)
-                {
-                    return;
-                }
-            }
-            SeppiaEnrich::Unsupported => {
-                SEPPIA_UNSUPPORTED_BASE_URLS.lock().unwrap().insert(base);
-                return;
-            }
-            SeppiaEnrich::Failed => {}
         }
-        if attempt + 1 < FLUSH_RACE_RETRIES {
-            tokio::time::sleep(backoff).await;
+        SeppiaEnrich::StatsMismatch => {
+            if let Some(id) = response_id
+                && let Some(t) = seppia_probe_logs(client, id).await
+            {
+                apply_seppia_timing(timing, &t, prompt_tokens, completion_tokens);
+            }
         }
+        SeppiaEnrich::Unsupported => {
+            SEPPIA_UNSUPPORTED_BASE_URLS.lock().unwrap().insert(base);
+        }
+        SeppiaEnrich::Failed => {}
     }
 }
 
@@ -1716,10 +1701,10 @@ fn assemble(
 
     let total = t0.elapsed();
     // Reasoning tokens are recorded exactly as the engine reported them in
-    // `completion_tokens_details.reasoning_tokens`; a turn whose engine
-    // published no count records zero. Streamed text length is never
+    // `completion_tokens_details.reasoning_tokens`. A turn whose engine
+    // published no exact count keeps `None`: an unreported count is never
+    // coerced to a fabricated zero, and streamed text length is never
     // converted into a token estimate.
-    let reasoning_tokens = Some(reasoning_tokens.unwrap_or(0));
     // Effective throughput is engine-measured only: the engine's decoded
     // token count over the engine's decode window. Client wall clock never
     // becomes a rate figure; without engine decode timing the rate stays
@@ -3273,10 +3258,11 @@ data: [DONE]
         );
     }
 
-    /// Usage without `completion_tokens_details` reports no reasoning count:
-    /// the turn records zero, never a char-divided estimate.
+    /// Usage without `completion_tokens_details` reports no exact reasoning
+    /// count: the turn keeps `None`, never a fabricated zero and never a
+    /// char-divided estimate.
     #[tokio::test]
-    async fn stream_records_zero_reasoning_tokens_when_usage_omits_details() {
+    async fn stream_keeps_reasoning_tokens_none_when_usage_omits_details() {
         async fn reasoning_stream_handler() -> axum::response::Response {
             let reasoning =
                 "Step 1: inspect the telemetry rollup and provider usage parser carefully.";
@@ -3303,11 +3289,10 @@ data: [DONE]
         let comp = client.chat(&[msg()], &[], true, None).await.unwrap();
         assert_eq!(comp.content, "ok");
         assert!(comp.reasoning_content.is_some());
-        let rt = comp
-            .metrics
-            .reasoning_tokens
-            .expect("reasoning_tokens must be populated");
-        assert_eq!(rt, 0, "no engine-reported count means zero, never an estimate: {rt}");
+        assert_eq!(
+            comp.metrics.reasoning_tokens, None,
+            "an unreported count stays None, never a fabricated zero"
+        );
     }
 
     #[test]
@@ -3637,11 +3622,11 @@ data: [DONE]
 
     /// Immediately after `[DONE]`, the engine can still have not committed
     /// the completed request: `/v1/stats` keeps reporting the previous
-    /// request and `/v1/logs` its record is missing. The enrichment must
-    /// retry with short backoff and land on the first attempt where the
-    /// record is visible, instead of dropping to `TimingSource::Unavailable`.
+    /// request and `/v1/logs` its record is missing. The single fast probe
+    /// must not retry: the completion proceeds with `TimingSource::Unavailable`
+    /// rather than fabricating or double-probing engine timing.
     #[tokio::test]
-    async fn seppia_post_done_flush_race_retries_until_committed() {
+    async fn seppia_post_done_flush_race_probes_exactly_once() {
         let stats_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = stats_calls.clone();
         let app = Router::new()
@@ -3689,15 +3674,12 @@ data: [DONE]
         let client = EngineClient::from_config(&test_config(&base)).unwrap();
         let out = client.chat(&[msg()], &[], true, None).await.unwrap();
         let eng = &out.metrics.engine;
-        assert_eq!(eng.source, TimingSource::Seppia);
-        assert_eq!(eng.prompt_tokens, Some(200));
-        assert_eq!(eng.prompt_ms, Some(500.0));
-        assert_eq!(eng.decode_tokens, Some(100));
-        assert_eq!(eng.decode_ms, Some(2000.0));
-        assert!(
-            stats_calls.load(std::sync::atomic::Ordering::SeqCst) >= 2,
-            "the flush race must force at least a second /stats probe"
+        assert_eq!(
+            eng.source,
+            TimingSource::Unavailable,
+            "an uncommitted record must leave the engine timing absent, not retried"
         );
+        assert_eq!(stats_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// A 100%-KV-cached turn (`reused == prompt`, zero fresh tokens) records
@@ -3823,9 +3805,11 @@ data: [DONE]
     }
 
     /// A completion whose inline `timings` block is complete never pays for
-    /// a Seppia probe.
+    /// a Seppia probe: `/stats` is never contacted at all.
     #[tokio::test]
     async fn inline_timings_skip_the_seppia_probe() {
+        let stats_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = stats_calls.clone();
         let app = Router::new()
             .route(
                 "/chat/completions",
@@ -3839,8 +3823,14 @@ data: [DONE]
             )
             .route(
                 "/stats",
-                get(|| async move {
-                    axum::response::IntoResponse::into_response(axum::http::StatusCode::NOT_FOUND)
+                get(move || {
+                    let counter = counter.clone();
+                    async move {
+                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        axum::response::IntoResponse::into_response(
+                            axum::http::StatusCode::NOT_FOUND,
+                        )
+                    }
                 }),
             );
         let base = start(app).await;
@@ -3848,5 +3838,50 @@ data: [DONE]
         let out = client.chat(&[msg()], &[], true, None).await.unwrap();
         assert_eq!(out.metrics.engine.prompt_ms, Some(50.0));
         assert_eq!(out.metrics.engine.prompt_tokens, Some(10));
+        assert_eq!(
+            stats_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "inline timings must skip the /stats probe entirely"
+        );
+    }
+
+    /// An engine that reports no exact `reasoning_tokens` keeps
+    /// `metrics.reasoning_tokens` as `None`: the unreported count is never
+    /// coerced into a fabricated zero.
+    #[tokio::test]
+    async fn missing_reasoning_tokens_stay_none_not_zero() {
+        async fn usage_handler() -> axum::response::Response {
+            sse_response(&[
+                r#"{"id":"chatcmpl-noreason","choices":[{"delta":{"content":"ok"}}]}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#,
+                "[DONE]",
+            ])
+        }
+        let app = Router::new().route("/chat/completions", post(usage_handler));
+        let base = start(app).await;
+        let client = EngineClient::from_config(&test_config(&base)).unwrap();
+        let out = client.chat(&[msg()], &[], true, None).await.unwrap();
+        assert_eq!(
+            out.metrics.reasoning_tokens, None,
+            "an unreported reasoning count must stay None, never Some(0)"
+        );
+    }
+
+    /// An explicit `completion_tokens_details.reasoning_tokens: 42` is
+    /// recorded verbatim as `Some(42)`.
+    #[tokio::test]
+    async fn explicit_reasoning_tokens_record_verbatim() {
+        async fn usage_handler() -> axum::response::Response {
+            sse_response(&[
+                r#"{"id":"chatcmpl-42","choices":[{"delta":{"content":"ok"}}]}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":50,"completion_tokens_details":{"reasoning_tokens":42}}}"#,
+                "[DONE]",
+            ])
+        }
+        let app = Router::new().route("/chat/completions", post(usage_handler));
+        let base = start(app).await;
+        let client = EngineClient::from_config(&test_config(&base)).unwrap();
+        let out = client.chat(&[msg()], &[], true, None).await.unwrap();
+        assert_eq!(out.metrics.reasoning_tokens, Some(42));
     }
 }

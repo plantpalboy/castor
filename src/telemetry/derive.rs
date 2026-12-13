@@ -52,6 +52,14 @@ pub(super) struct SessionAgg {
     pub(super) tool_calls_by_name: BTreeMap<String, u64>,
     pub(super) tool_errors_by_name: BTreeMap<String, u64>,
     pub(super) duration_ms: Option<u64>,
+    /// Sum of the per-turn wall clocks (`turn_ms`) recorded on dispatch events:
+    /// additive across turns, never cumulative.
+    #[serde(default)]
+    pub(super) turn_ms_sum: u64,
+    /// Sum of the per-tool wall clocks (`duration_ms`) recorded on tool result
+    /// events: additive across every executed tool call.
+    #[serde(default)]
+    pub(super) tool_ms_sum: u64,
     /// Earliest event timestamp as epoch milliseconds (UTC-normalized).
     pub(super) first_ms: Option<i128>,
     /// Latest event timestamp as epoch milliseconds (UTC-normalized).
@@ -120,6 +128,13 @@ struct FastEvent<'a> {
     is_error: Option<bool>,
     #[serde(default)]
     duration_ms: Option<u64>,
+    /// Additive wall clock of one turn (dispatch events).
+    #[serde(default)]
+    turn_ms: Option<u64>,
+    /// Turn ordinal of a dispatch event: retry dispatches replace the turn's
+    /// earlier (discarded) dispatch, so the derivation counts each turn once.
+    #[serde(default)]
+    turn: Option<u64>,
     metrics: Option<FastMetrics>,
 }
 
@@ -245,7 +260,11 @@ pub(super) fn parse_session_events(raw: &str, since: Option<i128>) -> Option<Ses
     let mut agg = SessionAgg::default();
     let mut any = false;
     let mut last_dispatch_ms: Option<i128> = None;
-    let cutoff_ms = v2_cutoff_ms();
+
+    // Dispatch dedup by turn ordinal: a retry dispatch replaces the turn's
+    // earlier (discarded) dispatch, so each turn contributes its token usage
+    // exactly once — the newest event for a turn wins.
+    let mut dispatches: BTreeMap<u64, FastEvent<'_>> = BTreeMap::new();
 
     for line in raw.lines() {
         let line = line.trim();
@@ -283,9 +302,77 @@ pub(super) fn parse_session_events(raw: &str, since: Option<i128>) -> Option<Ses
 
         match ev.r#type {
             Some("dispatch") => {
-                agg.turns += 1;
-                let (prompt, cached, completion, reasoning) = ev.tokens();
-                let p = prompt.unwrap_or(0);
+                // One slot per turn ordinal: a retry replaces the discarded
+                // earlier dispatch instead of double-counting the turn.
+                if let Some(turn) = ev.turn {
+                    dispatches.insert(turn, ev);
+                    continue;
+                }
+                fold_dispatch(&mut agg, ev, day, &mut last_dispatch_ms);
+            }
+            Some("tool_result") => {
+                if let Some(d) = ev.duration_ms {
+                    agg.tool_ms_sum = agg.tool_ms_sum.saturating_add(d);
+                }
+                if let Some(name) = ev.name {
+                    agg.tool_calls += 1;
+                    let is_err = ev.is_error.unwrap_or(false);
+                    if is_err {
+                        agg.tool_errors += 1;
+                        *agg.tool_errors_by_name.entry(name.to_string()).or_insert(0) += 1;
+                    }
+                    *agg.tool_calls_by_name.entry(name.to_string()).or_insert(0) += 1;
+                    if let Some(day) = day {
+                        let ev_day = agg.events_by_day.entry(day).or_default();
+                        ev_day.tool_calls += 1;
+                        if is_err {
+                            ev_day.tool_errors += 1;
+                        }
+                    }
+                }
+            }
+            Some("final") => {
+                agg.is_final = true;
+                if let Some(d) = ev.duration_ms {
+                    // A session directory can hold several dispatches. Sum
+                    // their wall clock instead of keeping only the last one.
+                    agg.duration_ms = Some(agg.duration_ms.unwrap_or(0).saturating_add(d));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Fold every deduplicated dispatch (newest event per turn) in turn order.
+    for (_, ev) in dispatches {
+        fold_dispatch(&mut agg, ev, None, &mut last_dispatch_ms);
+    }
+
+    any.then_some(agg)
+}
+
+/// Fold one deduplicated dispatch event into the session aggregates.
+fn fold_dispatch(
+    agg: &mut SessionAgg,
+    ev: FastEvent<'_>,
+    day: Option<String>,
+    last_dispatch_ms: &mut Option<i128>,
+) {
+    let cutoff_ms = v2_cutoff_ms();
+    agg.turns += 1;
+        if let Some(t) = ev.turn_ms {
+            agg.turn_ms_sum = agg.turn_ms_sum.saturating_add(t);
+        }
+        let ms = parse_timestamp_ms_from_raw(ev.timestamp.as_ref());
+        let day = day.or_else(|| ms.map(utc_day));
+        if let Some(now) = ms {
+            *last_dispatch_ms = Some(match *last_dispatch_ms {
+                Some(cur) => cur.max(now),
+                None => now,
+            });
+        }
+        let (prompt, cached, completion, reasoning) = ev.tokens();
+        let p = prompt.unwrap_or(0);
                 let comp = completion.unwrap_or(0);
                 agg.prompt_tokens += p;
                 // Cache counts are evidence, not inference: only tokens the
@@ -312,9 +399,6 @@ pub(super) fn parse_session_events(raw: &str, since: Option<i128>) -> Option<Ses
                 agg.max_prompt_tokens = agg.max_prompt_tokens.max(p);
                 agg.max_reasoning_tokens = agg.max_reasoning_tokens.max(r);
 
-                if let Some(now) = ms {
-                    last_dispatch_ms = Some(now);
-                }
                 let (ep, ep_ms, ed, ed_ms, ttft_ms) = ev.engine();
                 // Tokens and time must arrive together: a duration without a
                 // token count would poison the token-weighted rate.
@@ -363,38 +447,6 @@ pub(super) fn parse_session_events(raw: &str, since: Option<i128>) -> Option<Ses
                     ev_day.completion_tokens += comp;
                     ev_day.reasoning_tokens += reasoning.unwrap_or(0);
                 }
-            }
-            Some("tool_result") => {
-                if let Some(name) = ev.name {
-                    agg.tool_calls += 1;
-                    let is_err = ev.is_error.unwrap_or(false);
-                    if is_err {
-                        agg.tool_errors += 1;
-                        *agg.tool_errors_by_name.entry(name.to_string()).or_insert(0) += 1;
-                    }
-                    *agg.tool_calls_by_name.entry(name.to_string()).or_insert(0) += 1;
-                    if let Some(day) = day {
-                        let ev_day = agg.events_by_day.entry(day).or_default();
-                        ev_day.tool_calls += 1;
-                        if is_err {
-                            ev_day.tool_errors += 1;
-                        }
-                    }
-                }
-            }
-            Some("final") => {
-                agg.is_final = true;
-                if let Some(d) = ev.duration_ms {
-                    // A session directory can hold several dispatches. Sum
-                    // their wall clock instead of keeping only the last one.
-                    agg.duration_ms = Some(agg.duration_ms.unwrap_or(0).saturating_add(d));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    any.then_some(agg)
 }
 
 /// Normalize a ledger `timestamp` into integer epoch milliseconds (UTC).
@@ -653,6 +705,35 @@ mod tests {
         assert_eq!(agg.v2_decode_rates.len(), 1);
         assert!((agg.v2_decode_rates[0] - 200.0).abs() < 1e-9);
         assert_eq!(agg.v2_ttfts, vec![100.0, 300.0]);
+    }
+
+    /// Per-turn `turn_ms` and per-tool `duration_ms` are additive: the
+    /// session sums each turn's wall clock and each tool's wall clock exactly
+    /// as recorded, and a retry dispatch replaces (never adds to) its turn's
+    /// token usage.
+    #[test]
+    fn turn_and_tool_durations_are_exact_and_additive() {
+        let ledger = concat!(
+            "{\"type\":\"dispatch\",\"turn\":1,\"turn_ms\":120,\"timestamp\":\"2026-10-01T12:00:00.000Z\",\"metrics\":{\"prompt_tokens\":100,\"completion_tokens\":50}}\n",
+            "{\"type\":\"tool_result\",\"turn\":1,\"name\":\"read_file\",\"duration_ms\":30,\"is_error\":false,\"timestamp\":\"2026-10-01T12:00:00.100Z\"}\n",
+            "{\"type\":\"tool_result\",\"turn\":1,\"name\":\"bash\",\"duration_ms\":70,\"is_error\":false,\"timestamp\":\"2026-10-01T12:00:00.200Z\"}\n",
+            // Discarded pre-retry dispatch for turn 2, replaced by the retry.
+            "{\"type\":\"dispatch\",\"turn\":2,\"turn_ms\":999,\"timestamp\":\"2026-10-01T12:00:01.000Z\",\"metrics\":{\"prompt_tokens\":9999,\"completion_tokens\":9999}}\n",
+            "{\"type\":\"dispatch\",\"turn\":2,\"turn_ms\":80,\"retry\":true,\"timestamp\":\"2026-10-01T12:00:02.000Z\",\"metrics\":{\"prompt_tokens\":200,\"completion_tokens\":100}}\n",
+            "{\"type\":\"tool_result\",\"turn\":2,\"name\":\"edit_file\",\"duration_ms\":40,\"is_error\":false,\"timestamp\":\"2026-10-01T12:00:02.100Z\"}\n",
+            "{\"type\":\"final\",\"status\":\"completed\",\"duration_ms\":500,\"timestamp\":\"2026-10-01T12:00:03.000Z\"}\n",
+        );
+        let agg = parse_session_events(ledger, None).expect("ledger parses");
+        // Two distinct turns: the retry replaced turn 2's discarded dispatch.
+        assert_eq!(agg.turns, 2);
+        assert_eq!(agg.prompt_tokens, 300);
+        assert_eq!(agg.completion_tokens, 150);
+        // Additive per-turn wall clock: 120 + 80, never the discarded 999.
+        assert_eq!(agg.turn_ms_sum, 200);
+        // Additive per-tool wall clock: 30 + 70 + 40.
+        assert_eq!(agg.tool_ms_sum, 140);
+        assert_eq!(agg.tool_calls, 3);
+        assert_eq!(agg.duration_ms, Some(500));
     }
 
     /// `utc_day` renders an epoch-millis instant as its UTC civil date,

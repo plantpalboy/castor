@@ -4,6 +4,7 @@ use futures_util::future::join_all;
 use std::collections::{BTreeMap, HashMap, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 
 use crate::engine::{ChatOptions, Message, ToolCall, ToolSchema};
 use crate::runner::loop_detector::{
@@ -38,6 +39,23 @@ use crate::tools::FINISH_TOOL_NAME;
 /// `finish` control-flow tool. Bounded so a model that neither calls tools nor
 /// calls `finish` can never loop the session on repeated nudges.
 const MAX_NO_TOOL_NUDGES: u32 = 2;
+
+/// Character cap for the `reasoning_content` field persisted on a `dispatch`
+/// event: the model's rationale is recorded for the Trace UI, trimmed of
+/// surrounding whitespace and capped at 16 KiB on a char boundary.
+const REASONING_CONTENT_CHAR_CAP: usize = 16 * 1024;
+
+/// The `reasoning_content` field for a `dispatch` event: the engine's
+/// rationale trimmed and capped at [`REASONING_CONTENT_CHAR_CAP`] chars on a
+/// char boundary. `None` (omitted from the event) when the engine streamed no
+/// rationale or only whitespace.
+fn dispatch_reasoning_content(reasoning: Option<&str>) -> Option<String> {
+    let trimmed = reasoning?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(REASONING_CONTENT_CHAR_CAP).collect())
+}
 
 /// Push queued visual attachment `user` messages after all `role: "tool"`
 /// messages of a turn have been appended, replacing any earlier visual
@@ -305,12 +323,18 @@ async fn execute_phase2_writes<'a>(
     executor: &dyn ToolExecutor,
     phase2: Vec<(usize, &'a ToolCall)>,
     workspace: Option<&Path>,
+    tool_starts: &Mutex<HashMap<usize, std::time::Instant>>,
 ) -> Vec<(usize, &'a ToolCall, ToolOutcome)> {
     async fn run_one<'a>(
         executor: &dyn ToolExecutor,
         idx: usize,
         tc: &'a ToolCall,
+        tool_starts: &Mutex<HashMap<usize, std::time::Instant>>,
     ) -> (usize, &'a ToolCall, ToolOutcome) {
+        tool_starts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(idx, std::time::Instant::now());
         let outcome = match executor.execute(&tc.name, &tc.arguments).await {
             Ok(o) => o,
             Err(e) => ToolOutcome {
@@ -324,17 +348,33 @@ async fn execute_phase2_writes<'a>(
         executor: &dyn ToolExecutor,
         wave: &mut BTreeMap<PathBuf, Vec<(usize, &'a ToolCall)>>,
         results: &mut Vec<(usize, &'a ToolCall, ToolOutcome)>,
+        tool_starts: &Mutex<HashMap<usize, std::time::Instant>>,
     ) {
         if wave.is_empty() {
             return;
         }
         let groups = std::mem::take(wave);
-        let futs = groups.into_values().map(|calls| async move {
-            let mut group_out = Vec::with_capacity(calls.len());
-            for (idx, tc) in calls {
-                group_out.push(run_one(executor, idx, tc).await);
+        // Wave groups run concurrently (the file partition is the isolation
+        // boundary); the shared start registry is guarded so each call stamps
+        // its own instant.
+        let futs = groups.into_values().map(|calls| {
+            async move {
+                let mut group_out = Vec::with_capacity(calls.len());
+                for (idx, tc) in calls {
+                    tool_starts
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(idx, std::time::Instant::now());
+                    let outcome = match executor.execute(&tc.name, &tc.arguments).await {
+                        Ok(o) => o,
+                        Err(e) => ToolOutcome {
+                            text: format!("Error: {e}"),
+                        },
+                    };
+                    group_out.push((idx, tc, outcome));
+                }
+                group_out
             }
-            group_out
         });
         for group_out in join_all(futs).await {
             results.extend(group_out);
@@ -347,12 +387,12 @@ async fn execute_phase2_writes<'a>(
         match canonical_write_key(tc, workspace) {
             Some(key) => wave.entry(key).or_default().push((idx, tc)),
             None => {
-                flush_wave(executor, &mut wave, &mut results).await;
-                results.push(run_one(executor, idx, tc).await);
+                flush_wave(executor, &mut wave, &mut results, tool_starts).await;
+                results.push(run_one(executor, idx, tc, tool_starts).await);
             }
         }
     }
-    flush_wave(executor, &mut wave, &mut results).await;
+    flush_wave(executor, &mut wave, &mut results, tool_starts).await;
     results
 }
 
@@ -623,6 +663,46 @@ fn dedup_tool_content(
     )
 }
 
+/// Record one `dispatch` ledger event for a completed turn: the engine's
+/// per-turn token usage, the model's rationale, and the additive wall clock
+/// of this single attempt. `retry` marks a dispatch that replaces an earlier
+/// discarded completion for the same turn (the derivation counts each turn's
+/// tokens once, on the newest dispatch event).
+#[allow(clippy::too_many_arguments)]
+fn record_dispatch_event(
+    logger: &EventLogger,
+    turns: u32,
+    retry: bool,
+    completion: &crate::engine::Completion,
+    turn_started: std::time::Instant,
+) -> Result<(), RunnerError> {
+    let mut event = serde_json::json!({
+        "type": "dispatch",
+        "turn": turns,
+        "finish_reason": completion.finish_reason,
+        "content": completion.content,
+        "reasoning_content": dispatch_reasoning_content(completion.reasoning_content.as_deref()),
+        "tool_calls": completion
+            .tool_calls
+            .iter()
+            .map(|tc| serde_json::json!({
+                "id": tc.id,
+                "name": tc.name,
+                "arguments": tc.arguments,
+            }))
+            .collect::<Vec<_>>(),
+        "turn_ms": turn_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+        "metrics": metrics_json(&completion.metrics),
+    });
+    if retry {
+        event
+            .as_object_mut()
+            .expect("dispatch event is a JSON object")
+            .insert("retry".to_string(), serde_json::json!(true));
+    }
+    logger.append(event).map_err(RunnerError::Io)
+}
+
 /// Execute one `chat_with_watchdog_bounded` turn with a single transient-SSE retry.
 #[allow(clippy::too_many_arguments)]
 async fn chat_turn_with_sse_retry(
@@ -886,6 +966,10 @@ pub async fn run_session(
         last_prompt_tokens.is_some().then(|| msg_shape(&messages));
     loop {
         turns += 1;
+        // Additive per-turn wall clock: reset at the top of every turn so the
+        // `dispatch` event's `turn_ms` measures this turn alone, never a
+        // cumulative session total.
+        let turn_started = std::time::Instant::now();
 
         if !ceiling_triggered && ceiling_tokens > 0 {
             // Skip the count_tokens round-trip when the message list is
@@ -1086,25 +1170,9 @@ pub async fn run_session(
         }
 
         // Record the dispatch event (with the engine's per-turn token usage,
-        // so current Rust runs contribute to the telemetry token totals).
-        logger
-            .append(serde_json::json!({
-                "type": "dispatch",
-                "turn": turns,
-                "finish_reason": completion.finish_reason,
-                "content": completion.content,
-                "tool_calls": completion
-                    .tool_calls
-                    .iter()
-                    .map(|tc| serde_json::json!({
-                        "id": tc.id,
-                        "name": tc.name,
-                        "arguments": tc.arguments,
-                    }))
-                    .collect::<Vec<_>>(),
-                "metrics": metrics_json(&completion.metrics),
-            }))
-            .map_err(RunnerError::Io)?;
+        // so current Rust runs contribute to the telemetry token totals, plus
+        // the model's rationale and the additive wall clock of this turn).
+        record_dispatch_event(logger, turns, false, &completion, turn_started)?;
 
         if let Some(pt) = completion.metrics.prompt_tokens {
             last_prompt_tokens = Some(pt as usize);
@@ -1193,24 +1261,11 @@ pub async fn run_session(
                     turns,
                 )
                 .await?;
-                logger
-                    .append(serde_json::json!({
-                        "type": "dispatch",
-                        "turn": turns,
-                        "finish_reason": completion.finish_reason,
-                        "content": completion.content,
-                        "tool_calls": completion
-                            .tool_calls
-                            .iter()
-                            .map(|tc| serde_json::json!({
-                                "id": tc.id,
-                                "name": tc.name,
-                                "arguments": tc.arguments,
-                            }))
-                            .collect::<Vec<_>>(),
-                        "metrics": metrics_json(&completion.metrics),
-                    }))
-                    .map_err(RunnerError::Io)?;
+                // The low-effort retry replaces the exhausted turn's
+                // completion: the dispatch event is recorded once, marked
+                // `retry: true`, so the derivation never counts the discarded
+                // pre-retry completion.
+                record_dispatch_event(logger, turns, true, &completion, turn_started)?;
                 let sanitized_retry =
                     strip_reasoning_tags(&completion.content, &open_tag, &close_tag);
                 messages.push(Message {
@@ -1405,25 +1460,42 @@ pub async fn run_session(
             }
         }
 
+        // Per-tool execution start registry, keyed by dispatch index: every
+        // executed call (concurrent phases or serialized barrier) stamps its
+        // own start instant, so each `tool_result` carries an exact additive
+        // `duration_ms`.
+        let tool_starts: Mutex<HashMap<usize, std::time::Instant>> = Mutex::new(HashMap::new());
+
         // Phase 1 (Concurrent Reads)
-        let phase1_futures = phase1.into_iter().map(|(idx, tc)| async move {
-            let outcome = match executor.execute(&tc.name, &tc.arguments).await {
-                Ok(o) => o,
-                Err(e) => ToolOutcome {
-                    text: format!("Error: {e}"),
-                },
-            };
-            (idx, tc, outcome)
+        let phase1_futures = phase1.into_iter().map(|(idx, tc)| {
+            tool_starts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(idx, std::time::Instant::now());
+            async move {
+                let outcome = match executor.execute(&tc.name, &tc.arguments).await {
+                    Ok(o) => o,
+                    Err(e) => ToolOutcome {
+                        text: format!("Error: {e}"),
+                    },
+                };
+                (idx, tc, outcome)
+            }
         });
         let phase1_results = join_all(phase1_futures).await;
 
         // Phase 2 (File-Partitioned Concurrent Writes - Barrier 1)
         let workspace_dir = options.and_then(|o| o.workspace.as_deref());
-        let phase2_results = execute_phase2_writes(executor, phase2, workspace_dir).await;
+        let phase2_results =
+            execute_phase2_writes(executor, phase2, workspace_dir, &tool_starts).await;
 
         // Phase 3 (Bash Barrier - Barrier 2)
         let mut phase3_results = Vec::with_capacity(phase3.len());
         for (idx, tc) in phase3 {
+            tool_starts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(idx, std::time::Instant::now());
             let outcome = match executor.execute(&tc.name, &tc.arguments).await {
                 Ok(o) => o,
                 Err(e) => ToolOutcome {
@@ -1453,8 +1525,14 @@ pub async fn run_session(
         // would append a second note to the same message on every iteration
         // and pollute every intermediate result).
         let mut turn_last_tool_idx: Option<usize> = None;
-        for (_idx, tc, outcome) in all_results {
+        for (idx, tc, outcome) in all_results {
             tool_activity = true;
+            let duration_ms = tool_starts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&idx)
+                .map(|start| start.elapsed().as_millis().min(u64::MAX as u128) as u64)
+                .unwrap_or(0);
             record_verification_state(
                 &mut unverified_code_edit,
                 break_after_turn,
@@ -1521,6 +1599,7 @@ pub async fn run_session(
                     "tool_call_id": tc.id,
                     "name": tc.name,
                     "is_error": outcome.text.starts_with("Error:"),
+                    "duration_ms": duration_ms,
                     "output": tool_content,
                 }))
                 .map_err(RunnerError::Io)?;
@@ -4144,6 +4223,115 @@ mod tests {
 
     /// `bash_bg_finish_nudges = 0` disables the guard: a finish with live
     /// background jobs lands immediately.
+    /// The `dispatch` event persists the engine's `reasoning_content`
+    /// verbatim (trimmed), the additive per-turn `turn_ms`, and every
+    /// `tool_result` carries its own `duration_ms`.
+    #[tokio::test]
+    async fn dispatch_carries_reasoning_content_and_additive_timings() {
+        let (state, _guard) = tmp_state();
+        let logger = EventLogger::new(&state, "sess_rat");
+        let mut first = comp("", vec![tc("c1", "read_file", r#"{"path":"a.txt"}"#)], None);
+        first.reasoning_content = Some("  deliberate then act  ".to_string());
+        let engine = RecordingEngine::new(vec![first, comp("Done.", Vec::new(), None)]);
+        let executor = MockExecutor {
+            results: tokio::sync::Mutex::new(vec!["file-a".to_string()].into()),
+        };
+        let res = run_session(
+            &engine,
+            &executor,
+            &logger,
+            "sys",
+            "work",
+            &[tool_schema("read_file")],
+            Some(&SessionOptions::with_state(state.clone())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status, "completed");
+
+        let events = logger.read_all();
+        let dispatch = events
+            .iter()
+            .find(|e| e["type"] == "dispatch" && e["turn"] == serde_json::json!(1))
+            .expect("first dispatch event");
+        assert_eq!(
+            dispatch["reasoning_content"],
+            serde_json::json!("deliberate then act"),
+            "the rationale is persisted trimmed"
+        );
+        assert!(
+            dispatch["turn_ms"].is_number(),
+            "every dispatch carries an additive per-turn turn_ms: {dispatch:?}"
+        );
+        // The final dispatch (no tool calls) carries no rationale value.
+        let final_dispatch = events
+            .iter()
+            .rev()
+            .find(|e| e["type"] == "dispatch")
+            .expect("final dispatch event");
+        assert!(
+            final_dispatch["reasoning_content"].is_null(),
+            "an empty rationale is omitted, never fabricated: {final_dispatch:?}"
+        );
+        let tool_result = events
+            .iter()
+            .find(|e| e["type"] == "tool_result" && e["tool_call_id"] == serde_json::json!("c1"))
+            .expect("tool result event");
+        assert!(
+            tool_result["duration_ms"].is_number(),
+            "every tool result carries its own duration_ms: {tool_result:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(state.root());
+    }
+
+    /// A rationale longer than the 16 KiB cap is trimmed and cut at the cap
+    /// on a char boundary (never mid-codepoint), and the cut stays exact.
+    #[tokio::test]
+    async fn dispatch_reasoning_content_caps_at_16kib_on_char_boundary() {
+        let (state, _guard) = tmp_state();
+        let logger = EventLogger::new(&state, "sess_cap");
+        // 20,000 three-byte chars: a byte-slice cap would split a codepoint.
+        let rationale = "\u{4e2d}".repeat(20_000);
+        let mut c = comp("", vec![tc("c1", "read_file", r#"{"path":"a.txt"}"#)], None);
+        c.reasoning_content = Some(rationale);
+        let engine = RecordingEngine::new(vec![c, comp("Done.", Vec::new(), None)]);
+        let executor = MockExecutor {
+            results: tokio::sync::Mutex::new(vec!["file-a".to_string()].into()),
+        };
+        run_session(
+            &engine,
+            &executor,
+            &logger,
+            "sys",
+            "work",
+            &[tool_schema("read_file")],
+            Some(&SessionOptions::with_state(state.clone())),
+        )
+        .await
+        .unwrap();
+
+        let events = logger.read_all();
+        let dispatch = events
+            .iter()
+            .find(|e| e["type"] == "dispatch" && e["turn"] == serde_json::json!(1))
+            .expect("dispatch event");
+        let persisted = dispatch["reasoning_content"]
+            .as_str()
+            .expect("rationale persisted");
+        assert_eq!(
+            persisted.chars().count(),
+            REASONING_CONTENT_CHAR_CAP,
+            "the rationale is capped at exactly the char cap"
+        );
+        assert!(
+            persisted.chars().all(|ch| ch == '\u{4e2d}'),
+            "char-boundary-safe cut"
+        );
+
+        let _ = std::fs::remove_dir_all(state.root());
+    }
+
     #[tokio::test]
     async fn bg_finish_guard_disabled_finishes_immediately() {
         let (state, _guard) = tmp_state();
