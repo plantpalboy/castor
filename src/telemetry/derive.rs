@@ -261,10 +261,13 @@ pub(super) fn parse_session_events(raw: &str, since: Option<i128>) -> Option<Ses
     let mut any = false;
     let mut last_dispatch_ms: Option<i128> = None;
 
-    // Dispatch dedup by turn ordinal: a retry dispatch replaces the turn's
-    // earlier (discarded) dispatch, so each turn contributes its token usage
-    // exactly once — the newest event for a turn wins.
-    let mut dispatches: BTreeMap<u64, FastEvent<'_>> = BTreeMap::new();
+    // Dispatch dedup keyed by `(dispatch_epoch, turn)`: the epoch increments
+    // on every `session_start`, so warm re-dispatches of the same session
+    // (which reuse turn ordinals `1, 2, …`) never collapse into each other,
+    // while a retry within one dispatch still replaces its turn's earlier
+    // (discarded) dispatch — the newest event per key wins.
+    let mut dispatch_epoch: usize = 0;
+    let mut dispatches: BTreeMap<(usize, u64), FastEvent<'_>> = BTreeMap::new();
 
     for line in raw.lines() {
         let line = line.trim();
@@ -301,11 +304,15 @@ pub(super) fn parse_session_events(raw: &str, since: Option<i128>) -> Option<Ses
         let day = ms.map(utc_day);
 
         match ev.r#type {
+            Some("session_start") => {
+                dispatch_epoch += 1;
+            }
             Some("dispatch") => {
-                // One slot per turn ordinal: a retry replaces the discarded
-                // earlier dispatch instead of double-counting the turn.
+                // One slot per `(epoch, turn)` pair: a retry replaces the
+                // discarded earlier dispatch instead of double-counting the
+                // turn, while distinct dispatch epochs stay independent.
                 if let Some(turn) = ev.turn {
-                    dispatches.insert(turn, ev);
+                    dispatches.insert((dispatch_epoch, turn), ev);
                     continue;
                 }
                 fold_dispatch(&mut agg, ev, day, &mut last_dispatch_ms);
@@ -343,8 +350,9 @@ pub(super) fn parse_session_events(raw: &str, since: Option<i128>) -> Option<Ses
         }
     }
 
-    // Fold every deduplicated dispatch (newest event per turn) in turn order.
-    for (_, ev) in dispatches {
+    // Fold every deduplicated dispatch (newest event per epoch/turn) in
+    // epoch-then-turn order.
+    for ev in dispatches.into_values() {
         fold_dispatch(&mut agg, ev, None, &mut last_dispatch_ms);
     }
 
@@ -734,6 +742,34 @@ mod tests {
         assert_eq!(agg.tool_ms_sum, 140);
         assert_eq!(agg.tool_calls, 3);
         assert_eq!(agg.duration_ms, Some(500));
+    }
+
+    /// Warm re-dispatch safety: each `session_start` opens a new dispatch
+    /// epoch, so the same turn ordinals in a later epoch never collapse into
+    /// the earlier epoch's turns, while a retry inside one epoch still
+    /// replaces its turn's discarded dispatch.
+    #[test]
+    fn warm_dispatch_epochs_never_collapse_turns() {
+        let ledger = concat!(
+            // Epoch 1: turns 1 and 2.
+            "{\"type\":\"session_start\",\"timestamp\":\"2026-10-01T12:00:00.000Z\"}\n",
+            "{\"type\":\"dispatch\",\"turn\":1,\"turn_ms\":10,\"timestamp\":\"2026-10-01T12:00:01.000Z\",\"metrics\":{\"prompt_tokens\":100,\"completion_tokens\":10}}\n",
+            "{\"type\":\"dispatch\",\"turn\":2,\"turn_ms\":20,\"timestamp\":\"2026-10-01T12:00:02.000Z\",\"metrics\":{\"prompt_tokens\":200,\"completion_tokens\":20}}\n",
+            // Epoch 2 (warm re-dispatch): turns 1 and 2 again, plus a retry of
+            // turn 1 whose discarded first dispatch must be replaced.
+            "{\"type\":\"session_start\",\"timestamp\":\"2026-10-01T13:00:00.000Z\"}\n",
+            "{\"type\":\"dispatch\",\"turn\":1,\"turn_ms\":30,\"timestamp\":\"2026-10-01T13:00:01.000Z\",\"metrics\":{\"prompt_tokens\":999,\"completion_tokens\":999}}\n",
+            "{\"type\":\"dispatch\",\"turn\":1,\"turn_ms\":31,\"retry\":true,\"timestamp\":\"2026-10-01T13:00:02.000Z\",\"metrics\":{\"prompt_tokens\":300,\"completion_tokens\":30}}\n",
+            "{\"type\":\"dispatch\",\"turn\":2,\"turn_ms\":40,\"timestamp\":\"2026-10-01T13:00:03.000Z\",\"metrics\":{\"prompt_tokens\":400,\"completion_tokens\":40}}\n",
+            "{\"type\":\"final\",\"status\":\"completed\",\"duration_ms\":500,\"timestamp\":\"2026-10-01T13:00:04.000Z\"}\n",
+        );
+        let agg = parse_session_events(ledger, None).expect("ledger parses");
+        // Four unique (epoch, turn) slots: epoch 1 turns 1–2 and epoch 2
+        // turns 1–2; the epoch-2 turn-1 retry replaced its discarded twin.
+        assert_eq!(agg.turns, 4);
+        assert_eq!(agg.prompt_tokens, 100 + 200 + 300 + 400);
+        assert_eq!(agg.completion_tokens, 10 + 20 + 30 + 40);
+        assert_eq!(agg.turn_ms_sum, 10 + 20 + 31 + 40);
     }
 
     /// `utc_day` renders an epoch-millis instant as its UTC civil date,

@@ -240,8 +240,8 @@ fn parse_command_line(cmd: &str) -> (Option<PathBuf>, Vec<String>) {
 /// Read a launcher script (bounded to [`SCRIPT_READ_LIMIT_BYTES`]) and extract
 /// the executable it invokes: the first token of the last line that names a
 /// command (skipping comments, blank lines, shebangs, shell/batch control-flow
-/// words, and `exec`/`command`/`nohup`/`env VAR=val` prefixes). Returns `None`
-/// when the script is unreadable or names no command.
+/// and footer builtins, and `exec`/`command`/`nohup`/`env VAR=val` prefixes).
+/// Returns `None` when the script is unreadable or names no command.
 fn read_launcher_invocation(script: &Path) -> Option<(PathBuf, Vec<String>)> {
     use std::io::Read;
     let mut buf = Vec::new();
@@ -255,7 +255,11 @@ fn read_launcher_invocation(script: &Path) -> Option<(PathBuf, Vec<String>)> {
             continue;
         }
         let lowered = line.to_ascii_lowercase();
-        if ["set ", "rem ", "goto ", "call ", "exit", "pause", "echo ", ":"]
+        // Batch control and footer builtins (`endlocal`, `exit /b …`, `popd`,
+        // `:label`, …) never name the engine binary: they are skipped by both
+        // prefix and first-word match so a trailing `endlocal` cannot win the
+        // command-bearing line.
+        if ["set ", "set/", "rem ", "goto ", "call ", "exit", "pause", "echo ", "echo.", "endlocal", "setlocal", "popd", "pushd", "cd ", "cd.", "chcp", "title ", "title.", ":"]
             .iter()
             .any(|p| lowered.starts_with(p))
         {
@@ -267,7 +271,7 @@ fn read_launcher_invocation(script: &Path) -> Option<(PathBuf, Vec<String>)> {
         let mut words = lowered.split_whitespace();
         if matches!(
             words.next(),
-            Some("if") | Some("for") | Some("fi") | Some("done") | Some("while") | Some("until") | Some("case") | Some("esac") | Some("then") | Some("else") | Some("elif") | Some("do")
+            Some("if") | Some("for") | Some("fi") | Some("done") | Some("while") | Some("until") | Some("case") | Some("esac") | Some("then") | Some("else") | Some("elif") | Some("do") | Some("set") | Some("echo") | Some("cd") | Some("exit")
         ) {
             continue;
         }
@@ -523,6 +527,43 @@ mod tests {
             prov.cli_flags,
             vec!["--ctx".to_string(), "500224".to_string(), "--port".to_string(), "18020".to_string()],
             "cli_flags must come from the inner invocation, got: {:?}",
+            prov.cli_flags
+        );
+        crate::config::remove_isolated_cfg_dir(&config.state_dir);
+    }
+
+    #[test]
+    fn bat_footer_builtins_do_not_shadow_engine_invocation() {
+        let dir = crate::platform::TempDirGuard::new("castor_prov_footer");
+        let bin = dir.path().join("seppia-main.exe");
+        std::fs::write(&bin, b"engine payload for footer-builtin provenance").unwrap();
+        let script = write_script(
+            dir.path(),
+            "start_daily.bat",
+            &format!(
+                "@echo off\r\nsetlocal\r\n\"{}\" --ctx 262144 --port 18080\r\nendlocal\r\nexit /b %ERRORLEVEL%\r\n",
+                bin.to_string_lossy()
+            ),
+        );
+        let mut config = isolated_config();
+        config.launch_command = Some(format!("cmd /c {}", script.to_string_lossy()));
+        let prov = engine_provenance_from_config(&config);
+        assert_eq!(
+            prov.binary_path.as_deref(),
+            Some(bin.to_string_lossy().as_ref()),
+            "trailing endlocal/exit must not shadow the engine invocation, got: {:?}",
+            prov.binary_path
+        );
+        let (_, _, sha) = binary_fingerprint(&bin);
+        assert_eq!(
+            prov.binary_sha256_prefix.as_deref(),
+            sha.as_deref(),
+            "sha256 prefix must be the inner engine binary's"
+        );
+        assert_eq!(
+            prov.cli_flags,
+            vec!["--ctx".to_string(), "262144".to_string(), "--port".to_string(), "18080".to_string()],
+            "cli_flags must come from the engine invocation, got: {:?}",
             prov.cli_flags
         );
         crate::config::remove_isolated_cfg_dir(&config.state_dir);
