@@ -669,6 +669,71 @@ fn policy_write_in_state_dir_fails_read_only() {
 }
 
 #[test]
+fn policy_scratch_under_state_dir_resolves_without_precreation() {
+    // `.scratch/` is authorized lazily through the state-dir read root: a
+    // spill path that does not exist yet (neither the directory nor the
+    // file) still resolves, with no construction-time existence check and
+    // no separate `.scratch` root. The RW/RO split is asserted with the
+    // isolated `rw_ro_policy` (the production `for_workspace` adds
+    // `temp_dir()` as a write root, which contains the fixture).
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_scratch_lazy");
+    let (state, _fh_guard) = fake_home_state_dir("scratch_lazy");
+    let scratch = state.join(".scratch");
+    assert!(!scratch.exists(), "fixture must not pre-create .scratch");
+    let policy = rw_ro_policy(_guard.path(), &state);
+
+    // A not-yet-created file directly under `.scratch/` resolves read-only.
+    let missing = scratch.join("tool_out_1.txt");
+    let resolved = policy
+        .resolve(&missing.to_string_lossy())
+        .expect("lazy .scratch path must resolve");
+    assert_eq!(resolved.class, AccessClass::ReadOnly);
+    assert!(resolved.permits_read());
+
+    // Descendants at any depth resolve too.
+    let deep = scratch.join("a").join("b").join("c.txt");
+    let resolved = policy
+        .resolve(&deep.to_string_lossy())
+        .expect("deep .scratch descendant must resolve");
+    assert_eq!(resolved.class, AccessClass::ReadOnly);
+
+    // Once the directory and a file exist, the same path still resolves.
+    fs::create_dir_all(&scratch).unwrap();
+    fs::write(&missing, "data\n").unwrap();
+    let resolved = policy
+        .resolve(&missing.to_string_lossy())
+        .expect("existing .scratch file must resolve");
+    assert!(resolved.permits_read());
+    let _ = fs::remove_dir_all(state.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn policy_scratch_symlink_escape_is_refused() {
+    // Lazy `.scratch` authorization never weakens symlink containment: a
+    // `.scratch` that is a symlink pointing outside every root is a
+    // `SymlinkEscape`, not an authorized read.
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_scratch_symlink");
+    let ws = _guard.path().to_path_buf();
+    let (state, _fh_guard) = fake_home_state_dir("scratch_symlink");
+    let outside = _guard.path().join("outside_target");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("secret.txt"), "secret\n").unwrap();
+    std::os::unix::fs::symlink(&outside, state.join(".scratch")).unwrap();
+    let policy = SandboxPolicy::for_workspace(&ws, Some(&state));
+
+    let target = state.join(".scratch").join("secret.txt");
+    let err = policy
+        .resolve(&target.to_string_lossy())
+        .expect_err("symlinked .scratch must not authorize an escape");
+    assert!(
+        matches!(err, SandboxError::SymlinkEscape(_)),
+        "expected SymlinkEscape, got: {err}"
+    );
+    let _ = fs::remove_dir_all(state.parent().unwrap());
+}
+
+#[test]
 fn policy_out_of_tree_path_fails() {
     let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_oot");
     let ws = _guard.path().to_path_buf();

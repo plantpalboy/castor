@@ -255,13 +255,17 @@ fn consume_heredoc_body(s: &str, start: usize, delim: &str, strip: bool) -> usiz
 }
 
 /// Splits a command string into `(text, kind)` spans at top level. Kind
-/// semantics: `false` = scanner-visible text (separators, operators,
-/// expansions, and heredoc bodies whose delimiter was NOT quoted); `true` =
+/// semantics: `0` = scanner-visible text (separators, operators,
+/// expansions, and heredoc bodies whose delimiter was NOT quoted); `1` =
 /// double-quoted span — still scanner-visible, but its quote characters are
-/// stripped by [`tokenize`]; `2` = fully opaque literal data the scanner
-/// never inspects: single-quoted strings, unterminated quotes (the remainder
-/// of input), and heredoc bodies whose delimiter was quoted (`<<'EOF'`,
-/// `<<"EOF"`, `<<\EOF`). Heredoc detection is line-based: an unquoted
+/// stripped by [`tokenize`]; `2` = quoted literal data the scanner never
+/// inspects for structure: single-quoted strings and unterminated quotes
+/// (the remainder of input) — carried as argument data so wrapper payloads
+/// (`bash -c '...'`) stay visible to operand analysis; `3` = inert heredoc
+/// body whose delimiter was quoted (`<<'EOF'`, `<<"EOF"`, `<<\EOF`): the
+/// shell passes it through untouched, so it is neither structure nor
+/// argument — segment splitting skips it entirely, keeping only its line
+/// break. Heredoc detection is line-based: an unquoted
 /// `<<DELIM` operator arms the delimiter for the line that follows the
 /// operator, and the body starting on that line is classified by the
 /// delimiter's own quoting.
@@ -306,8 +310,11 @@ fn split_scannable(cmd: &str) -> Vec<(String, u8)> {
             let body_start = i;
             let end = consume_heredoc_body(cmd, body_start, delim, *strip);
             if quote.is_some() {
-                push_text!();
-                push_span!(&cmd[body_start..end], 2);
+                // Quoted delimiter (`<<'EOF'`, `<<-"EOF"`): the body bytes
+                // are inert literal data — no expansion, no substitution,
+                // and not an argument either. Kind `3` marks it so segment
+                // splitting contributes only its line break.
+                push_span!(&cmd[body_start..end], 3);
             } else if end > body_start {
                 // Unquoted delimiter: the body undergoes expansion, so it
                 // stays scanner-visible text — but as its own span, keeping
@@ -440,6 +447,9 @@ fn tokenize(cmd: &str) -> Vec<String> {
                     tokens.push(inner);
                 }
             }
+            // An inert quoted-heredoc body contributes no tokens: it is
+            // literal data the shell never re-parsed as words.
+            3 => {}
             // Scanner-visible text: whitespace-separated words, with quote
             // characters acting as word delimiters (their content is carried
             // by the quoted spans above).
@@ -527,6 +537,15 @@ fn split_segments(cmd: &str) -> Vec<String> {
             if span.contains('\n') || span.contains('\r') {
                 // The opaque span ended a line: close the current segment so
                 // any command that follows starts fresh.
+                flush_seg(&mut segments, &mut cur);
+            }
+            continue;
+        }
+        if kind == 3 {
+            // An inert quoted-heredoc body is neither structure nor argument:
+            // it contributes only its line break, closing the current segment
+            // so any command that follows starts fresh.
+            if span.contains('\n') || span.contains('\r') {
                 flush_seg(&mut segments, &mut cur);
             }
             continue;
@@ -1092,7 +1111,7 @@ fn analyze_case(cmd: &str, cwd: &str, home: &str, depth: usize) -> Result<(), Sh
     // delimit a case body; only scanner-visible text does.
     let mut i = 0;
     for (span, kind) in split_scannable(region) {
-        if kind != 2 {
+        if kind == 0 {
             let mut j = 0;
             while j < span.len() {
                 let ch = span[j..].chars().next().unwrap();
@@ -1144,7 +1163,7 @@ fn analyze_substitutions(
     // contain a live `$(...)` or backtick substitution; only scanner-visible
     // text is walked.
     for (span, kind) in split_scannable(cmd) {
-        if kind == 2 {
+        if kind != 0 {
             continue;
         }
         let mut i = 0;
@@ -1394,7 +1413,7 @@ fn analyze_command(cmd: &str, cwd: &str, home: &str, depth: usize) -> Result<(),
     // Pattern-level blocks fire on scanner-visible text only: a quoted
     // literal or quoted-heredoc body is data, never a command.
     for (span, kind) in split_scannable(cmd) {
-        if kind != 2 && let Some(sig) = pattern_level_block(&span) {
+        if kind == 0 && let Some(sig) = pattern_level_block(&span) {
             return Err(ShellPolicyError::ProhibitedPattern(sig.to_string()));
         }
     }

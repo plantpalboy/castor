@@ -1090,6 +1090,96 @@ rm -rf /";
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
     }
+
+    #[test]
+    fn single_quoted_heredoc_body_substitutions_are_literal() {
+        // Backticks and `$()` inside a single-quoted heredoc body are inert
+        // literal data: neither is a substitution, so neither may trigger a
+        // scan-based refusal — in any delimiter quoting spelling (the closing
+        // delimiter must match the armed word exactly; a mismatched word
+        // leaves the body unterminated and scanner-visible).
+        for (opener, closer) in [
+            ("cat <<'EOF'", "EOF"),
+            ("cat <<-'EOF'", "EOF"),
+            ("cat <<'NOTE'", "NOTE"),
+        ] {
+            let cmd = format!(
+                "{opener}\nrun `rm -rf /` and $(rm -rf /) literally\n{closer}\necho done"
+            );
+            assert!(
+                validate(&cmd).is_ok(),
+                "quoted-heredoc body must be inert literal data: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn unquoted_heredoc_body_substitutions_stay_scannable() {
+        // No quotes on the delimiter: the body undergoes expansion, so a
+        // substitution inside it is still scanned and refused.
+        let cmd = "cat <<EOF
+run $(rm -rf /)
+EOF";
+        assert!(matches!(
+            validate(cmd),
+            Err(ShellPolicyError::ProtectedRoot(_, _))
+        ));
+        let cmd = "cat <<EOF
+run `rm -rf /`
+EOF";
+        assert!(matches!(
+            validate(cmd),
+            Err(ShellPolicyError::ProtectedRoot(_, _))
+        ));
+    }
+
+    #[test]
+    fn quoted_heredoc_does_not_shield_command_after_delimiter() {
+        // The opaque span covers the body only: a destructive command on the
+        // line after the closing delimiter is still refused.
+        let cmd = "cat <<'EOF'
+anything `safe` here
+EOF
+rm -rf /";
+        assert!(matches!(
+            validate(cmd),
+            Err(ShellPolicyError::ProtectedRoot(_, _))
+        ));
+    }
+
+    #[test]
+    fn powershell_variable_reads_are_not_unexpanded_references() {
+        // Benign PowerShell variable reads must not trip the unexpanded-
+        // reference or protected-root rules on their own.
+        for cmd in [
+            "Write-Output $LASTEXITCODE",
+            "Get-ChildItem | ForEach-Object { $_.Name }",
+            "if ($?) { Write-Host ok }",
+            "Write-Output $env:TEMP",
+            r"Copy-Item $env:TEMP\a.txt $env:TEMP\b.txt",
+        ] {
+            assert!(validate(cmd).is_ok(), "must not be refused: {cmd}");
+        }
+    }
+
+    #[test]
+    fn powershell_reads_do_not_shield_real_injection() {
+        // The allowance is variable reads only: a destructive operation on a
+        // protected path is still refused whether the path is literal or a
+        // variable read.
+        assert!(matches!(
+            validate("Remove-Item C:\\Windows\\System32 -Recurse -Force"),
+            Err(ShellPolicyError::ProtectedRoot(_, _))
+        ));
+        assert!(matches!(
+            validate("Remove-Item $env:SystemRoot -Recurse -Force"),
+            Err(ShellPolicyError::UnexpandedReference(_))
+        ));
+        assert!(matches!(
+            validate("Get-ChildItem; rm -rf /"),
+            Err(ShellPolicyError::ProtectedRoot(_, _))
+        ));
+    }
 }
 
 // ---------------------------------------------------------------------------

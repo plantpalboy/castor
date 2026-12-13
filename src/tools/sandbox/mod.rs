@@ -207,12 +207,13 @@ impl SandboxPolicy {
     ///
     /// Both the workspace root and the state dir are resolved to their *true*
     /// canonical paths **once, here, at construction** (via the OS
-    /// symlink/junction layer), and the `.scratch/` spill subdirectory is
-    /// canonicalized too. Every later membership check therefore compares
+    /// symlink/junction layer). Every later membership check therefore compares
     /// canonical-to-canonical: a `~/.castor` that is a symlink (e.g. a
     /// user-relocated `/home/user/.castor -> /data/castor-state`) and the spill
-    /// files the runner writes under it both resolve to the same canonical location,
-    /// so reads through either spelling succeed unconditionally.
+    /// files the runner writes under it — including a not-yet-created
+    /// `.scratch/` subtree, authorized lazily through the state-dir root — both
+    /// resolve to the same canonical location, so reads through either spelling
+    /// succeed unconditionally.
     pub fn for_workspace(root: &Path, state_dir: Option<&Path>) -> Self {
         // Single canonical resolution of the workspace root (and, if supplied,
         // the state dir) so every root this policy holds is a true canonical
@@ -222,13 +223,11 @@ impl SandboxPolicy {
         let mut read_roots = vec![ws];
         if let Some(sd) = state_dir {
             let sd_c = path::canonical_or_self(sd);
-            // The `.scratch/` spill directory is always a valid read target:
-            // canonicalize it (when it exists) so a symlinked state dir never
-            // splits the spill path from its read root.
-            let scratch = sd_c.join(".scratch");
-            if scratch.is_dir() {
-                read_roots.push(path::canonical_or_self(&scratch));
-            }
+            // The `.scratch/` spill directory is authorized lazily: the state
+            // dir root is a read root, and containment is decided per path at
+            // resolve time (canonical-to-canonical), so `<state_dir>/.scratch`
+            // and its descendants — including paths that do not exist yet —
+            // are already covered without a construction-time existence check.
             read_roots.push(sd_c);
         }
         #[cfg(target_os = "linux")]
