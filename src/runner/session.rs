@@ -4,7 +4,7 @@ use futures_util::future::join_all;
 use std::collections::{BTreeMap, HashMap, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::engine::{ChatOptions, Message, ToolCall, ToolSchema};
 use crate::runner::loop_detector::{
@@ -12,10 +12,11 @@ use crate::runner::loop_detector::{
 };
 use crate::runner::context::{
     CONTEXT_CEILING_DIRECTIVE, IN_FLIGHT_COMPACTION_PROMPT, MAX_IN_FLIGHT_COMPACTIONS,
-    apply_in_flight_compaction, compaction_watermark_tokens, compute_turn_max_tokens,
-    in_flight_ceiling_tokens, in_flight_context_tokens, last_non_empty_assistant, load_messages,
-    mask_old_observations, mask_watermark_tokens, prepare_persisted, prior_session_summary_block,
-    should_resume, watermark_tokens, write_persisted,
+    PRECOMPUTE_COMPACTION_PROMPT, apply_checkpoint_compaction, apply_in_flight_compaction,
+    compaction_watermark_tokens, compute_turn_max_tokens, in_flight_ceiling_tokens,
+    in_flight_context_tokens, last_non_empty_assistant, load_messages, mask_old_observations,
+    mask_watermark_tokens, prepare_persisted, prior_session_summary_block, should_resume,
+    uncounted_tail_tokens, watermark_tokens, write_persisted,
 };
 use crate::runner::events::EventLogger;
 use crate::runner::loop_detector::{LoopDetector, LoopState};
@@ -55,6 +56,102 @@ fn dispatch_reasoning_content(reasoning: Option<&str>) -> Option<String> {
         return None;
     }
     Some(trimmed.chars().take(REASONING_CONTENT_CHAR_CAP).collect())
+}
+
+/// A live background precompute compaction: the message-list index the
+/// summary covers (`messages[..anchor]` is summarized; `messages[anchor..]
+/// is the verbatim tail) and the task handle producing the summary plus its
+/// completion/failure flags.
+type PrecomputeHandle = (
+    usize,
+    tokio::task::JoinHandle<(
+        String,
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<std::sync::atomic::AtomicBool>,
+    )>,
+);
+
+/// RAII guard around the background precompute handle: the spawned task
+/// borrows the session engine through a lifetime-erased `SharedEngine`, so
+/// the task must never outlive the session frame. Normal paths abort the
+/// handle explicitly before returning; this guard covers every unwind path
+/// (`?` early return, panic) by aborting on drop, which is a no-op once the
+/// task finished or was already aborted.
+struct PrecomputeGuard(Option<PrecomputeHandle>);
+
+impl Drop for PrecomputeGuard {
+    fn drop(&mut self) {
+        if let Some((_, handle)) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Borrowing forwarder that makes a `&dyn ChatEngine` usable inside an owned
+/// `Arc` for the background precompute task. Sound because the session
+/// either awaits the task's join handle or aborts it before `run_session`
+/// returns on every path, so the referenced engine always outlives every
+/// use.
+struct SharedEngine<'a>(&'a dyn ChatEngine);
+
+#[async_trait::async_trait]
+impl ChatEngine for SharedEngine<'_> {
+    async fn chat(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSchema],
+        stream: bool,
+        effort: Option<&str>,
+    ) -> Result<crate::engine::Completion, crate::engine::EngineError> {
+        self.0.chat(messages, tools, stream, effort).await
+    }
+
+    async fn count_tokens(&self, messages: &[Message], tools: &[ToolSchema]) -> Option<usize> {
+        self.0.count_tokens(messages, tools).await
+    }
+}
+
+/// Spawned background precompute compaction: summarizes the conversation
+/// prefix and reports whether the summary is usable. Fully owned (no
+/// borrows) so a plain `tokio::spawn` can hold it; the session aborts the
+/// handle on exit when the summary is never consumed.
+struct PrecomputeTask {
+    engine: Arc<SharedEngine<'static>>,
+    tools: Arc<[ToolSchema]>,
+    messages: Vec<Message>,
+    effort: Option<String>,
+    open_tag: String,
+    close_tag: String,
+    session_id: String,
+    completed: Arc<std::sync::atomic::AtomicBool>,
+    failed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl PrecomputeTask {
+    async fn run(self) -> (String, Arc<std::sync::atomic::AtomicBool>, Arc<std::sync::atomic::AtomicBool>) {
+        let mut req = self.messages;
+        req.push(msg("user", PRECOMPUTE_COMPACTION_PROMPT));
+        let result = self
+            .engine
+            .chat(&req, &self.tools, false, self.effort.as_deref())
+            .await;
+        match result {
+            Ok(c) => {
+                let text = strip_reasoning_tags(&c.content, &self.open_tag, &self.close_tag);
+                self.completed
+                    .store(!text.trim().is_empty(), std::sync::atomic::Ordering::SeqCst);
+                (text, self.completed, self.failed)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    session = %self.session_id,
+                    "precompute compaction call failed: {err}"
+                );
+                self.failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                (String::new(), self.completed, self.failed)
+            }
+        }
+    }
 }
 
 /// Push queued visual attachment `user` messages after all `role: "tool"`
@@ -902,6 +999,26 @@ pub async fn run_session(
     let mask_tokens = mask_watermark_tokens(max_context);
     let compact_tokens = compaction_watermark_tokens(max_context);
     let ceiling_tokens = in_flight_ceiling_tokens(max_context);
+    // Pre-computed compaction: `effective_lead` tokens of warning below the
+    // compaction watermark trigger a background prefix summary while the
+    // prompt cache is warm; the ceiling swap then installs it without paying
+    // summary latency. `tail_share` bounds how much of the watermark the
+    // retained verbatim tail may occupy. `lead = 0` disables pre-compute.
+    let precompute_lead = options
+        .map(|o| o.compaction_precompute_lead_tokens)
+        .unwrap_or(0) as usize;
+    let precompute_tail_share = options.map(|o| o.compaction_tail_share).unwrap_or(0.4);
+    let effective_lead = precompute_lead.min(compact_tokens / 2);
+    // Tail-share admission: a held precompute handle is swapped in only while
+    // the verbatim tail `messages[anchor..]` fits inside
+    // `compact_tokens * compaction_tail_share`; otherwise the precompute is
+    // dropped and the compaction degrades to a fresh inline call.
+    let tail_budget = (compact_tokens as f32 * precompute_tail_share) as usize;
+    // The background precompute handle lives in the RAII guard: every exit
+    // path (normal, `?` early return, panic) aborts a still-running task, so
+    // no orphaned LLM request can outlive the session frame. The swap path
+    // takes the handle out of the guard to await it.
+    let mut precompute_guard = PrecomputeGuard(None);
     let mut last_mask_turn: Option<u32> = None;
     let mut compaction_count: u32 = 0;
     let mut ceiling_triggered = false;
@@ -1038,33 +1155,66 @@ pub async fn run_session(
                 }
             }
 
-            // Tier 2 (85%): In-flight LLM checkpoint compaction fallback.
+            // Tier 2 (85%): In-flight checkpoint compaction. A held precompute
+            // handle covers the prefix `messages[..anchor]`; the swap installs
+            // it with the verbatim tail `messages[anchor..]` when that tail
+            // still fits the configured tail share, and any failed, cancelled,
+            // or stale handle degrades to the fresh inline compaction call.
             let assistant_count = messages.iter().filter(|m| m.role == "assistant").count();
             if current_tokens >= compact_tokens
                 && compaction_count < MAX_IN_FLIGHT_COMPACTIONS
                 && assistant_count > 4
             {
-                let mut compaction_messages = messages.clone();
-                compaction_messages.push(msg("user", IN_FLIGHT_COMPACTION_PROMPT));
-                let raw_summary = match engine
-                    .chat(&compaction_messages, tools, false, effort)
-                    .await
-                {
-                    Ok(c) => {
-                        let text = strip_reasoning_tags(&c.content, &open_tag, &close_tag);
-                        if text.trim().is_empty() {
-                            None
-                        } else {
-                            Some(text)
+                let (raw_summary, precomputed_used, swap_anchor) =
+                    match precompute_guard.0.take() {
+                        Some((anchor, handle)) => {
+                            let tail = messages.get(anchor..).unwrap_or(&[]);
+                            let tail_fits = uncounted_tail_tokens(tail) <= tail_budget;
+                            if tail_fits {
+                                match handle.await {
+                                    Ok((summary, completed, failed))
+                                        if completed.load(std::sync::atomic::Ordering::SeqCst)
+                                            && !failed.load(std::sync::atomic::Ordering::SeqCst)
+                                            && !summary.trim().is_empty() =>
+                                    {
+                                        (Some(summary), true, anchor)
+                                    }
+                                    _ => (None, false, anchor),
+                                }
+                            } else {
+                                (None, false, anchor)
+                            }
                         }
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            session = %session_id,
-                            turn = turns,
-                            "in-flight checkpoint compaction call failed: {err}"
-                        );
-                        None
+                        None => (None, false, messages.len()),
+                    };
+                let raw_summary = match raw_summary {
+                    Some(summary) => Some(summary),
+                    None => {
+                        // Fresh (or degraded) compaction: summarize the full
+                        // history inline, exactly as the synchronous path does.
+                        let mut compaction_messages = messages.clone();
+                        compaction_messages.push(msg("user", IN_FLIGHT_COMPACTION_PROMPT));
+                        match engine
+                            .chat(&compaction_messages, tools, false, effort)
+                            .await
+                        {
+                            Ok(c) => {
+                                let text = strip_reasoning_tags(&c.content, &open_tag, &close_tag);
+                                if text.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(text)
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    session = %session_id,
+                                    turn = turns,
+                                    "in-flight checkpoint compaction call failed: {err}"
+                                );
+                                None
+                            }
+                        }
                     }
                 };
                 let summary = raw_summary.unwrap_or_else(|| {
@@ -1073,7 +1223,19 @@ pub async fn run_session(
                 });
                 let tokens_before = current_tokens;
                 compaction_count += 1;
-                apply_in_flight_compaction(&mut messages, &summary, compaction_count);
+                if precomputed_used {
+                    // Zero-pause swap: the precomputed prefix summary plus the
+                    // verbatim recent tail, inside the conversation-checkpoint
+                    // envelope with the ground-truth `Mutated files:` receipt.
+                    apply_checkpoint_compaction(
+                        &mut messages,
+                        &summary,
+                        compaction_count,
+                        swap_anchor,
+                    );
+                } else {
+                    apply_in_flight_compaction(&mut messages, &summary, compaction_count);
+                }
                 accounted_msgs = 0;
                 last_prompt_tokens = None;
                 if let Some(exact) = engine.count_tokens(&messages, tools).await {
@@ -1087,6 +1249,7 @@ pub async fn run_session(
                     session = %session_id,
                     turn = turns,
                     compaction_index = compaction_count,
+                    precomputed = precomputed_used,
                     tokens_before,
                     context_tokens = current_tokens,
                     "Tier 2 in-flight checkpoint compaction applied"
@@ -1095,7 +1258,44 @@ pub async fn run_session(
                     "type": "context_compaction",
                     "turn": turns,
                     "compaction_index": compaction_count,
+                    "precomputed": precomputed_used,
                     "tokens_before": tokens_before,
+                    "context_tokens": current_tokens,
+                }));
+            } else if effective_lead > 0
+                && precompute_guard.0.is_none()
+                && current_tokens >= compact_tokens.saturating_sub(effective_lead)
+            {
+                // Lead window entered with no handle held: spawn the background
+                // prefix summary over `messages` (the verbatim tail kept for
+                // the swap is exactly `messages[anchor..]`). The task is fully
+                // owned; the session aborts the handle on every early exit.
+                let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let task = PrecomputeTask {
+                    // SAFETY contract: `SharedEngine` only borrows; the task is
+                    // awaited or aborted within `run_session`, so the borrow
+                    // never outlives the engine. The transmute erases the
+                    // borrow lifetime to satisfy `tokio::spawn`'s `'static`
+                    // bound — the sole unsafe point of this feature.
+                    engine: Arc::new(SharedEngine(unsafe {
+                        std::mem::transmute::<&dyn ChatEngine, &'static dyn ChatEngine>(engine)
+                    })),
+                    tools: Arc::from(tools.to_vec()),
+                    messages: messages.clone(),
+                    effort: effort.map(str::to_string),
+                    open_tag: open_tag.clone(),
+                    close_tag: close_tag.clone(),
+                    session_id: session_id.to_string(),
+                    completed: Arc::clone(&completed),
+                    failed: Arc::clone(&failed),
+                };
+                let anchor = messages.len();
+                let handle = tokio::spawn(task.run());
+                precompute_guard.0 = Some((anchor, handle));
+                let _ = logger.append(serde_json::json!({
+                    "type": "compaction_precompute_started",
+                    "turn": turns,
                     "context_tokens": current_tokens,
                 }));
             }
@@ -2002,6 +2202,7 @@ mod tests {
 
         let mut options = SessionOptions::with_state(state.clone());
         options.max_context = 1_000;
+        options.compaction_precompute_lead_tokens = 0;
 
         let res = run_session(
             &engine,
@@ -3251,6 +3452,7 @@ mod tests {
         };
         let mut options = SessionOptions::with_state(state.clone());
         options.max_context = 1_000; // 90% ceiling = 900 > 100, so it never trips
+        options.compaction_precompute_lead_tokens = 0;
 
         let res = run_session(
             &engine,
@@ -3480,6 +3682,7 @@ mod tests {
         };
         let mut options = SessionOptions::with_state(state.clone());
         options.max_context = 1_000;
+        options.compaction_precompute_lead_tokens = 0;
 
         let res = run_session(
             &engine,
@@ -3541,6 +3744,7 @@ mod tests {
         };
         let mut options = SessionOptions::with_state(state.clone());
         options.max_context = 1_000;
+        options.compaction_precompute_lead_tokens = 0;
 
         let res = run_session(
             &engine,

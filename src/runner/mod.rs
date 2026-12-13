@@ -228,6 +228,20 @@ pub struct SessionOptions {
     /// to inspect/wait via `job_output` or stop via `job_kill`; on the attempt
     /// after the last nudge the finish is allowed and the jobs detach.
     pub bash_bg_finish_nudges: u8,
+    /// Tokens of pre-compute lead time below the compaction watermark: once
+    /// the measured prompt tokens enter
+    /// `[compaction_watermark - effective_lead, compaction_watermark)` with
+    /// `effective_lead = min(lead, compaction_watermark / 2)`, a background
+    /// task summarizes the conversation prefix while the prompt cache is
+    /// still warm, so the ceiling swap pays no summary latency.
+    /// `0` disables pre-compute.
+    pub compaction_precompute_lead_tokens: u32,
+    /// Share (0.0–1.0) of the compaction watermark the retained verbatim
+    /// tail may occupy: a pre-computed prefix summary is installed only
+    /// when the remaining verbatim tail still fits within
+    /// `compaction_watermark * tail_share`; otherwise the compaction
+    /// degrades to a fresh full-history checkpoint call.
+    pub compaction_tail_share: f32,
 }
 
 impl SessionOptions {
@@ -245,6 +259,8 @@ impl SessionOptions {
             tool_spill_bytes: None,
             test_command: None,
             bash_bg_finish_nudges: 3,
+            compaction_precompute_lead_tokens: 60_000,
+            compaction_tail_share: 0.4,
         }
     }
 

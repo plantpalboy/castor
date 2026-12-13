@@ -20,6 +20,11 @@ pub(crate) const IN_FLIGHT_COMPACTION_PROMPT: &str = "[System: Working context b
      Write a concise, dense engineering checkpoint preserving all verified findings, exact `file:line` coordinates, \
      files created or modified, passing and failing tests/checks, and the remaining checklist so execution can continue cleanly.]";
 
+pub(crate) const PRECOMPUTE_COMPACTION_PROMPT: &str = "[System: Background checkpoint precompute — do NOT call any workspace tools. \
+     Summarize the conversation so far in exactly four sections: Objective; Decisions; Work State; Next Move. \
+     Keep every verified finding, exact `file:line` coordinate, file created or modified, and passing or failing \
+     check. The most recent turns are retained verbatim; this summary replaces only the older prefix.]";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PersistedMessage {
     pub(crate) role: String,
@@ -500,6 +505,65 @@ pub(crate) fn apply_in_flight_compaction(
             tool_call_id: None,
         },
     ];
+}
+
+/// Tier 2 tail-preserving checkpoint compaction: like
+/// [`apply_in_flight_compaction`], preserves `messages[0]` (`system`) and the
+/// original `user` prompt from `messages[1]` (stripping any prior checkpoint
+/// block so repeated compactions do not stack), attaches the ground-truth
+/// `Mutated files:` receipt from `mutated_file_paths`, and wraps the
+/// checkpoint summary in the conversation-checkpoint envelope — but
+/// additionally keeps `messages[anchor_idx..]` verbatim as the
+/// `<recent-context>` tail instead of discarding it.
+pub(crate) fn apply_checkpoint_compaction(
+    messages: &mut Vec<Message>,
+    checkpoint_summary: &str,
+    compaction_index: u32,
+    anchor_idx: usize,
+) {
+    if messages.len() < 2 {
+        return;
+    }
+    let raw_user = &messages[1].content;
+    let original_user = match raw_user.find("\n\n[In-Flight Checkpoint #") {
+        Some(pos) => &raw_user[..pos],
+        None => raw_user.as_str(),
+    };
+    let mutated = mutated_file_paths(messages);
+    let mut compacted_user =
+        format!("{original_user}\n\n[In-Flight Checkpoint #{compaction_index}]\n");
+    if !mutated.is_empty() {
+        compacted_user.push_str("Mutated files: ");
+        compacted_user.push_str(&mutated.join(", "));
+        compacted_user.push('\n');
+    }
+    compacted_user.push_str(checkpoint_summary.trim());
+
+    let system_msg = messages[0].clone();
+    let tail: Vec<Message> = messages
+        .get(anchor_idx..)
+        .unwrap_or(&[])
+        .to_vec();
+    let mut recent = String::new();
+    for m in &tail {
+        recent.push_str(&format!("[{}] ", m.role));
+        recent.push_str(m.content.trim_end());
+        recent.push('\n');
+    }
+    let mut next = vec![
+        system_msg,
+        Message {
+            role: "user".into(),
+            content: format!(
+                "{compacted_user}\n\n<conversation-checkpoint>\n<summary>\n{}\n</summary>\n<recent-context>\n{recent}</recent-context>\n</conversation-checkpoint>",
+                checkpoint_summary.trim()
+            ),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        },
+    ];
+    next.extend(tail);
+    *messages = next;
 }
 
 /// Conservative token estimate for newly appended messages not yet measured by

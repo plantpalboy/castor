@@ -1938,6 +1938,7 @@ async fn in_flight_context_ceiling_disables_tools_and_lands_final() {
 
     let mut options = SessionOptions::with_state(state);
     options.max_context = 1_000;
+    options.compaction_precompute_lead_tokens = 0;
 
     let res = run_session(
         &engine,
@@ -2009,6 +2010,7 @@ async fn in_flight_context_ceiling_uses_engine_prompt_tokens() {
 
     let mut options = SessionOptions::with_state(state);
     options.max_context = 1_000;
+    options.compaction_precompute_lead_tokens = 0;
 
     let res = run_session(
         &engine,
@@ -2068,6 +2070,7 @@ async fn in_flight_context_ceiling_blocks_slipped_tool_calls() {
 
     let mut options = SessionOptions::with_state(state);
     options.max_context = 1_000;
+    options.compaction_precompute_lead_tokens = 0;
 
     let res = run_session(
         &engine,
@@ -2115,6 +2118,7 @@ async fn in_flight_context_ceiling_preserves_effort_and_falls_back_on_length() {
 
         let mut options = SessionOptions::with_state(state);
         options.max_context = 1_000;
+        options.compaction_precompute_lead_tokens = 0;
         options.reasoning_effort = configured.map(str::to_string);
 
         let res = run_session(
@@ -2183,6 +2187,7 @@ async fn in_flight_context_ceiling_preserves_effort_and_falls_back_on_length() {
 
     let mut options = SessionOptions::with_state(state);
     options.max_context = 1_000;
+    options.compaction_precompute_lead_tokens = 0;
     options.reasoning_effort = Some("xhigh".into());
 
     let res = run_session(
@@ -2247,6 +2252,7 @@ async fn in_flight_context_ceiling_reasoning_exhausted_not_completed() {
 
     let mut options = SessionOptions::with_state(state);
     options.max_context = 1_000;
+    options.compaction_precompute_lead_tokens = 0;
     options.reasoning_effort = Some("xhigh".into());
 
     let res = run_session(
@@ -2293,6 +2299,7 @@ async fn in_flight_context_ceiling_reasoning_exhausted_not_completed() {
     };
     let mut options_low = SessionOptions::with_state(state_low);
     options_low.max_context = 1_000;
+    options_low.compaction_precompute_lead_tokens = 0;
     options_low.reasoning_effort = Some("low".into());
 
     let res_low = run_session(
@@ -2359,6 +2366,7 @@ async fn tier1_observation_masking_at_85_percent_keeps_running_without_ceiling()
 
     let mut options = SessionOptions::with_state(state);
     options.max_context = 2_000;
+    options.compaction_precompute_lead_tokens = 0;
 
     let res = run_session(
         &engine,
@@ -2446,6 +2454,7 @@ async fn tier1_observation_mask_does_not_fire_between_65_and_80_percent() {
 
     let mut options = SessionOptions::with_state(state);
     options.max_context = 2_000;
+    options.compaction_precompute_lead_tokens = 0;
 
     let res = run_session(
         &engine,
@@ -2564,6 +2573,9 @@ async fn tier2_in_flight_compaction_at_85_percent_runs_up_to_twice_and_continues
 
     let mut options = SessionOptions::with_state(state);
     options.max_context = 1_000;
+    // This test scripts the synchronous Tier-2 path exactly; pre-compute is
+    // disabled so no background summary call desyncs the scripted responses.
+    options.compaction_precompute_lead_tokens = 0;
 
     let res = run_session(
         &engine,
@@ -3024,4 +3036,490 @@ async fn watchdog_reasoning_budget_retry_other_error_propagates() {
         2,
         "primary + exactly one retry"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Slice 4C-2: background pre-computed compaction with verbatim recent tail.
+// ---------------------------------------------------------------------------
+
+/// Engine whose responses are a plain FIFO of results: either an
+/// [`EngineError`] to fail a call, or a scripted completion. Every call is
+/// recorded for deterministic post-run assertions.
+struct PrecomputeEngine {
+    responses: tokio::sync::Mutex<VecDeque<Result<Completion, EngineError>>>,
+    calls: tokio::sync::Mutex<Vec<Vec<Message>>>,
+    /// The engine-reported prompt-token count the session's tier gates read
+    /// for the *current* message list, advanced on every main `chat` call so
+    /// each turn observes the scripted watermark crossing deterministically.
+    reported_tokens: tokio::sync::Mutex<Option<usize>>,
+    /// Per-main-call `(response, reported_tokens)` pairs consumed in order
+    /// by [`PrecomputeEngine::scripted`].
+    scripted_pairs: tokio::sync::Mutex<VecDeque<(Completion, usize)>>,
+    /// Dedicated response for the background precompute call (kept out of
+    /// the main queue so main-turn scripting stays in dispatch order).
+    precompute_response: tokio::sync::Mutex<Option<Completion>>,
+    /// When true, the background precompute call fails instead of returning
+    /// a summary (drives the degrade-to-fresh-compaction path).
+    precompute_error: bool,
+}
+
+impl PrecomputeEngine {
+    fn new(responses: Vec<Result<Completion, EngineError>>) -> Self {
+        Self {
+            responses: tokio::sync::Mutex::new(responses.into()),
+            calls: tokio::sync::Mutex::new(Vec::new()),
+            reported_tokens: tokio::sync::Mutex::new(None),
+            scripted_pairs: tokio::sync::Mutex::new(VecDeque::new()),
+            precompute_response: tokio::sync::Mutex::new(None),
+            precompute_error: false,
+        }
+    }
+
+    /// Build an engine whose main `chat` calls pop `(response, reported)`
+    /// pairs: the response is returned and `reported` becomes the
+    /// engine-reported prompt-token count the session's tier gates observe
+    /// for the next turn's token check.
+    fn scripted(responses: Vec<(Completion, usize)>) -> Self {
+        let mut engine = Self::new(Vec::new());
+        let mut main = Vec::new();
+        for (completion, reported) in responses {
+            if completion
+                .content
+                .contains("PRECOMPUTED SUMMARY")
+            {
+                *engine.precompute_response.get_mut() = Some(completion);
+            } else {
+                main.push((completion, reported));
+            }
+        }
+        engine.responses = tokio::sync::Mutex::new(
+            main.iter()
+                .map(|(c, _)| Ok(clone_completion(c)))
+                .collect(),
+        );
+        engine.scripted_pairs = tokio::sync::Mutex::new(main.into());
+        engine
+    }
+}
+
+#[async_trait]
+impl ChatEngine for PrecomputeEngine {
+    async fn chat(
+        &self,
+        messages: &[Message],
+        _tools: &[ToolSchema],
+        _stream: bool,
+        _effort: Option<&str>,
+    ) -> Result<Completion, EngineError> {
+        self.calls.lock().await.push(messages.to_vec());
+        let is_precompute = messages
+            .last()
+            .is_some_and(|m| m.content.contains("Background checkpoint precompute"));
+        if is_precompute {
+            if self.precompute_error {
+                return Err(EngineError::Sse("engine down".into()));
+            }
+            return self
+                .precompute_response
+                .lock()
+                .await
+                .take()
+                .ok_or_else(|| {
+                    EngineError::Malformed("no scripted precompute response".into())
+                });
+        }
+        // Advance the reported-token script: the next turn's tier check
+        // observes this turn's scripted watermark position.
+        if let Some((_, reported)) = self.scripted_pairs.lock().await.pop_front() {
+            *self.reported_tokens.lock().await = Some(reported);
+        }
+        self.responses
+            .lock()
+            .await
+            .pop_front()
+            .unwrap_or_else(|| Err(EngineError::Malformed("no scripted response".into())))
+    }
+
+    /// The session's tier gates only open when the engine reports exact
+    /// prompt tokens; `reported_tokens` carries the scripted position for
+    /// the current message list.
+    async fn count_tokens(&self, _messages: &[Message], _tools: &[ToolSchema]) -> Option<usize> {
+        *self.reported_tokens.lock().await
+    }
+}
+
+/// Deep-ish clone of a scripted [`Completion`] (every field is `Clone`).
+fn clone_completion(c: &Completion) -> Completion {
+    Completion {
+        content: c.content.clone(),
+        reasoning_content: c.reasoning_content.clone(),
+        tool_calls: c.tool_calls.clone(),
+        finish_reason: c.finish_reason.clone(),
+        metrics: crate::engine::Metrics {
+            ttft_ms: c.metrics.ttft_ms,
+            total_ms: c.metrics.total_ms,
+            tokens_per_sec: c.metrics.tokens_per_sec,
+            prompt_tokens: c.metrics.prompt_tokens,
+            cached_tokens: c.metrics.cached_tokens,
+            completion_tokens: c.metrics.completion_tokens,
+            reasoning_tokens: c.metrics.reasoning_tokens,
+            ..crate::engine::Metrics::default()
+        },
+    }
+}
+
+/// Crossing the lead window spawns exactly one background precompute call
+/// (no tool dispatch of its own), and a second turn inside the window never
+/// spawns a competing precompute while one is already held. Multi-thread
+/// runtime: the spawned precompute task must be polled concurrently with
+/// the session loop, which a current-thread runtime cannot guarantee.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn precompute_spawns_when_crossing_lead_window() {
+    let (state, _guard) = tmp_state();
+    let logger = logger_for(&state);
+    // max_context 20_000 -> compaction watermark 17_000, lead 4_000 ->
+    // window opens at 13_000. Turns 1-2 land inside the window; turn 3
+    // clears it without ever reaching the watermark.
+    // Each pair: (main-turn response, the reported token count the next
+    // turn's tier check observes). Turn 1 reports 10_000 (below the 13_000
+    // window opening); turn 2 reports 13_100 (window crossed -> precompute
+    // spawns); turn 3 reports 13_300 (handle already held -> no second
+    // spawn); turn 4 reports 13_500 and lands.
+    let engine = PrecomputeEngine::scripted(vec![
+        (comp_metrics("", vec![tc("t1", "bash", r#"{"cmd":"t1"}"#)], 10_000), 10_000),
+        (comp_metrics("", vec![tc("t2", "bash", r#"{"cmd":"t2"}"#)], 13_100), 13_100),
+        (comp_metrics("", vec![tc("t3", "bash", r#"{"cmd":"t3"}"#)], 13_300), 13_300),
+        (comp_metrics("done", Vec::new(), 13_500), 13_500),
+        (comp_metrics("precomputed checkpoint", Vec::new(), 0), 0),
+    ]);
+    let executor =
+        MockExecutor::new(vec!["ok1".into(), "ok2".into(), "ok3".into()]);
+
+    let mut options = SessionOptions::with_state(state.clone());
+    options.max_context = 20_000;
+    options.compaction_precompute_lead_tokens = 4_000;
+
+    let res = run_session(
+        &engine,
+        &executor,
+        &logger,
+        "sys",
+        "task",
+        &[tool_schema("bash")],
+        Some(&options),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.status, "completed");
+
+    let calls = engine.calls.lock().await;
+    let precomputes: Vec<_> = calls
+        .iter()
+        .filter(|m| {
+            m.last()
+                .is_some_and(|last| last.content.contains("Background checkpoint precompute"))
+        })
+        .collect();
+    assert_eq!(
+        precomputes.len(),
+        1,
+        "exactly one background precompute despite two in-window turns: {calls:?}"
+    );
+
+    let events = logger.read_all();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["type"] == "compaction_precompute_started")
+            .count(),
+        1
+    );
+    let _ = std::fs::remove_dir_all(state.root());
+}
+
+/// The compaction trigger installs the precomputed summary with the verbatim
+/// recent tail and the ground-truth `Mutated files:` receipt without any
+/// extra summary engine call. Multi-thread runtime: the precompute task must
+/// complete (and be awaitable) while the session loop keeps running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ceiling_swap_reuses_precomputed_summary_with_verbatim_tail() {
+    let (state, _guard) = tmp_state();
+    let logger = logger_for(&state);
+    // max_context 20_000 -> watermark 17_000, lead 4_000 -> window from
+    // 13_000. Turn 5 reports 17_100: the very next check triggers the swap.
+    // Dispatch order: main turns 1-5 consume responses 1-5; the background
+    // precompute (spawned when turn 2 crosses into the lead window) consumes
+    // response 6; the post-swap final turn consumes response 7.
+    let engine = PrecomputeEngine::scripted(vec![
+        (
+            comp_metrics(
+                "",
+                vec![tc("e1", "edit_file", r#"{"path":"src/lib.rs"}"#)],
+                200,
+            ),
+            200,
+        ),
+        (comp_metrics("", vec![tc("t2", "bash", r#"{"cmd":"t2"}"#)], 13_100), 13_100),
+        (comp_metrics("", vec![tc("t3", "bash", r#"{"cmd":"t3"}"#)], 13_300), 13_300),
+        (comp_metrics("", vec![tc("t4", "bash", r#"{"cmd":"t4"}"#)], 13_500), 13_500),
+        (comp_metrics("", vec![tc("t5", "bash", r#"{"cmd":"t5"}"#)], 17_100), 17_100),
+        // The background precompute result, consumed by the zero-pause swap.
+        (comp_metrics("PRECOMPUTED SUMMARY", Vec::new(), 0), 0),
+        (comp_metrics("final answer", Vec::new(), 0), 0),
+    ]);
+    let executor = MockExecutor::new(vec![
+        "edited".into(),
+        "ok2".into(),
+        "ok3".into(),
+        "ok4".into(),
+        "ok5".into(),
+    ]);
+
+    let mut options = SessionOptions::with_state(state.clone());
+    options.max_context = 20_000;
+    options.compaction_precompute_lead_tokens = 4_000;
+
+    let res = run_session(
+        &engine,
+        &executor,
+        &logger,
+        "sys",
+        "task prompt",
+        &[tool_schema("edit_file"), tool_schema("bash")],
+        Some(&options),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.status, "completed");
+    assert_eq!(res.final_text, "final answer");
+
+    let calls = engine.calls.lock().await;
+    // Every engine call after the precompute spawn is either the precompute
+    // or a main turn: no extra inline summary call happened.
+    let summary_calls: Vec<_> = calls
+        .iter()
+        .filter(|m| {
+            m.last().is_some_and(|last| {
+                last.content.contains("Working context budget has reached 85%")
+            })
+        })
+        .collect();
+    assert!(
+        summary_calls.is_empty(),
+        "the swap must not pay an inline summary call: {calls:?}"
+    );
+
+    // The post-compaction main turn carries the checkpoint envelope: the
+    // ground-truth receipt, the precomputed summary, and the verbatim tail.
+    let turn6 = calls
+        .iter()
+        .find(|m| {
+            m.get(1).is_some_and(|l| {
+                l.role == "user" && l.content.contains("[In-Flight Checkpoint #1]")
+            })
+        })
+        .expect("post-compaction turn");
+    let checkpoint = &turn6[1].content;
+    assert!(checkpoint.contains("Mutated files: src/lib.rs"), "{checkpoint}");
+    assert!(checkpoint.contains("<conversation-checkpoint>"), "{checkpoint}");
+    assert!(checkpoint.contains("PRECOMPUTED SUMMARY"), "{checkpoint}");
+    assert!(checkpoint.contains("<recent-context>"), "{checkpoint}");
+    // The verbatim tail is kept both inside the envelope and as live messages.
+    assert!(checkpoint.contains("ok5"), "{checkpoint}");
+    let tail_roles: Vec<&str> = turn6[2..].iter().map(|m| m.role.as_str()).collect();
+    assert!(
+        tail_roles.contains(&"tool") && tail_roles.contains(&"assistant"),
+        "verbatim tail messages survive the swap: {tail_roles:?}"
+    );
+
+    let events = logger.read_all();
+    let compactions: Vec<_> = events
+        .iter()
+        .filter(|e| e["type"] == "context_compaction")
+        .collect();
+    assert_eq!(compactions.len(), 1, "{events:?}");
+    assert_eq!(compactions[0]["precomputed"], serde_json::json!(true));
+    let _ = std::fs::remove_dir_all(state.root());
+}
+
+/// A failed precompute degrades to the clean fresh-compaction path: the
+/// inline checkpoint call runs, the plain checkpoint is installed, and the
+/// ground-truth receipt is preserved. Multi-thread runtime: the failing
+/// precompute task must actually run before the degrade path is observed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_precompute_degrades_to_fresh_compaction() {
+    let (state, _guard) = tmp_state();
+    let logger = logger_for(&state);
+    let mut engine = PrecomputeEngine::scripted(vec![
+        (
+            comp_metrics(
+                "",
+                vec![tc("e1", "edit_file", r#"{"path":"src/lib.rs"}"#)],
+                200,
+            ),
+            200,
+        ),
+        (comp_metrics("", vec![tc("t2", "bash", r#"{"cmd":"t2"}"#)], 13_100), 13_100),
+        (comp_metrics("", vec![tc("t3", "bash", r#"{"cmd":"t3"}"#)], 13_300), 13_300),
+        (comp_metrics("", vec![tc("t4", "bash", r#"{"cmd":"t4"}"#)], 13_500), 13_500),
+        (comp_metrics("", vec![tc("t5", "bash", r#"{"cmd":"t5"}"#)], 17_100), 17_100),
+        // The fresh inline compaction call succeeds.
+        (comp_metrics("FRESH CHECKPOINT", Vec::new(), 0), 0),
+        (comp_metrics("final answer", Vec::new(), 0), 0),
+    ]);
+    // The precompute call (spawned after turn 2 crosses into the lead
+    // window) fails: its dedicated response slot carries the error.
+    engine.precompute_error = true;
+    let executor = MockExecutor::new(vec![
+        "edited".into(),
+        "ok2".into(),
+        "ok3".into(),
+        "ok4".into(),
+        "ok5".into(),
+    ]);
+
+    let mut options = SessionOptions::with_state(state.clone());
+    options.max_context = 20_000;
+    options.compaction_precompute_lead_tokens = 4_000;
+
+    let res = run_session(
+        &engine,
+        &executor,
+        &logger,
+        "sys",
+        "task prompt",
+        &[tool_schema("edit_file"), tool_schema("bash")],
+        Some(&options),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.status, "completed");
+
+    let calls = engine.calls.lock().await;
+    let inline_summary = calls
+        .iter()
+        .find(|m| {
+            m.last().is_some_and(|last| {
+                last.content.contains("Working context budget has reached 85%")
+            })
+        })
+        .expect("the degraded path runs the fresh inline compaction call");
+    assert!(inline_summary.last().is_some());
+
+    let turn6 = calls
+        .iter()
+        .find(|m| {
+            m.get(1).is_some_and(|l| {
+                l.role == "user" && l.content.contains("[In-Flight Checkpoint #1]")
+            })
+        })
+        .expect("post-compaction turn");
+    let checkpoint = &turn6[1].content;
+    assert!(checkpoint.contains("Mutated files: src/lib.rs"), "{checkpoint}");
+    assert!(checkpoint.contains("FRESH CHECKPOINT"), "{checkpoint}");
+    assert!(turn6.len() == 2, "degraded path resets to the clean shape: {turn6:?}");
+
+    let events = logger.read_all();
+    let compactions: Vec<_> = events
+        .iter()
+        .filter(|e| e["type"] == "context_compaction")
+        .collect();
+    assert_eq!(compactions.len(), 1, "{events:?}");
+    assert_eq!(compactions[0]["precomputed"], serde_json::json!(false));
+    let _ = std::fs::remove_dir_all(state.root());
+}
+
+/// A session that ends while the background precompute is still in flight
+/// aborts it: the precompute engine call never completes. Multi-thread
+/// runtime: the parked precompute task must be polled (and parked) before
+/// the session's exit abort can be observed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_exit_aborts_inflight_precompute() {
+    let (state, _guard) = tmp_state();
+    let logger = logger_for(&state);
+    // The precompute call parks on a barrier that only the test releases —
+    // after `run_session` returns, proving the exit abort cancelled it.
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    struct ParkingEngine {
+        barrier: std::sync::Arc<tokio::sync::Barrier>,
+        precompute_started: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        precompute_done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// Counts main turns: turn 1 carries a tool call, turn 2 lands the
+        /// final answer so the session ends while the precompute is parked.
+        turns: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ChatEngine for ParkingEngine {
+        async fn chat(
+            &self,
+            messages: &[Message],
+            _tools: &[ToolSchema],
+            _stream: bool,
+            _effort: Option<&str>,
+        ) -> Result<Completion, EngineError> {
+            let is_precompute = messages
+                .last()
+                .is_some_and(|m| m.content.contains("Background checkpoint precompute"));
+            if is_precompute {
+                self.precompute_started
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                self.barrier.wait().await;
+                self.precompute_done
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(comp("", Vec::new()))
+            } else {
+                let n = self.turns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    Ok(comp_metrics(
+                        "",
+                        vec![tc("t1", "bash", r#"{"cmd":"t1"}"#)],
+                        13_100,
+                    ))
+                } else {
+                    Ok(comp("done", Vec::new()))
+                }
+            }
+        }
+
+        /// The session's tier gates read the engine-reported prompt tokens;
+        /// report the in-window count so the lead window opens on turn 1.
+        async fn count_tokens(&self, _messages: &[Message], _tools: &[ToolSchema]) -> Option<usize> {
+            Some(13_100)
+        }
+    }
+
+    let engine = ParkingEngine {
+        barrier: std::sync::Arc::clone(&barrier),
+        precompute_started: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        precompute_done: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        turns: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let executor = MockExecutor::new(vec!["ok1".into()]);
+
+    let mut options = SessionOptions::with_state(state.clone());
+    options.max_context = 20_000;
+    options.compaction_precompute_lead_tokens = 4_000;
+
+    let res = run_session(
+        &engine,
+        &executor,
+        &logger,
+        "sys",
+        "task",
+        &[tool_schema("bash")],
+        Some(&options),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.status, "completed");
+    assert!(
+        engine.precompute_started.load(std::sync::atomic::Ordering::SeqCst),
+        "the in-window turn must have spawned the precompute"
+    );
+    // The exit abort cancelled the parked precompute: releasing the barrier
+    // cannot resurrect it.
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(50), barrier.wait()).await;
+    assert!(!engine.precompute_done.load(std::sync::atomic::Ordering::SeqCst));
+    let _ = std::fs::remove_dir_all(state.root());
 }

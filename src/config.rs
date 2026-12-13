@@ -188,10 +188,12 @@ pub struct Config {
     /// Master switch for the code-property-graph retrieval cache. Env:
     /// `CASTOR_CPG_CACHE_ENABLED`.
     pub cpg_cache_enabled: bool,
-    /// Tokens ahead of the resume watermark precomputed for compaction. Env:
+    /// Tokens below the compaction watermark that trigger the background
+    /// pre-computed compaction summary. Env:
     /// `CASTOR_COMPACTION_PRECOMPUTE_LEAD_TOKENS`.
     pub compaction_precompute_lead_tokens: u32,
-    /// Share of the compaction budget spent on the retained session tail. Env:
+    /// Share (0.0–1.0) of the compaction watermark the retained verbatim
+    /// tail may occupy when a pre-computed summary is installed. Env:
     /// `CASTOR_COMPACTION_TAIL_SHARE`.
     pub compaction_tail_share: f32,
     /// Wall-clock ceiling (seconds) for one web-search provider call. Env:

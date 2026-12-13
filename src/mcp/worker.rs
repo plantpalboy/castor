@@ -802,6 +802,11 @@ pub async fn run_job_with_engine(
     // Finish-guard budget: how many straggler-aware nudges the session may
     // issue before a finish with live background jobs is allowed to land.
     options.bash_bg_finish_nudges = config.bash_bg_finish_nudges;
+    // Pre-computed compaction: lead tokens below the compaction watermark
+    // that trigger the background prefix summary, and the share of the
+    // watermark the retained verbatim tail may occupy.
+    options.compaction_precompute_lead_tokens = config.compaction_precompute_lead_tokens;
+    options.compaction_tail_share = config.compaction_tail_share;
     // 8. Run session loop. The system prompt is a stable KV prefix; the
     //    (variable) user message carries the CPG/PPR + DGI augmentation, so a
     //    resumed continuation reuses the same system prompt bytes and its
