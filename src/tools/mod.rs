@@ -109,9 +109,6 @@ impl CompositeExecutor {
         let root = crate::platform::to_host_path(workspace_root.into());
         let loaded = crate::config::load().ok();
         let state_dir = loaded.as_ref().map(|l| l.config.state_dir.clone());
-        let ast_gate_mode = loaded
-            .as_ref()
-            .map_or_default(|l| l.config.ast_gate_mode);
         let bash_timeout_ms = loaded
             .as_ref()
             .map_or(30_000, |l| l.config.bash_timeout_ms);
@@ -119,7 +116,16 @@ impl CompositeExecutor {
             .as_ref()
             .is_none_or(|l| l.config.bash_bg_promote_on_timeout);
         let policy = sandbox::SandboxPolicy::for_workspace(&root, state_dir.as_deref());
+        // The span-scoped syntax gate only exists with the `ast` feature; the
+        // builder method is cfg-gated in lockstep so slim builds compile.
+        #[cfg(feature = "ast")]
+        let ast_gate_mode = loaded
+            .as_ref()
+            .map_or_default(|l| l.config.ast_gate_mode);
+        #[cfg(feature = "ast")]
         let fs = FsExecutor::with_policy(policy).with_ast_gate_mode(ast_gate_mode);
+        #[cfg(not(feature = "ast"))]
+        let fs = FsExecutor::with_policy(policy);
         let searx_base =
             searxng_url.or_else(|| crate::tools::web::DEFAULT_SEARXNG.map(str::to_string));
         let mut web = WebClient::with_base_urls(searx_base, None);
@@ -167,6 +173,9 @@ impl CompositeExecutor {
     /// active task cwd when one is set (`with_cwd`), otherwise the workspace
     /// root. The AST tools resolve their `path` argument against this so they
     /// honor the same cwd contract as `read_file` / `search_code`.
+    /// `ast_search` / `ast_replace` — the only callers, so this helper is
+    /// cfg-gated with them to stay dead-code-free in slim builds.
+    #[cfg(feature = "ast")]
     fn resolution_root(&self) -> PathBuf {
         self.cwd.clone().unwrap_or_else(|| self.workspace_root.clone())
     }
