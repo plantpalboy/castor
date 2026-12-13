@@ -263,7 +263,11 @@ impl ExtensionBridge {
     /// `args_json` is a JSON object string of tool arguments. Returns the
     /// concatenated text content of the result, truncated to `RESULT_CAP_BYTES`
     /// with `TRUNCATION_MARKER` appended if it exceeds the cap.
-    pub async fn call(&self, full_name: &str, args_json: &str) -> Result<String, ExtError> {
+    /// Invoke one extension tool. Returns the raw result text and the
+    /// server's structured `isError` verdict: a server-reported failure is
+    /// surfaced as `is_error: true` so the runner flags the call without
+    /// ever inferring error status from the text shape.
+    pub async fn call(&self, full_name: &str, args_json: &str) -> Result<(String, bool), ExtError> {
         let (server, frozen) = self
             .servers
             .iter()
@@ -316,21 +320,12 @@ impl ExtensionBridge {
         }
 
         // MCP servers signal a failed tool execution via the structured
-        // `isError` flag, not by returning a protocol-level error. The runner
-        // and telemetry flag a turn as an error purely from the
-        // `"Error:"` prefix on `ToolOutcome.text` (see runner tool_result
-        // events), so surface a server-reported `isError` through that
-        // convention: prepend `"Error: "` when the text does not already
-        // carry it. `is_error: None` (absent) and `Some(false)` are treated
-        // as success and left untouched.
-        if result.is_error == Some(true) && !text.starts_with("Error:") {
-            let mut prefixed = String::with_capacity(text.len() + "Error: ".len());
-            prefixed.push_str("Error: ");
-            prefixed.push_str(&text);
-            return Ok(cap_result(&prefixed));
-        }
-
-        Ok(cap_result(&text))
+        // `isError` flag, not by returning a protocol-level error. The flag
+        // is returned verbatim so the runner marks the outcome failed
+        // without inferring anything from the text. `is_error: None`
+        // (absent) and `Some(false)` are success.
+        let is_error = result.is_error == Some(true);
+        Ok((cap_result(&text), is_error))
     }
 
     /// Gracefully shut down every child: cancel the service (closes the
@@ -695,18 +690,18 @@ for line in sys.stdin:
             .unwrap()
             .name
             .clone();
-        let out = bridge.call(&full, r#"{"text":"hi"}"#).await.unwrap();
+        let (out, is_error) = bridge.call(&full, r#"{"text":"hi"}"#).await.unwrap();
         assert_eq!(out, "echo:hi");
+        assert!(!is_error);
         bridge.shutdown_all().await;
         cleanup_mock_dirs();
     }
 
-    /// A server-reported `isError=true` with text that does NOT already carry
-    /// the `Error:` prefix must be surfaced with that prefix prepended, so the
-    /// runner/telemetry (which key off the `Error:` prefix) flag the turn as a
-    /// failed tool call rather than a successful one.
+    /// A server-reported `isError=true` surfaces verbatim as the result text
+    /// with `is_error: true`, so the runner flags the call as failed without
+    /// inferring anything from the text shape.
     #[tokio::test]
-    async fn call_is_error_true_prepend_error_prefix() {
+    async fn call_is_error_true_is_surfaced_verbatim() {
         let _guard = SUBPROCESS_TEST_LOCK.lock().await;
         let bridge = ExtensionBridge::spawn(&[mock_command()]).await.unwrap();
         let full = bridge
@@ -716,20 +711,19 @@ for line in sys.stdin:
             .unwrap()
             .name
             .clone();
-        let out = bridge.call(&full, "{}").await.unwrap();
-        assert!(
-            out.starts_with("Error: "),
-            "expected the isError result to be prefixed, got: {out:?}"
-        );
-        assert_eq!(out, "Error: boom: the extension blew up");
+        let (out, is_error) = bridge.call(&full, "{}").await.unwrap();
+        assert!(is_error, "server isError must surface as is_error");
+        assert_eq!(out, "boom: the extension blew up");
         bridge.shutdown_all().await;
         cleanup_mock_dirs();
     }
 
     /// A server-reported `isError=true` whose text ALREADY starts with
-    /// `Error:` must NOT be double-prefixed.
+    /// A server result whose text already starts with `Error:` is returned
+    /// verbatim: the structured `isError` flag carries the failure verdict,
+    /// so the text is never rewritten or double-prefixed.
     #[tokio::test]
-    async fn call_is_error_true_no_double_prefix() {
+    async fn call_is_error_true_text_returned_verbatim() {
         let _guard = SUBPROCESS_TEST_LOCK.lock().await;
         let bridge = ExtensionBridge::spawn(&[mock_command()]).await.unwrap();
         let full = bridge
@@ -739,11 +733,8 @@ for line in sys.stdin:
             .unwrap()
             .name
             .clone();
-        let out = bridge.call(&full, "{}").await.unwrap();
-        assert!(
-            out.starts_with("Error: ") && !out.starts_with("Error: Error:"),
-            "expected a single Error: prefix, got: {out:?}"
-        );
+        let (out, is_error) = bridge.call(&full, "{}").await.unwrap();
+        assert!(is_error);
         assert_eq!(out, "Error: already prefixed by the server");
         bridge.shutdown_all().await;
         cleanup_mock_dirs();
@@ -773,7 +764,7 @@ for line in sys.stdin:
             .unwrap()
             .name
             .clone();
-        let out = bridge.call(&full, "{}").await.unwrap();
+        let (out, _is_error) = bridge.call(&full, "{}").await.unwrap();
         assert!(
             out.len() > RESULT_CAP_BYTES,
             "expected a result at/over the cap, got {} bytes",
@@ -944,7 +935,7 @@ for line in sys.stdin:
             "duration_s": 0.5,
         })
         .to_string();
-        let render_result = bridge.call(&render.name, &render_args).await.unwrap();
+        let (render_result, _is_error) = bridge.call(&render.name, &render_args).await.unwrap();
 
         let rv: serde_json::Value =
             serde_json::from_str(&render_result).expect("render_scene result should be JSON");
@@ -987,7 +978,7 @@ for line in sys.stdin:
 
         // (2) Score the frames we just rendered.
         let score_args = serde_json::json!({"frame_dir": frame_dir}).to_string();
-        let result = bridge.call(&score.name, &score_args).await.unwrap();
+        let (result, _is_error) = bridge.call(&score.name, &score_args).await.unwrap();
 
         let v: serde_json::Value =
             serde_json::from_str(&result).expect("score_frames result should be JSON");
@@ -1134,9 +1125,9 @@ for line in sys.stdin:
             .unwrap()
             .name
             .clone();
-        let out = bridge.call(&full, "").await.unwrap();
+        let (out, _is_error) = bridge.call(&full, "").await.unwrap();
         assert_eq!(out, "echo:");
-        let out = bridge.call(&full, "   ").await.unwrap();
+        let (out, _is_error) = bridge.call(&full, "   ").await.unwrap();
         assert_eq!(out, "echo:");
         bridge.shutdown_all().await;
         cleanup_mock_dirs();

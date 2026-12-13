@@ -210,16 +210,16 @@ pub(crate) async fn chat_with_watchdog_bounded(
             )
             .await;
             return match retry_res {
-                Err(EngineError::ReasoningBudgetExceeded {
-                    tokens: retry_tokens,
-                    ..
-                }) => Ok(Completion {
+                Err(EngineError::ReasoningBudgetExceeded { tokens, .. }) => Ok(Completion {
                     content: String::new(),
                     reasoning_content: None,
                     tool_calls: Vec::new(),
                     finish_reason: Some("length".into()),
+                    // Only the engine-reported reasoning-token count is
+                    // recorded; timing fields stay unset rather than
+                    // fabricated as synthetic zeros.
                     metrics: Metrics {
-                        reasoning_tokens: Some(retry_tokens),
+                        reasoning_tokens: Some(tokens),
                         ..Default::default()
                     },
                 }),

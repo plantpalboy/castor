@@ -52,6 +52,28 @@ pub trait ToolExecutor: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct ToolOutcome {
     pub text: String,
+    /// The executor's own verdict that this execution failed. Error status
+    /// is never inferred from the text shape, so output that merely starts
+    /// with `"Error:"` is never misclassified.
+    pub is_error: bool,
+}
+
+impl ToolOutcome {
+    /// A successful outcome carrying `text`.
+    pub fn ok(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            is_error: false,
+        }
+    }
+
+    /// A failed outcome carrying `text`.
+    pub fn error(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            is_error: true,
+        }
+    }
 }
 
 /// An error from a tool execution.
@@ -176,9 +198,9 @@ pub struct SessionOptions {
     ///
     /// - **90% resume watermark** — a resumed session rolls to a fresh
     ///   `[system, user]` pair when the loaded history plus the new prompt
-    ///   would exceed 90% of this budget (checked once, at resume, in
-    ///   [`should_resume`], aligned with the in-flight ceiling; tokens
-    ///   approximated as `chars / 4`).
+    ///   would exceed 90% of this budget (checked once, at resume, against
+    ///   the 90%-aligned watermark; approximate when the engine serves no
+    ///   exact tokenizer count).
     /// - **90% in-flight ceiling** — while a session runs, [`run_session`]
     ///   checks the accumulated context (preferring engine-reported
     ///   `prompt_tokens` plus uncounted tail tokens) against 90% of this
@@ -212,7 +234,7 @@ pub struct SessionOptions {
     pub max_turn_reasoning_tokens: Option<u32>,
     /// Maximum bytes of a single tool output before it is spilled
     /// to disk (keeping only a head/tail preview in the conversation).
-    /// `None` means "use the default" ([`SPILL_THRESHOLD_BYTES`] = 8192).
+    /// `None` means "use the default" ([`SPILL_THRESHOLD_BYTES`] = 16384).
     pub tool_spill_bytes: Option<usize>,
     /// The dispatch-supplied verification command (from
     /// `CoworkerParams::test_command`). When set, the post-mutation
@@ -321,14 +343,4 @@ impl SessionOptions {
             .map(|s| s.root().to_path_buf())
             .or_else(|| self.workspace.clone())
     }
-}
-
-#[cfg(test)]
-pub(crate) fn should_resume(
-    history: &[Message],
-    new_user_prompt: &str,
-    options: Option<&SessionOptions>,
-) -> bool {
-    let max_context = options.map(|o| o.max_context).unwrap_or(0);
-    context::should_resume(history, new_user_prompt, max_context)
 }

@@ -65,12 +65,13 @@ pub fn read_session_ledger(session_dir: &Path) -> Option<String> {
 
 /// The SHA-256 of `bytes` as lowercase hex.
 fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     let digest = hasher.finalize();
     let mut out = String::with_capacity(64);
     for byte in digest {
-        out.push_str(&format!("{byte:02x}"));
+        let _ = write!(out, "{byte:02x}");
     }
     out
 }
@@ -99,7 +100,11 @@ fn verify_roundtrip(compressed: &[u8], plain: &[u8]) -> std::io::Result<()> {
         }
         hasher.update(&buf[..n]);
     }
-    let actual: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let actual: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     if actual != expected {
         return Err(std::io::Error::other(
             "compressed ledger failed SHA-256 round-trip verification",
@@ -209,7 +214,18 @@ pub fn archive_sessions(
             report.compressed += 1;
             continue;
         }
-        let zst_size = compress_session_ledger(&dir, compression_level)?;
+        let zst_size = match compress_session_ledger(&dir, compression_level) {
+            Ok(size) => size,
+            // One unreadable or failed ledger never aborts the pass: the
+            // failure is logged and the remaining sessions still archive.
+            Err(e) => {
+                tracing::warn!(
+                    session = %dir.display(),
+                    "ledger compression failed; session left with its plain ledger: {e}"
+                );
+                continue;
+            }
+        };
         report.compressed += 1;
         report.bytes_reclaimed += plain_size.saturating_sub(zst_size);
     }
@@ -251,7 +267,7 @@ impl EventLogger {
         }
     }
 
-    pub fn path(&self) -> &PathBuf {
+    pub fn path(&self) -> &Path {
         &self.path
     }
 
@@ -274,6 +290,10 @@ impl EventLogger {
         fs::write(&self.path, &plain)?;
         let restored = fs::read(&self.path)?;
         if sha256_hex(&restored) != sha256_hex(&plain) {
+            // A corrupt restore must never linger: the plain ledger is
+            // deleted before the error surfaces, leaving the intact archive
+            // as the only copy.
+            let _ = fs::remove_file(&self.path);
             return Err(std::io::Error::other(
                 "restored events.jsonl does not match the compressed ledger",
             ));

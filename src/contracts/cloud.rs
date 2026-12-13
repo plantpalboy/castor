@@ -133,10 +133,14 @@ engineer — the ONLY channel for repository work: the cloud peer never runs
 read_file, edit_file, write_file, search_web, grep, or shell commands against
 repo files, git, cargo, python, tests, or web research itself. The served
 description is feature-aware: with the `ast` feature it advertises structural
-AST search/replace (ast_search, ast_replace) on top of the lean 8-tool
-sandboxed surface (file I/O with native image & PDF inspection — read_file,
-write_file, edit_file, list_dir, search_code; Git & Python via the isolated
-shell, bash; and web research — web_search, web_fetch).
+AST search/replace (ast_search, ast_replace) on top of the sandboxed surface
+(file I/O with native image & PDF inspection — read_file, write_file,
+edit_file, list_dir, search_code; Git & Python via the isolated shell, bash;
+a persistent Python 3 REPL, execute, for multi-step scripting, data
+processing, and batch inspection; and web research — web_search, web_fetch).
+Results come back through the finish(summary) report: the full grounded
+summary — changes, verification results, and exact file:line references —
+is returned once, without duplication in prose.
 
 Parameters (CoworkerParams):
 - prompt (required): task, inquiry, or architectural instruction — must be a

@@ -8,8 +8,13 @@ use std::path::{Path, PathBuf};
 /// read can never be the trigger for a middle-deleting spill.
 pub const SPILL_THRESHOLD_BYTES: usize = 16_384;
 
+/// Spill one oversized tool output to disk and return the in-conversation
+/// pointer text. `spill_scope` namespaces the spill file (the session id):
+/// tool-call ids are only unique within a session, so two sessions replaying
+/// the same id never overwrite each other's spill file.
 pub fn spill_tool_output(
     output: &str,
+    spill_scope: &str,
     tool_call_id: &str,
     scratch_root: Option<&Path>,
     threshold: Option<usize>,
@@ -20,28 +25,28 @@ pub fn spill_tool_output(
         return (output.to_string(), None);
     }
 
-    let safe_id: String = tool_call_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(64)
-        .collect();
-    let safe_id = if safe_id.is_empty() {
-        "out".to_string()
-    } else {
-        safe_id
+    let sanitize = |raw: &str| -> String {
+        let safe: String = raw
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(64)
+            .collect();
+        if safe.is_empty() { "out".to_string() } else { safe }
     };
+    let safe_scope = sanitize(spill_scope);
+    let safe_id = sanitize(tool_call_id);
 
     let fallback_scratch = std::env::temp_dir().join("castor_scratch");
     let base = scratch_root.unwrap_or(&fallback_scratch);
     let scratch_dir = base.join(".scratch");
     let _ = fs::create_dir_all(&scratch_dir);
-    let file_path = scratch_dir.join(format!("tool_out_{safe_id}.txt"));
+    let file_path = scratch_dir.join(format!("tool_out_{safe_scope}_{safe_id}.txt"));
 
     match fs::write(&file_path, output) {
         Ok(()) => {
@@ -216,7 +221,7 @@ mod tests {
 
     #[test]
     fn tool_output_spill_below_threshold_returns_unchanged() {
-        let (out, spilled) = spill_tool_output("short", "id1", None, Some(100));
+        let (out, spilled) = spill_tool_output("short", "sess", "id1", None, Some(100));
         assert_eq!(out, "short");
         assert!(spilled.is_none());
     }
@@ -225,7 +230,7 @@ mod tests {
     fn tool_output_spill_above_threshold_spills_to_scratch() {
         let tmp = tempfile::tempdir().unwrap();
         let payload = "x".repeat(200);
-        let (out, spilled) = spill_tool_output(&payload, "call_123", Some(tmp.path()), Some(100));
+        let (out, spilled) = spill_tool_output(&payload, "sess", "call_123", Some(tmp.path()), Some(100));
         assert!(out.contains("[Tool output spilled to disk"));
         assert!(spilled.is_some());
         let (bytes, path) = spilled.unwrap();

@@ -28,7 +28,7 @@
 //! 8. Releases the slot (RAII `SlotGuard`) on every exit path.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::json;
 
@@ -440,8 +440,8 @@ pub async fn run_job(spec: &JobSpec) -> Result<String, String> {
         }
     }
 
-    let engine = match EngineClient::from_config(&effective_config) {
-        Ok(eng) => eng,
+    let engine: Arc<dyn ChatEngine> = match EngineClient::from_config(&effective_config) {
+        Ok(eng) => Arc::new(eng),
         Err(e) => {
             let err_msg = e.to_string();
             let _ = registry
@@ -458,7 +458,7 @@ pub async fn run_job_with_engine(
     spec: &JobSpec,
     state: &StateDir,
     config: &Config,
-    engine: &dyn ChatEngine,
+    engine: &Arc<dyn ChatEngine>,
 ) -> Result<String, String> {
     let registry = TaskRegistry::new(state);
     let max_slots = config.max_concurrent_tasks as usize;
@@ -1080,7 +1080,7 @@ mod tests {
 
         let config = default_test_config(&dir);
 
-        let res = run_job_with_engine(&spec, &state, &config, &engine)
+        let res = run_job_with_engine(&spec, &state, &config, &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>))
             .await
             .unwrap();
         assert_eq!(res, "Task successfully finished.");
@@ -1157,7 +1157,7 @@ mod tests {
 
         let config = default_test_config(&dir);
 
-        let err = run_job_with_engine(&spec, &state, &config, &engine)
+        let err = run_job_with_engine(&spec, &state, &config, &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>))
             .await
             .expect_err("a cancelled task must not execute");
         assert!(
@@ -1208,7 +1208,7 @@ mod tests {
 
         let config = default_test_config(&dir);
 
-        let res = run_job_with_engine(&spec, &state, &config, &engine)
+        let res = run_job_with_engine(&spec, &state, &config, &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>))
             .await
             .unwrap();
         assert_eq!(res, "Task successfully finished.");
@@ -1261,7 +1261,7 @@ mod tests {
 
         let config = default_test_config(&dir);
 
-        let res = run_job_with_engine(&spec, &state, &config, &engine)
+        let res = run_job_with_engine(&spec, &state, &config, &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>))
             .await
             .unwrap();
         assert_eq!(res, "done at xhigh");
@@ -1310,7 +1310,7 @@ mod tests {
         };
         let config = default_test_config(&dir);
 
-        run_job_with_engine(&spec, &state, &config, &engine).await.unwrap();
+        run_job_with_engine(&spec, &state, &config, &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>)).await.unwrap();
         let logger = EventLogger::new(&state, "sess_prov_once");
         let starts: Vec<_> = logger
             .read_all()
@@ -1335,7 +1335,7 @@ mod tests {
                 "ok",
             )])),
         };
-        run_job_with_engine(&spec, &state, &config, &engine).await.unwrap();
+        run_job_with_engine(&spec, &state, &config, &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>)).await.unwrap();
         let events = logger.read_all();
         let starts: Vec<_> = events
             .iter()
@@ -1799,7 +1799,7 @@ mod tests {
 
         let config = default_test_config(&dir);
 
-        let res = run_job_with_engine(&spec, &state, &config, &engine)
+        let res = run_job_with_engine(&spec, &state, &config, &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>))
             .await
             .unwrap();
         assert!(res.contains("Salvage summary: reasoning ceiling hit"));
@@ -1844,7 +1844,7 @@ mod tests {
             responses: tokio::sync::Mutex::new(VecDeque::new()),
         };
 
-        let err = run_job_with_engine(&spec, &state, &config, &engine)
+        let err = run_job_with_engine(&spec, &state, &config, &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>))
             .await
             .unwrap_err();
         assert!(
@@ -1922,7 +1922,7 @@ mod tests {
             )])),
         };
 
-        let err = run_job_with_engine(&spec, &state, &config, &engine)
+        let err = run_job_with_engine(&spec, &state, &config, &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>))
             .await
             .expect_err("a rejected dispatch must fail fast");
         assert!(
@@ -1992,7 +1992,7 @@ mod tests {
             responses: tokio::sync::Mutex::new(VecDeque::new()),
         };
 
-        let err = run_job_with_engine(&spec, &state, &config, &engine)
+        let err = run_job_with_engine(&spec, &state, &config, &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>))
             .await
             .unwrap_err();
         assert!(err.starts_with("DgiProbeError:"), "got: {err}");
@@ -2048,7 +2048,7 @@ mod tests {
             )])),
         };
 
-        let res = run_job_with_engine(&spec, &state, &config, &engine)
+        let res = run_job_with_engine(&spec, &state, &config, &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>))
             .await
             .expect("dgi_enabled=false must admit without probing");
         assert_eq!(res, "done without probing");
@@ -2299,7 +2299,7 @@ mod tests {
 
         let err = tokio::time::timeout(
             std::time::Duration::from_secs(120),
-            run_job_with_engine(&spec, &state, &config, &HangingEngine),
+            run_job_with_engine(&spec, &state, &config, &(Arc::new(HangingEngine) as Arc<dyn ChatEngine>)),
         )
         .await
         .expect("the worker deadline must fire well inside the test budget")

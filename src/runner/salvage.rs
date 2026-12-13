@@ -261,14 +261,13 @@ pub(crate) async fn run_reasoning_ceiling_salvage(
                     }
                     let outcome = match executor.execute(&tc.name, &tc.arguments).await {
                         Ok(o) => o,
-                        Err(e) => ToolOutcome {
-                            text: format!("Error: {e}"),
-                        },
+                        Err(e) => ToolOutcome::error(format!("Error: {e}")),
                     };
                     let scratch_root = options.and_then(|o| o.scratch_root());
                     let spill_threshold = options.and_then(|o| o.tool_spill_bytes);
                     let (tool_content, spilled) = spill_tool_output(
                         &outcome.text,
+                        session_id,
                         &tc.id,
                         scratch_root.as_deref(),
                         spill_threshold,
@@ -288,7 +287,7 @@ pub(crate) async fn run_reasoning_ceiling_salvage(
                         "turn": turns + 1,
                         "tool_call_id": tc.id,
                         "name": tc.name,
-                        "is_error": outcome.text.starts_with("Error:"),
+                        "is_error": outcome.is_error,
                         "output": tool_content,
                     }));
                     messages.push(Message {
@@ -313,8 +312,7 @@ pub(crate) async fn run_reasoning_ceiling_salvage(
                     // Single follow-up request to synthesize findings from the
                     // salvage tool outputs when no `finish(summary)` was emitted.
                     // Same KV-invariant bounded dispatch as the primary
-                    // salvage call: streaming, capped, effort-preserving
-                    //.
+                    // salvage call: streaming, capped, effort-preserving.
                     match bounded_salvage_call(
                         engine,
                         messages,
@@ -466,7 +464,7 @@ pub(crate) async fn run_degenerate_final_salvage(
     logger
         .append(serde_json::json!({
             "type": "salvage",
-            "turn": turns,
+            "turn": turns + 1,
             "content": salvage_text,
         }))
         .map_err(RunnerError::Io)?;
@@ -568,9 +566,7 @@ mod tests {
             name: &str,
             _args: &str,
         ) -> Result<ToolOutcome, crate::runner::ToolError> {
-            Ok(ToolOutcome {
-                text: format!("{name} ok"),
-            })
+            Ok(ToolOutcome::ok(format!("{name} ok")))
         }
     }
 

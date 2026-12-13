@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
+use std::sync::Arc;
 use castor::engine::{Completion, EngineError, Message, Metrics, ToolCall, ToolSchema};
 use castor::runner::events::EventLogger;
 use castor::runner::{
@@ -139,7 +140,7 @@ impl ToolExecutor for TimelineTrackingExecutor {
             end,
         });
 
-        Ok(ToolOutcome { text: outcome_text })
+        Ok(castor::runner::ToolOutcome::ok(outcome_text))
     }
 }
 
@@ -280,8 +281,9 @@ async fn adversarial_three_phase_concurrency_and_barrier_ordering() {
     let tools = dummy_tools();
 
     let _start_all = Instant::now();
+    let engine_arc = Arc::new(engine);
     let result = run_session(
-        &engine,
+        &(Arc::clone(&engine_arc) as Arc<dyn castor::runner::ChatEngine>),
         &executor,
         &logger,
         "System prompt",
@@ -382,8 +384,9 @@ async fn adversarial_prefix_cache_deterministic_index_sorting() {
     let options = SessionOptions::with_state(state);
     let tools = dummy_tools();
 
+    let engine_arc = Arc::new(engine);
     let result = run_session(
-        &engine,
+        &(Arc::clone(&engine_arc) as Arc<dyn castor::runner::ChatEngine>),
         &executor,
         &logger,
         "System prompt",
@@ -395,7 +398,7 @@ async fn adversarial_prefix_cache_deterministic_index_sorting() {
 
     assert!(result.is_ok());
 
-    let recorded = engine.recorded_calls().await;
+    let recorded = engine_arc.recorded_calls().await;
     assert!(recorded.len() >= 2, "Engine must be called for Turn 2");
 
     let turn2_messages = &recorded[1].messages;
@@ -441,8 +444,9 @@ async fn adversarial_no_announcement_regex_stalls() {
     let options = SessionOptions::with_state(state);
     let tools = dummy_tools();
 
+    let engine_arc = Arc::new(engine);
     let result = run_session(
-        &engine,
+        &(Arc::clone(&engine_arc) as Arc<dyn castor::runner::ChatEngine>),
         &executor,
         &logger,
         "System prompt",
@@ -454,7 +458,7 @@ async fn adversarial_no_announcement_regex_stalls() {
 
     assert!(result.is_ok());
 
-    let recorded = engine.recorded_calls().await;
+    let recorded = engine_arc.recorded_calls().await;
     for call in &recorded {
         for msg in &call.messages {
             if msg.role == "user" {
@@ -509,8 +513,9 @@ async fn adversarial_consolidated_turn_advisory_once_at_end_when_no_bash() {
     let options = SessionOptions::with_state(state);
     let tools = dummy_tools();
 
+    let engine_arc = Arc::new(engine);
     let result = run_session(
-        &engine,
+        &(Arc::clone(&engine_arc) as Arc<dyn castor::runner::ChatEngine>),
         &executor,
         &logger,
         "System prompt",
@@ -522,7 +527,7 @@ async fn adversarial_consolidated_turn_advisory_once_at_end_when_no_bash() {
 
     assert!(result.is_ok());
 
-    let recorded = engine.recorded_calls().await;
+    let recorded = engine_arc.recorded_calls().await;
     // Assert that the runner did NOT inject a standalone user turn with the legacy VERIFICATION_NUDGE:
     for call in &recorded {
         for msg in &call.messages {
@@ -562,9 +567,7 @@ async fn adversarial_phase2_partitioned_concurrent_and_same_file_serial_writes()
                 .lock()
                 .await
                 .push((format!("{name}:{path}"), start, end));
-            Ok(ToolOutcome {
-                text: format!("ok:{path}"),
-            })
+            Ok(ToolOutcome::ok(format!("ok:{path}")))
         }
     }
 
@@ -605,8 +608,9 @@ async fn adversarial_phase2_partitioned_concurrent_and_same_file_serial_writes()
     let options = SessionOptions::with_state(state);
     let tools = dummy_tools();
 
+    let engine_arc = Arc::new(engine);
     let res = run_session(
-        &engine,
+        &(Arc::clone(&engine_arc) as Arc<dyn castor::runner::ChatEngine>),
         &executor,
         &logger,
         "System",
@@ -641,7 +645,7 @@ async fn adversarial_phase2_partitioned_concurrent_and_same_file_serial_writes()
     );
 
     // Deterministic index-sorted result ordering preserved: c0, c1, c2.
-    let recorded = engine.recorded_calls().await;
+    let recorded = engine_arc.recorded_calls().await;
     let tool_msgs: Vec<&Message> = recorded[1]
         .messages
         .iter()

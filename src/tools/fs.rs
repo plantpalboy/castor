@@ -1906,7 +1906,7 @@ impl FsExecutor {
         })?;
 
         result
-            .map(|text| ToolOutcome { text })
+            .map(ToolOutcome::ok)
             .map_err(|e| ToolError::Execute {
                 name: name.to_string(),
                 message: e.to_string(),

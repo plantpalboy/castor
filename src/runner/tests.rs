@@ -1,4 +1,4 @@
-use super::context::{load_messages, prepare_persisted, write_persisted};
+use super::context::{load_messages, prepare_persisted, should_resume, write_persisted};
 use super::events::EventLogger;
 use super::messages::*;
 use super::skeleton::{SPILL_THRESHOLD_BYTES, build_workspace_skeleton, spill_tool_output};
@@ -7,6 +7,7 @@ use super::*;
 use crate::engine::{Completion, Metrics, ToolCall};
 use crate::state::StateDir;
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 /// One recorded engine call: the message history, the tool schemas, and
 /// the stream flag (the flag lets tests verify the salvage call runs
@@ -96,7 +97,7 @@ impl ToolExecutor for MockExecutor {
                 name: name.to_string(),
                 message: "no scripted result".into(),
             })?;
-        Ok(ToolOutcome { text })
+        Ok(ToolOutcome::ok(text))
     }
 }
 
@@ -155,6 +156,14 @@ type ScriptedCall = (std::time::Instant, Vec<Message>, Vec<ToolSchema>);
 struct ScriptedEngine {
     responses: tokio::sync::Mutex<VecDeque<Completion>>,
     calls: tokio::sync::Mutex<Vec<ScriptedCall>>,
+    /// The engine-reported prompt-token count `count_tokens` serves for the
+    /// current message list; `None` until the first scripted turn reports.
+    reported_tokens: tokio::sync::Mutex<Option<usize>>,
+    /// When set, `count_tokens` serves this value while NO message carries
+    /// the `[Observation masked` marker and `None` once one appears —
+    /// modeling an engine whose exact count is only served pre-mask (the
+    /// post-mask re-probe yields no count, so no estimate ever leaks in).
+    mask_aware_reported: Option<usize>,
 }
 
 /// Build a [`Completion`] with the given content / tool calls and a small
@@ -198,11 +207,40 @@ impl ChatEngine for ScriptedEngine {
             messages.to_vec(),
             tools.to_vec(),
         ));
-        self.responses
+        let completion = self
+            .responses
             .lock()
             .await
             .pop_front()
-            .ok_or_else(|| EngineError::Malformed("no scripted response".into()))
+            .ok_or_else(|| EngineError::Malformed("no scripted response".into()))?;
+        // The next turn's tier gates read this turn's scripted watermark —
+        // unless a mask-aware probe overrides it.
+        if self.mask_aware_reported.is_none() {
+            *self.reported_tokens.lock().await =
+                completion.metrics.prompt_tokens.map(|t| t as usize);
+        }
+        Ok(completion)
+    }
+
+    /// Exact prompt-token probe: the mask-aware answer when set (the
+    /// pre-mask value while the sentinel observation is unmasked, `None`
+    /// once it has been masked), otherwise the scripted watermark position
+    /// the tier gates read for the current message list.
+    async fn count_tokens(&self, messages: &[Message], _tools: &[ToolSchema]) -> Option<usize> {
+        if let Some(pre_mask) = self.mask_aware_reported {
+            // The pre-mask value is only meaningful once a scripted turn has
+            // reported it; before that the probe serves nothing (the session
+            // start must not trip the watermark on a hypothetical count).
+            let reported = self.reported_tokens.lock().await;
+            if reported.is_none() {
+                return None;
+            }
+            let masked = messages
+                .iter()
+                .any(|m| m.role == "tool" && m.content.starts_with("[Observation masked"));
+            return if masked { None } else { Some(pre_mask) };
+        }
+        *self.reported_tokens.lock().await
     }
 }
 
@@ -225,17 +263,18 @@ async fn happy_path_tool_then_final() {
     let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
-    let engine = RecordingEngine::new(
+    let engine = Arc::new(RecordingEngine::new(
         vec![
             comp("", vec![tc("c1", "bash", "{\"cmd\":\"ls\"}")]),
             comp("All done.", Vec::new()),
         ],
         recorder.clone(),
-    );
+    ));
+    let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
     let executor = MockExecutor::new(vec!["file1\nfile2".into()]);
 
     let res = run_session(
-        &engine,
+        &engine_handle,
         &executor,
         &logger,
         "sys",
@@ -285,19 +324,20 @@ async fn image_tool_outcome_attaches_visual_block() {
     let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
-    let engine = RecordingEngine::new(
+    let engine = Arc::new(RecordingEngine::new(
         vec![
             comp("", vec![tc("c1", "read_file", "{\"path\":\"img.png\"}")]),
             comp("I see a button in the screenshot.", Vec::new()),
         ],
         recorder.clone(),
-    );
+    ));
+    let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
     let executor = MockExecutor::new(vec![
             "[IMAGE_ATTACHMENT:data:image/png;base64,iVBORw0KGgo=:path:img.png]\nSuccessfully loaded image file 'img.png' (12 bytes) for visual inspection.".into(),
         ]);
 
     let res = run_session(
-        &engine,
+        &engine_handle,
         &executor,
         &logger,
         "sys",
@@ -329,18 +369,19 @@ async fn multi_turn_continuation() {
     let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
-    let engine = RecordingEngine::new(
+    let engine = Arc::new(RecordingEngine::new(
         vec![
             comp("", vec![tc("c1", "read", "{\"path\":\"a\"}")]),
             comp("", vec![tc("c2", "read", "{\"path\":\"b\"}")]),
             comp("Done.", Vec::new()),
         ],
         recorder.clone(),
-    );
+    ));
+    let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
     let executor = MockExecutor::new(vec!["content-a".into(), "content-b".into()]);
 
     let res = run_session(
-        &engine,
+        &engine_handle,
         &executor,
         &logger,
         "sys",
@@ -368,7 +409,7 @@ async fn multi_turn_natural_completion_without_turn_budget() {
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
     // The model keeps calling tools and then produces its final answer naturally.
-    let engine = RecordingEngine::new(
+    let engine = Arc::new(RecordingEngine::new(
         vec![
             comp("", vec![tc("c1", "bash", "1")]),
             comp("", vec![tc("c2", "bash", "2")]),
@@ -376,11 +417,12 @@ async fn multi_turn_natural_completion_without_turn_budget() {
             comp("Final answer after multiple steps.", Vec::new()),
         ],
         recorder.clone(),
-    );
+    ));
+    let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
     let executor = MockExecutor::new(vec!["r1".into(), "r2".into(), "r3".into()]);
 
     let res = run_session(
-        &engine,
+        &engine_handle,
         &executor,
         &logger,
         "sys",
@@ -402,18 +444,19 @@ async fn degenerate_final_triggers_salvage_retry() {
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
     // Tool call, then an empty final, then a salvage response.
-    let engine = RecordingEngine::new(
+    let engine = Arc::new(RecordingEngine::new(
         vec![
             comp("", vec![tc("c1", "bash", r#"{"cmd":"x"}"#)]),
             comp("   ", Vec::new()),
             comp("Salvaged summary.", Vec::new()),
         ],
         recorder.clone(),
-    );
+    ));
+    let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
     let executor = MockExecutor::new(vec!["ok".into()]);
 
     let res = run_session(
-        &engine,
+        &engine_handle,
         &executor,
         &logger,
         "sys",
@@ -452,11 +495,12 @@ async fn repeated_identical_tool_call_trips_loop_detection() {
         responses.push(comp("", vec![tc(&format!("c{i}"), "bash", "same")]));
         outputs.push("r".into());
     }
-    let engine = RecordingEngine::new(responses, recorder.clone());
+    let engine = Arc::new(RecordingEngine::new(responses, recorder.clone()));
+    let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
     let executor = MockExecutor::new(outputs);
 
     let err = run_session(
-        &engine,
+        &engine_handle,
         &executor,
         &logger,
         "sys",
@@ -491,13 +535,14 @@ async fn tool_error_becomes_a_message_and_loop_continues() {
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
     // A tool that errors, then a final.
-    let engine = RecordingEngine::new(
+    let engine = Arc::new(RecordingEngine::new(
         vec![
             comp("", vec![tc("c1", "bash", "boom")]),
             comp("Recovered.", Vec::new()),
         ],
         recorder.clone(),
-    );
+    ));
+    let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
     // The executor returns an error for the first call.
     // We need the executor to return an error. Use a custom one.
     struct ErrExecutor {
@@ -521,7 +566,7 @@ async fn tool_error_becomes_a_message_and_loop_continues() {
     };
 
     let res = run_session(
-        &engine,
+        &engine_handle,
         &err_exec,
         &logger,
         "sys",
@@ -554,7 +599,7 @@ async fn tool_schemas_are_sent_last() {
     let executor = MockExecutor::new(Vec::new());
 
     let tools = vec![tool_schema("bash"), tool_schema("read")];
-    let res = run_session(&engine, &executor, &logger, "sys", "work", &tools, None)
+    let res = run_session(&(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>), &executor, &logger, "sys", "work", &tools, None)
         .await
         .unwrap();
 
@@ -599,17 +644,18 @@ async fn reasoning_ceiling_on_last_turn_is_not_reclassified_as_cooperative() {
     // after the turn), then the salvage call. Without the honest-status
     // guard, the trailing "landed on the last turn" branch would mask
     // `reasoning_budget_exhausted` as `completed_budget_exhausted`.
-    let engine = RecordingEngine::new(
+    let engine = Arc::new(RecordingEngine::new(
         vec![
             comp_finish("died on the last allowed turn", "length"),
             comp_finish("gap: did not finish", "stop"),
         ],
         recorder.clone(),
-    );
+    ));
+    let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
     let executor = MockExecutor::new(Vec::new());
 
     let res = run_session(
-        &engine,
+        &engine_handle,
         &executor,
         &logger,
         "SYS",
@@ -639,7 +685,6 @@ struct FailAtEngine {
     fail_at: usize,
     calls: tokio::sync::Mutex<usize>,
 }
-
 #[async_trait]
 impl ChatEngine for FailAtEngine {
     async fn chat(
@@ -670,7 +715,7 @@ async fn reasoning_ceiling_salvage_preserves_history_and_writes_report() {
     // Two tool turns (building history), then the model hits its reasoning
     // ceiling on a non-tool turn (finish_reason "length"), then the salvage
     // call returns a plain-text report.
-    let engine = RecordingEngine::new(
+    let engine = Arc::new(RecordingEngine::new(
         vec![
             comp("", vec![tc("c1", "bash", r#"{"cmd":"a"}"#)]),
             comp("", vec![tc("c2", "read", r#"{"path":"b"}"#)]),
@@ -681,11 +726,12 @@ async fn reasoning_ceiling_salvage_preserves_history_and_writes_report() {
             ),
         ],
         recorder.clone(),
-    );
+    ));
+    let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
     let executor = MockExecutor::new(vec!["RESULT-A".into(), "RESULT-B".into()]);
 
     let res = run_session(
-        &engine,
+        &engine_handle,
         &executor,
         &logger,
         "SYS",
@@ -783,7 +829,7 @@ async fn reasoning_ceiling_salvage_executes_tool_call_and_synthesizes() {
     let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
-    let engine = RecordingEngine::new(
+    let engine = Arc::new(RecordingEngine::new(
         vec![
             comp("", vec![tc("c1", "bash", r#"{"command":"cargo test"}"#)]),
             comp_finish("thinking... reached ceiling", "length"),
@@ -794,14 +840,15 @@ async fn reasoning_ceiling_salvage_executes_tool_call_and_synthesizes() {
             ),
         ],
         recorder.clone(),
-    );
+    ));
+    let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
     let executor = MockExecutor::new(vec![
         "CARGO_TEST_OUTPUT".into(),
         "SCRATCHPAD_LOG_CONTENT: 100% pass".into(),
     ]);
 
     let res = run_session(
-        &engine,
+        &engine_handle,
         &executor,
         &logger,
         "SYS",
@@ -852,18 +899,19 @@ async fn reasoning_ceiling_salvage_empty_does_not_crash_or_mask() {
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
     // Tool turn, then ceiling, then a salvage that returns whitespace.
-    let engine = RecordingEngine::new(
+    let engine = Arc::new(RecordingEngine::new(
         vec![
             comp("", vec![tc("c1", "bash", "a")]),
             comp_finish("died mid-thought", "length"),
             comp("   ", Vec::new()),
         ],
         recorder.clone(),
-    );
+    ));
+    let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
     let executor = MockExecutor::new(vec!["ok".into()]);
 
     let res = run_session(
-        &engine,
+        &engine_handle,
         &executor,
         &logger,
         "SYS",
@@ -905,19 +953,20 @@ async fn reasoning_ceiling_salvage_error_is_logged_not_propagated() {
     let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     // Tool turn (call 0), ceiling turn (call 1), salvage errors (call 2).
-    let engine = FailAtEngine {
+    let engine = Arc::new(FailAtEngine {
         responses: tokio::sync::Mutex::new(VecDeque::from(vec![
             comp("", vec![tc("c1", "bash", "a")]),
             comp_finish("hit the ceiling", "length"),
         ])),
         fail_at: 2,
         calls: tokio::sync::Mutex::new(0),
-    };
+    });
+    let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
     let executor = MockExecutor::new(vec!["ok".into()]);
 
     // Must return Ok (not Err): a failed salvage is logged, not propagated.
     let res = run_session(
-        &engine,
+        &engine_handle,
         &executor,
         &logger,
         "SYS",
@@ -954,7 +1003,7 @@ async fn alternating_command_cycle_trips_loop_detector() {
     let cmd2 = r#"{"command":"git diff"}"#;
     // Alternating cycle: (cmd1, cmd2) repeated 3 times = 6 actions total (trips advisory),
     // then 7th action trips LoopDetected.
-    let engine = RecordingEngine::new(
+    let engine = Arc::new(RecordingEngine::new(
         vec![
             comp("", vec![tc("c1", "bash", cmd1)]),
             comp("", vec![tc("c2", "bash", cmd2)]),
@@ -965,7 +1014,8 @@ async fn alternating_command_cycle_trips_loop_detector() {
             comp("", vec![tc("c7", "bash", cmd1)]),
         ],
         recorder.clone(),
-    );
+    ));
+    let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
     let executor = MockExecutor::new(vec![
         "s1".into(),
         "d1".into(),
@@ -977,7 +1027,7 @@ async fn alternating_command_cycle_trips_loop_detector() {
     ]);
 
     let err = run_session(
-        &engine,
+        &engine_handle,
         &executor,
         &logger,
         "sys",
@@ -1021,7 +1071,7 @@ async fn interleaved_repeated_command_spin_loops_cleanly() {
     let read_b = r#"{"path":"src/b.rs"}"#;
     // Interleaved: spin, read, spin, read, spin, read, spin (4th spin →
     // advisory), read, spin (5th), spin (6th → clean loop break).
-    let engine = RecordingEngine::new(
+    let engine = Arc::new(RecordingEngine::new(
         vec![
             comp("", vec![tc("c1", "bash", spin)]),
             comp("", vec![tc("c2", "read_file", read_a)]),
@@ -1035,7 +1085,8 @@ async fn interleaved_repeated_command_spin_loops_cleanly() {
             comp("", vec![tc("c10", "bash", spin)]),
         ],
         recorder.clone(),
-    );
+    ));
+    let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
     let executor = MockExecutor::new(vec![
         "s1".into(),
         "a".into(),
@@ -1050,7 +1101,7 @@ async fn interleaved_repeated_command_spin_loops_cleanly() {
     ]);
 
     let err = run_session(
-        &engine,
+        &engine_handle,
         &executor,
         &logger,
         "sys",
@@ -1096,11 +1147,12 @@ async fn long_compiler_or_test_sequence_never_trips_false_impasse() {
     }
     responses.push(comp("Document built successfully.", Vec::new()));
 
-    let engine = RecordingEngine::new(responses, recorder.clone());
+    let engine = Arc::new(RecordingEngine::new(responses, recorder.clone()));
+    let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
     let executor = MockExecutor::new(outputs);
 
     let res = run_session(
-        &engine,
+        &engine_handle,
         &executor,
         &logger,
         "sys",
@@ -1131,11 +1183,12 @@ async fn identical_scratch_command_still_trips_loop_detector() {
         responses.push(comp("", vec![tc(&format!("c{i}"), "bash", scratch_cmd)]));
         outputs.push(format!("python output {}", i + 1));
     }
-    let engine = RecordingEngine::new(responses, recorder.clone());
+    let engine = Arc::new(RecordingEngine::new(responses, recorder.clone()));
+    let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
     let executor = MockExecutor::new(outputs);
 
     let err = run_session(
-        &engine,
+        &engine_handle,
         &executor,
         &logger,
         "sys",
@@ -1172,7 +1225,7 @@ async fn identical_scratch_command_still_trips_loop_detector() {
 #[test]
 fn tool_output_spill_below_threshold_returns_unchanged() {
     let small = "a".repeat(100);
-    let (output, spilled) = spill_tool_output(&small, "c1", None, None);
+    let (output, spilled) = spill_tool_output(&small, "sess", "c1", None, None);
     assert_eq!(output, small);
     assert!(spilled.is_none());
 }
@@ -1181,7 +1234,7 @@ fn tool_output_spill_below_threshold_returns_unchanged() {
 fn tool_output_spill_above_threshold_spills_to_scratch() {
     let (state, _guard) = tmp_state();
     let large = "x".repeat(SPILL_THRESHOLD_BYTES + 5000);
-    let (pointer, spilled) = spill_tool_output(&large, "call_99", Some(state.root()), None);
+    let (pointer, spilled) = spill_tool_output(&large, "sess", "call_99", Some(state.root()), None);
     assert!(spilled.is_some());
     let (bytes, path) = spilled.unwrap();
     assert_eq!(bytes, large.len());
@@ -1285,7 +1338,7 @@ fn spill_tool_output_respects_custom_threshold() {
     assert!(payload.len() > custom && payload.len() < SPILL_THRESHOLD_BYTES);
 
     let (pointer, spilled) =
-        spill_tool_output(&payload, "custom_1", Some(state.root()), Some(custom));
+        spill_tool_output(&payload, "sess", "custom_1", Some(state.root()), Some(custom));
     assert!(
         spilled.is_some(),
         "a custom threshold below the payload length must trigger a spill"
@@ -1299,6 +1352,7 @@ fn spill_tool_output_respects_custom_threshold() {
     // Same payload, but a threshold above its length must NOT spill.
     let (output, spilled2) = spill_tool_output(
         &payload,
+        "sess",
         "custom_2",
         Some(state.root()),
         Some(payload.len()),
@@ -1391,7 +1445,7 @@ fn watermark_within_budget_resumes() {
     let mut opts = SessionOptions::with_state(state);
     opts.max_context = 1000;
     assert!(
-        should_resume(&history, &"b".repeat(100), Some(&opts)),
+        should_resume(&history, &"b".repeat(100), opts.max_context),
         "history within the 90% watermark must resume"
     );
 }
@@ -1405,7 +1459,7 @@ fn watermark_over_budget_rolls_over() {
     let mut opts = SessionOptions::with_state(state);
     opts.max_context = 100;
     assert!(
-        !should_resume(&history, &"b".repeat(100), Some(&opts)),
+        !should_resume(&history, &"b".repeat(100), opts.max_context),
         "history over the 90% watermark must roll over"
     );
 }
@@ -1418,7 +1472,7 @@ fn watermark_disabled_when_max_context_zero() {
     let opts = SessionOptions::with_state(state);
     assert_eq!(opts.max_context, 0, "default must be disabled (0)");
     assert!(
-        should_resume(&history, "prompt", Some(&opts)),
+        should_resume(&history, "prompt", opts.max_context),
         "zero max_context disables the watermark → always resume"
     );
 }
@@ -1428,7 +1482,7 @@ fn watermark_disabled_when_no_options() {
     // No options → no budget known → the watermark is disabled.
     let history = vec![msg("user", "a".repeat(1_000_000))];
     assert!(
-        should_resume(&history, "prompt", None),
+        should_resume(&history, "prompt", 0),
         "absent options disable the watermark → always resume"
     );
 }
@@ -1450,7 +1504,7 @@ async fn second_dispatch_resumes_prior_history() {
     let executor1 = MockExecutor::new(vec!["file1".into()]);
     let opts1 = SessionOptions::with_state(state.clone()); // max_context = 0 → resume
     let res1 = run_session(
-        &engine1,
+        &(Arc::new(engine1) as Arc<dyn crate::runner::ChatEngine>),
         &executor1,
         &logger1,
         "SYS",
@@ -1473,7 +1527,7 @@ async fn second_dispatch_resumes_prior_history() {
     let executor2 = MockExecutor::new(Vec::new());
     let opts2 = SessionOptions::with_state(state.clone());
     let res2 = run_session(
-        &engine2,
+        &(Arc::new(engine2) as Arc<dyn crate::runner::ChatEngine>),
         &executor2,
         &logger2,
         "SYS",
@@ -1528,7 +1582,7 @@ async fn second_dispatch_rolls_over_when_over_watermark() {
     let executor1 = MockExecutor::new(vec![big_out]);
     let opts1 = SessionOptions::with_state(state.clone());
     let _ = run_session(
-        &engine1,
+        &(Arc::new(engine1) as Arc<dyn crate::runner::ChatEngine>),
         &executor1,
         &logger1,
         "SYS",
@@ -1554,7 +1608,7 @@ async fn second_dispatch_rolls_over_when_over_watermark() {
     opts2.max_context = 1_000; // 90% = 900 tokens; prior history ~1,450 corrected tokens
 
     let res2 = run_session(
-        &engine2,
+        &(Arc::new(engine2) as Arc<dyn crate::runner::ChatEngine>),
         &executor2,
         &logger2,
         "SYS",
@@ -1994,10 +2048,13 @@ async fn in_flight_context_ceiling_disables_tools_and_lands_final() {
     // before the first turn.
     let big_prompt = "x".repeat(3_700);
 
-    let engine = ScriptedEngine {
+    let engine = Arc::new(ScriptedEngine {
         responses: tokio::sync::Mutex::new(vec![comp_metrics("Done.", Vec::new(), 950)].into()),
         calls: tokio::sync::Mutex::new(Vec::new()),
-    };
+        reported_tokens: tokio::sync::Mutex::new(None),
+        mask_aware_reported: None,
+    });
+    let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
     let executor = MockExecutor::new(Vec::new());
 
     let mut options = SessionOptions::with_state(state);
@@ -2005,7 +2062,7 @@ async fn in_flight_context_ceiling_disables_tools_and_lands_final() {
     options.compaction_precompute_lead_tokens = 0;
 
     let res = run_session(
-        &engine,
+        &engine_handle,
         &executor,
         &logger,
         "sys",
@@ -2060,7 +2117,7 @@ async fn in_flight_context_ceiling_uses_engine_prompt_tokens() {
 
     // Text is tiny (~10 chars), well below chars/4 ceiling, but Turn 1
     // engine metrics report 910 prompt tokens >= 900 (90% of 1000).
-    let engine = ScriptedEngine {
+    let engine = Arc::new(ScriptedEngine {
         responses: tokio::sync::Mutex::new(
             vec![
                 comp_metrics("", vec![tc("c1", "bash", r#"{"cmd":"ls"}"#)], 910),
@@ -2069,7 +2126,10 @@ async fn in_flight_context_ceiling_uses_engine_prompt_tokens() {
             .into(),
         ),
         calls: tokio::sync::Mutex::new(Vec::new()),
-    };
+        reported_tokens: tokio::sync::Mutex::new(None),
+        mask_aware_reported: None,
+    });
+    let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
     let executor = MockExecutor::new(vec!["ok".into()]);
 
     let mut options = SessionOptions::with_state(state);
@@ -2077,7 +2137,7 @@ async fn in_flight_context_ceiling_uses_engine_prompt_tokens() {
     options.compaction_precompute_lead_tokens = 0;
 
     let res = run_session(
-        &engine,
+        &engine_handle,
         &executor,
         &logger,
         "sys",
@@ -2119,7 +2179,7 @@ async fn in_flight_context_ceiling_blocks_slipped_tool_calls() {
     let big_prompt = "x".repeat(3_700);
     // Simulate a non-compliant engine that returns a tool call even when
     // tools=[] was sent.
-    let engine = ScriptedEngine {
+    let engine = Arc::new(ScriptedEngine {
         responses: tokio::sync::Mutex::new(
             vec![comp_metrics(
                 "Partial synthesis.",
@@ -2129,7 +2189,10 @@ async fn in_flight_context_ceiling_blocks_slipped_tool_calls() {
             .into(),
         ),
         calls: tokio::sync::Mutex::new(Vec::new()),
-    };
+        reported_tokens: tokio::sync::Mutex::new(None),
+        mask_aware_reported: None,
+    });
+    let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
     let executor = MockExecutor::new(vec!["should-not-run".into()]);
 
     let mut options = SessionOptions::with_state(state);
@@ -2137,7 +2200,7 @@ async fn in_flight_context_ceiling_blocks_slipped_tool_calls() {
     options.compaction_precompute_lead_tokens = 0;
 
     let res = run_session(
-        &engine,
+        &engine_handle,
         &executor,
         &logger,
         "sys",
@@ -2167,7 +2230,7 @@ async fn in_flight_context_ceiling_preserves_effort_and_falls_back_on_length() {
         let state_root = state.root().to_path_buf();
         let logger = logger_for(&state);
 
-        let engine = EffortRecordingEngine {
+        let engine = Arc::new(EffortRecordingEngine {
             responses: tokio::sync::Mutex::new(
                 vec![
                     comp_metrics("", vec![tc("c1", "bash", r#"{"cmd":"ls"}"#)], 910),
@@ -2177,7 +2240,8 @@ async fn in_flight_context_ceiling_preserves_effort_and_falls_back_on_length() {
             ),
             efforts: tokio::sync::Mutex::new(Vec::new()),
             messages: tokio::sync::Mutex::new(Vec::new()),
-        };
+        });
+        let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
         let executor = MockExecutor::new(vec!["ok".into()]);
 
         let mut options = SessionOptions::with_state(state);
@@ -2186,7 +2250,7 @@ async fn in_flight_context_ceiling_preserves_effort_and_falls_back_on_length() {
         options.reasoning_effort = configured.map(str::to_string);
 
         let res = run_session(
-            &engine,
+            &engine_handle,
             &executor,
             &logger,
             "sys",
@@ -2236,7 +2300,7 @@ async fn in_flight_context_ceiling_preserves_effort_and_falls_back_on_length() {
             ..Metrics::default()
         },
     };
-    let engine = EffortRecordingEngine {
+    let engine = Arc::new(EffortRecordingEngine {
         responses: tokio::sync::Mutex::new(
             vec![
                 exhausted,
@@ -2246,7 +2310,8 @@ async fn in_flight_context_ceiling_preserves_effort_and_falls_back_on_length() {
         ),
         efforts: tokio::sync::Mutex::new(Vec::new()),
         messages: tokio::sync::Mutex::new(Vec::new()),
-    };
+    });
+    let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
     let executor = MockExecutor::new(Vec::new());
 
     let mut options = SessionOptions::with_state(state);
@@ -2255,7 +2320,7 @@ async fn in_flight_context_ceiling_preserves_effort_and_falls_back_on_length() {
     options.reasoning_effort = Some("xhigh".into());
 
     let res = run_session(
-        &engine,
+        &engine_handle,
         &executor,
         &logger,
         "sys",
@@ -2307,11 +2372,12 @@ async fn in_flight_context_ceiling_reasoning_exhausted_not_completed() {
             ..Metrics::default()
         },
     };
-    let engine = EffortRecordingEngine {
+    let engine = Arc::new(EffortRecordingEngine {
         responses: tokio::sync::Mutex::new(vec![exhausted.clone(), exhausted.clone()].into()),
         efforts: tokio::sync::Mutex::new(Vec::new()),
         messages: tokio::sync::Mutex::new(Vec::new()),
-    };
+    });
+    let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
     let executor = MockExecutor::new(Vec::new());
 
     let mut options = SessionOptions::with_state(state);
@@ -2320,7 +2386,7 @@ async fn in_flight_context_ceiling_reasoning_exhausted_not_completed() {
     options.reasoning_effort = Some("xhigh".into());
 
     let res = run_session(
-        &engine,
+        &engine_handle,
         &executor,
         &logger,
         "sys",
@@ -2356,18 +2422,19 @@ async fn in_flight_context_ceiling_reasoning_exhausted_not_completed() {
     let (state_low, _guard) = tmp_state();
     let state_low_root = state_low.root().to_path_buf();
     let logger_low = logger_for(&state_low);
-    let engine_low = EffortRecordingEngine {
+    let engine_low = Arc::new(EffortRecordingEngine {
         responses: tokio::sync::Mutex::new(vec![exhausted].into()),
         efforts: tokio::sync::Mutex::new(Vec::new()),
         messages: tokio::sync::Mutex::new(Vec::new()),
-    };
+    });
+    let engine_low_handle: Arc<dyn crate::runner::ChatEngine> = engine_low.clone();
     let mut options_low = SessionOptions::with_state(state_low);
     options_low.max_context = 1_000;
     options_low.compaction_precompute_lead_tokens = 0;
     options_low.reasoning_effort = Some("low".into());
 
     let res_low = run_session(
-        &engine_low,
+        &engine_low_handle,
         &MockExecutor::new(Vec::new()),
         &logger_low,
         "sys",
@@ -2401,7 +2468,7 @@ async fn tier1_observation_masking_at_85_percent_keeps_running_without_ceiling()
     // and Turn 6 lands the completion cleanly. (Pre-fix, the 60% watermark
     // would have fired this mask at prompt ~1,250 — a premature 155K KV-cache
     // nuke on real 262K contexts; post-fix it fires only at >= 1,700.)
-    let engine = ScriptedEngine {
+    let engine = Arc::new(ScriptedEngine {
         responses: tokio::sync::Mutex::new(
             vec![
                 comp_metrics(
@@ -2418,7 +2485,13 @@ async fn tier1_observation_masking_at_85_percent_keeps_running_without_ceiling()
             .into(),
         ),
         calls: tokio::sync::Mutex::new(Vec::new()),
-    };
+        reported_tokens: tokio::sync::Mutex::new(None),
+        // The tier gate trips on the exact engine-reported 1_900; once the
+        // Turn-1 observation is masked the engine serves no count, so the
+        // session never re-trips the watermark on an estimated value.
+        mask_aware_reported: Some(1_900),
+    });
+    let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
     let large_read = format!("src/a.rs (total: 300 lines)\n{}", "x".repeat(4_300));
     let executor = MockExecutor::new(vec![
         large_read,
@@ -2433,7 +2506,7 @@ async fn tier1_observation_masking_at_85_percent_keeps_running_without_ceiling()
     options.compaction_precompute_lead_tokens = 0;
 
     let res = run_session(
-        &engine,
+        &engine_handle,
         &executor,
         &logger,
         "sys",
@@ -2465,9 +2538,16 @@ async fn tier1_observation_masking_at_85_percent_keeps_running_without_ceiling()
     );
 
     let events = logger.read_all();
-    assert!(
-        events.iter().any(|e| e["type"] == "observation_mask"),
-        "expected observation_mask event: {events:?}"
+    // The mask event carries the exact engine-reported pre-mask footprint —
+    // the scripted 1_900 prompt tokens from Turn 5, never an estimated count.
+    let mask_event = events
+        .iter()
+        .find(|e| e["type"] == "observation_mask")
+        .expect("expected observation_mask event");
+    assert_eq!(
+        mask_event["pre_mask_tokens"],
+        serde_json::json!(1_900),
+        "the mask event must carry the exact engine-reported pre-mask tokens: {events:?}"
     );
     assert!(
         !events.iter().any(|e| e["type"] == "context_compaction"),
@@ -2496,7 +2576,7 @@ async fn tier1_observation_mask_does_not_fire_between_65_and_80_percent() {
     // observation is sized small (1,050 bytes, ~350 tokens) so the total
     // footprint (last prompt + unaccounted tail) never reaches the mask
     // watermark. The pre-fix 60% (1_200) watermark would have fired mid-ramp.
-    let engine = ScriptedEngine {
+    let engine = Arc::new(ScriptedEngine {
         responses: tokio::sync::Mutex::new(
             vec![
                 comp_metrics(
@@ -2512,7 +2592,10 @@ async fn tier1_observation_mask_does_not_fire_between_65_and_80_percent() {
             .into(),
         ),
         calls: tokio::sync::Mutex::new(Vec::new()),
-    };
+        reported_tokens: tokio::sync::Mutex::new(None),
+        mask_aware_reported: None,
+    });
+    let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
     let large_read = format!("src/a.rs (total: 100 lines)\n{}", "x".repeat(1_050));
     let executor = MockExecutor::new(vec![large_read, "ok2".into(), "ok3".into(), "ok4".into()]);
 
@@ -2521,7 +2604,7 @@ async fn tier1_observation_mask_does_not_fire_between_65_and_80_percent() {
     options.compaction_precompute_lead_tokens = 0;
 
     let res = run_session(
-        &engine,
+        &engine_handle,
         &executor,
         &logger,
         "sys",
@@ -2574,7 +2657,7 @@ async fn tier2_in_flight_compaction_at_85_percent_runs_up_to_twice_and_continues
     //   Compaction #2 call + Turn 11 finishes.
     // Cycle 3 (Turns 11..15): if it hits 850+ again after 2 compactions,
     //   compaction_count == 2 caps Tier 2, and 90% ceiling handles 900+.
-    let engine = ScriptedEngine {
+    let engine = Arc::new(ScriptedEngine {
         responses: tokio::sync::Mutex::new(
             vec![
                 // Cycle 1 (turns 1..5)
@@ -2615,7 +2698,10 @@ async fn tier2_in_flight_compaction_at_85_percent_runs_up_to_twice_and_continues
             .into(),
         ),
         calls: tokio::sync::Mutex::new(Vec::new()),
-    };
+        reported_tokens: tokio::sync::Mutex::new(None),
+        mask_aware_reported: None,
+    });
+    let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
     let executor = MockExecutor::new(vec![
         "Edited src/lib.rs".into(),
         "ok2".into(),
@@ -2642,7 +2728,7 @@ async fn tier2_in_flight_compaction_at_85_percent_runs_up_to_twice_and_continues
     options.compaction_precompute_lead_tokens = 0;
 
     let res = run_session(
-        &engine,
+        &engine_handle,
         &executor,
         &logger,
         "sys",
@@ -2751,13 +2837,14 @@ async fn sse_retry_is_bounded_by_turn_timeout() {
     let mut opts = SessionOptions::with_state(state.clone());
     opts.turn_timeout_secs = Some(1);
 
-    let engine = SseFailThenHangEngine {
+    let engine = Arc::new(SseFailThenHangEngine {
         calls: std::sync::atomic::AtomicUsize::new(0),
-    };
+    });
+    let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
     let res = tokio::time::timeout(
         std::time::Duration::from_secs(10),
         run_session(
-            &engine,
+            &engine_handle,
             &MockExecutor::new(vec![]),
             &logger,
             "sys",
@@ -2782,7 +2869,7 @@ async fn invalid_tool_call_arguments_are_normalized_and_answered_with_retry_erro
     let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
-    let engine = RecordingEngine::new(
+    let engine = Arc::new(RecordingEngine::new(
         vec![
             // Truncated JSON arguments — the exact poison class that 400s
             // upstream `/chat/completions` when replayed in history.
@@ -2790,12 +2877,13 @@ async fn invalid_tool_call_arguments_are_normalized_and_answered_with_retry_erro
             comp("Recovered.", Vec::new()),
         ],
         recorder.clone(),
-    );
+    ));
+    let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
     // The executor must NEVER see the invalid call.
     let executor = MockExecutor::new(Vec::new());
 
     let res = run_session(
-        &engine,
+        &engine_handle,
         &executor,
         &logger,
         "sys",
@@ -2843,7 +2931,7 @@ async fn non_object_json_tool_call_arguments_are_normalized_before_history() {
     let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
     let recorder = std::sync::Arc::new(CallRecorder::default());
-    let engine = RecordingEngine::new(
+    let engine = Arc::new(RecordingEngine::new(
         vec![
             comp("", vec![tc("c1", "bash", "null")]),
             comp("", vec![tc("c2", "bash", "[]")]),
@@ -2852,11 +2940,12 @@ async fn non_object_json_tool_call_arguments_are_normalized_before_history() {
             comp("Done.", Vec::new()),
         ],
         recorder.clone(),
-    );
+    ));
+    let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
     let executor = MockExecutor::new(Vec::new());
 
     let res = run_session(
-        &engine,
+        &engine_handle,
         &executor,
         &logger,
         "sys",
@@ -3124,7 +3213,7 @@ struct PrecomputeEngine {
     precompute_response: tokio::sync::Mutex<Option<Completion>>,
     /// When true, the background precompute call fails instead of returning
     /// a summary (drives the degrade-to-fresh-compaction path).
-    precompute_error: bool,
+    precompute_error: std::sync::atomic::AtomicBool,
 }
 
 impl PrecomputeEngine {
@@ -3135,7 +3224,7 @@ impl PrecomputeEngine {
             reported_tokens: tokio::sync::Mutex::new(None),
             scripted_pairs: tokio::sync::Mutex::new(VecDeque::new()),
             precompute_response: tokio::sync::Mutex::new(None),
-            precompute_error: false,
+            precompute_error: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -3180,7 +3269,10 @@ impl ChatEngine for PrecomputeEngine {
             .last()
             .is_some_and(|m| m.content.contains("Background checkpoint precompute"));
         if is_precompute {
-            if self.precompute_error {
+            if self
+                .precompute_error
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
                 return Err(EngineError::Sse("engine down".into()));
             }
             return self
@@ -3249,13 +3341,14 @@ async fn precompute_spawns_when_crossing_lead_window() {
     // window opening); turn 2 reports 13_100 (window crossed -> precompute
     // spawns); turn 3 reports 13_300 (handle already held -> no second
     // spawn); turn 4 reports 13_500 and lands.
-    let engine = PrecomputeEngine::scripted(vec![
+    let engine = Arc::new(PrecomputeEngine::scripted(vec![
         (comp_metrics("", vec![tc("t1", "bash", r#"{"cmd":"t1"}"#)], 10_000), 10_000),
         (comp_metrics("", vec![tc("t2", "bash", r#"{"cmd":"t2"}"#)], 13_100), 13_100),
         (comp_metrics("", vec![tc("t3", "bash", r#"{"cmd":"t3"}"#)], 13_300), 13_300),
         (comp_metrics("done", Vec::new(), 13_500), 13_500),
         (comp_metrics("precomputed checkpoint", Vec::new(), 0), 0),
-    ]);
+    ]));
+    let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
     let executor =
         MockExecutor::new(vec!["ok1".into(), "ok2".into(), "ok3".into()]);
 
@@ -3264,7 +3357,7 @@ async fn precompute_spawns_when_crossing_lead_window() {
     options.compaction_precompute_lead_tokens = 4_000;
 
     let res = run_session(
-        &engine,
+        &engine_handle,
         &executor,
         &logger,
         "sys",
@@ -3314,7 +3407,7 @@ async fn ceiling_swap_reuses_precomputed_summary_with_verbatim_tail() {
     // Dispatch order: main turns 1-5 consume responses 1-5; the background
     // precompute (spawned when turn 2 crosses into the lead window) consumes
     // response 6; the post-swap final turn consumes response 7.
-    let engine = PrecomputeEngine::scripted(vec![
+    let engine = Arc::new(PrecomputeEngine::scripted(vec![
         (
             comp_metrics(
                 "",
@@ -3330,7 +3423,8 @@ async fn ceiling_swap_reuses_precomputed_summary_with_verbatim_tail() {
         // The background precompute result, consumed by the zero-pause swap.
         (comp_metrics("PRECOMPUTED SUMMARY", Vec::new(), 0), 0),
         (comp_metrics("final answer", Vec::new(), 0), 0),
-    ]);
+    ]));
+    let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
     let executor = MockExecutor::new(vec![
         "edited".into(),
         "ok2".into(),
@@ -3344,7 +3438,7 @@ async fn ceiling_swap_reuses_precomputed_summary_with_verbatim_tail() {
     options.compaction_precompute_lead_tokens = 4_000;
 
     let res = run_session(
-        &engine,
+        &engine_handle,
         &executor,
         &logger,
         "sys",
@@ -3385,15 +3479,20 @@ async fn ceiling_swap_reuses_precomputed_summary_with_verbatim_tail() {
         .expect("post-compaction turn");
     let checkpoint = &turn6[1].content;
     assert!(checkpoint.contains("Mutated files: src/lib.rs"), "{checkpoint}");
-    assert!(checkpoint.contains("<conversation-checkpoint>"), "{checkpoint}");
     assert!(checkpoint.contains("PRECOMPUTED SUMMARY"), "{checkpoint}");
-    assert!(checkpoint.contains("<recent-context>"), "{checkpoint}");
-    // The verbatim tail is kept both inside the envelope and as live messages.
-    assert!(checkpoint.contains("ok5"), "{checkpoint}");
+    // The envelope carries only a compact tail-count note: the tail itself
+    // lives exactly once, as the verbatim messages that follow.
+    assert!(checkpoint.contains("retained verbatim below"), "{checkpoint}");
+    assert!(!checkpoint.contains("ok5"), "{checkpoint}");
     let tail_roles: Vec<&str> = turn6[2..].iter().map(|m| m.role.as_str()).collect();
     assert!(
         tail_roles.contains(&"tool") && tail_roles.contains(&"assistant"),
         "verbatim tail messages survive the swap: {tail_roles:?}"
+    );
+    assert!(
+        turn6[2..].iter().any(|m| m.content.contains("ok5")),
+        "the verbatim tail carries the live messages: {:?}",
+        turn6[2..].iter().map(|m| &m.content).collect::<Vec<_>>()
     );
 
     let events = logger.read_all();
@@ -3414,7 +3513,7 @@ async fn ceiling_swap_reuses_precomputed_summary_with_verbatim_tail() {
 async fn failed_precompute_degrades_to_fresh_compaction() {
     let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
-    let mut engine = PrecomputeEngine::scripted(vec![
+    let engine = Arc::new(PrecomputeEngine::scripted(vec![
         (
             comp_metrics(
                 "",
@@ -3430,10 +3529,13 @@ async fn failed_precompute_degrades_to_fresh_compaction() {
         // The fresh inline compaction call succeeds.
         (comp_metrics("FRESH CHECKPOINT", Vec::new(), 0), 0),
         (comp_metrics("final answer", Vec::new(), 0), 0),
-    ]);
+    ]));
+    let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
     // The precompute call (spawned after turn 2 crosses into the lead
     // window) fails: its dedicated response slot carries the error.
-    engine.precompute_error = true;
+    engine
+        .precompute_error
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let executor = MockExecutor::new(vec![
         "edited".into(),
         "ok2".into(),
@@ -3447,7 +3549,7 @@ async fn failed_precompute_degrades_to_fresh_compaction() {
     options.compaction_precompute_lead_tokens = 4_000;
 
     let res = run_session(
-        &engine,
+        &engine_handle,
         &executor,
         &logger,
         "sys",
@@ -3553,12 +3655,13 @@ async fn session_exit_aborts_inflight_precompute() {
         }
     }
 
-    let engine = ParkingEngine {
+    let engine = Arc::new(ParkingEngine {
         barrier: std::sync::Arc::clone(&barrier),
         precompute_started: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         precompute_done: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         turns: std::sync::atomic::AtomicUsize::new(0),
-    };
+    });
+    let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
     let executor = MockExecutor::new(vec!["ok1".into()]);
 
     let mut options = SessionOptions::with_state(state.clone());
@@ -3566,7 +3669,7 @@ async fn session_exit_aborts_inflight_precompute() {
     options.compaction_precompute_lead_tokens = 4_000;
 
     let res = run_session(
-        &engine,
+        &engine_handle,
         &executor,
         &logger,
         "sys",

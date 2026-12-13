@@ -302,9 +302,9 @@ impl CastorMcpServer {
     /// Build the three `Tool` definitions with their JSON schemas.
     pub fn tools(&self) -> Vec<Tool> {
         let empty = std::sync::Arc::new(serde_json::Map::new());
-        // The coworker description is feature-aware: the default build exposes
-        // the lean 8-tool surface; `ast` adds structural AST surgery. Git and
-        // Python run via `bash`.
+        // The coworker description is feature-aware: the default build
+        // exposes the workspace tool set plus the `execute` Code-Mode REPL;
+        // `ast` adds structural AST surgery. Git runs via `bash`.
         // Canonical descriptions come from the contract registry
         // (`crate::contracts::cloud`): the single source of truth for the
         // bytes a Cloud client sees in `tools/list`.

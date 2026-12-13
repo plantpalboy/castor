@@ -54,7 +54,9 @@ pub(crate) fn strip_reasoning_tags(content: &str, open_tag: &str, close_tag: &st
 
 /// Insert a zero-width space after `<` in any occurrence of `open_tag` or
 /// `close_tag` inside `text`, so downstream tool-call parsers never see a
-/// valid XML-like delimiter embedded in reasoning content.
+/// valid XML-like delimiter embedded in reasoning content. The insertion
+/// point is advanced by one full `char`, so the split never lands inside a
+/// multi-byte character.
 pub(crate) fn sanitize_tool_delimiters(text: &str, open_tag: &str, close_tag: &str) -> String {
     let mut result = text.to_string();
     for tag in [open_tag, close_tag] {
@@ -63,14 +65,38 @@ pub(crate) fn sanitize_tool_delimiters(text: &str, open_tag: &str, close_tag: &s
             match result[from..].find(tag) {
                 Some(rel) => {
                     let pos = from + rel;
-                    result.insert(pos + 1, '\u{200b}');
-                    from = pos + 1 + tag.len();
+                    let char_len = result[pos..].chars().next().map_or(1, |c| c.len_utf8());
+                    result.insert(pos + char_len, '\u{200b}');
+                    from = pos + char_len + tag.len();
                 }
                 None => break,
             }
         }
     }
     result
+}
+
+/// Resolve the final report from the turn's assistant `content` and the
+/// optional `finish(summary)` payload: the sibling `content` is never
+/// silently dropped, and neither half is duplicated when one subsumes the
+/// other. Each side is trimmed; an empty/absent summary yields the content
+/// alone, empty content yields the summary alone, an equal or substring
+/// summary yields the content alone, and a summary that contains the
+/// content yields the summary alone. Two distinct non-subsumed halves join
+/// as `content`, a `---` separator, then the summary.
+pub(crate) fn resolve_final_report(content: &str, summary: Option<String>) -> String {
+    let c = content.trim();
+    let s = summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match s {
+        None => c.to_string(),
+        Some(s) if c.is_empty() => s.to_string(),
+        Some(s) if s == c || c.contains(s) => c.to_string(),
+        Some(s) if s.contains(c) => s.to_string(),
+        Some(s) => format!("{c}\n\n---\n\n{s}"),
+    }
 }
 
 /// Outcome of validating a completion's tool calls against the OpenAI
@@ -210,6 +236,51 @@ mod tests {
         assert!(!out.contains(open), "raw open tag survived: {out:?}");
         assert!(!out.contains(close), "raw close tag survived: {out:?}");
         assert_eq!(out.chars().count(), text.chars().count() + 2);
+    }
+
+    #[test]
+    fn sanitize_tool_delimiters_is_char_boundary_safe() {
+        // A multi-byte character directly after the tag: the ZWSP must land
+        // after the whole character, never split inside it (which would
+        // panic on the string slice).
+        let open = concat!("<th", "ink>");
+        let close = concat!("</th", "ink>");
+        let text = format!("{open}\u{e9}tail {close}\u{4e2d}\u{6587}");
+        let out = sanitize_tool_delimiters(&text, open, close);
+        assert!(!out.contains(open), "raw open tag survived: {out:?}");
+        assert!(!out.contains(close), "raw close tag survived: {out:?}");
+        assert!(out.contains('\u{e9}'), "character split: {out:?}");
+        assert!(out.contains("\u{4e2d}\u{6587}"), "character split: {out:?}");
+    }
+
+    #[test]
+    fn resolve_final_report_never_drops_content_and_never_duplicates() {
+        // No summary: the content is the report.
+        assert_eq!(resolve_final_report("full report", None), "full report");
+        // Empty/whitespace summary: content alone.
+        assert_eq!(resolve_final_report("report", Some("   ".into())), "report");
+        // Empty content: the summary alone.
+        assert_eq!(resolve_final_report("", Some("summary".into())), "summary");
+        // Summary subsumed by content: no duplicate echo.
+        assert_eq!(
+            resolve_final_report("prefix summary suffix", Some("summary".into())),
+            "prefix summary suffix"
+        );
+        // Equal (post-trim) strings collapse to one copy.
+        assert_eq!(
+            resolve_final_report("same text", Some("  same text  ".into())),
+            "same text"
+        );
+        // Content subsumed by summary: the summary alone.
+        assert_eq!(
+            resolve_final_report("brief", Some("a long summary about brief".into())),
+            "a long summary about brief"
+        );
+        // Two distinct halves: both preserved, joined by the separator.
+        assert_eq!(
+            resolve_final_report("detail A", Some("detail B".into())),
+            "detail A\n\n---\n\ndetail B"
+        );
     }
 
     #[test]

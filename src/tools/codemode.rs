@@ -593,7 +593,7 @@ async fn run_request(
                 continue; // deliver the tool result to the worker, read again
             }
             let text = render_response(&parsed);
-            return Ok(ToolOutcome { text });
+            return Ok(ToolOutcome::ok(text));
         }
     })
     .await

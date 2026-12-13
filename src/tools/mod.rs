@@ -4,7 +4,7 @@
 //! [`crate::runner::ToolExecutor`] that routes tool calls to filesystem,
 //! sandboxed shell, web search/fetch, or stdio extensions.
 //!
-//! Capability gates: the default build exposes a lean 8-tool *workspace*
+//! Capability gates: the default build exposes a workspace *workspace*
 //! surface (file I/O, search, shell, web). `ast` adds structural AST surgery
 //! (`ast_search` / `ast_replace`).
 //! On top of those, every build advertises the `finish` **control-flow**
@@ -276,7 +276,7 @@ impl CompositeExecutor {
         if job.truncated() {
             text.push_str("[output truncated: a stream exceeded its capture cap]\n");
         }
-        Ok(ToolOutcome { text })
+        Ok(ToolOutcome::ok(text))
     }
 
     /// `job_kill`: terminate a background job's whole process tree.
@@ -287,9 +287,9 @@ impl CompositeExecutor {
             message: format!("unknown job_id: {job_id}"),
         })?;
         job.kill();
-        Ok(ToolOutcome {
-            text: format!("Killed background job {job_id} (process tree terminated)."),
-        })
+        Ok(ToolOutcome::ok(format!(
+            "Killed background job {job_id} (process tree terminated)."
+        )))
     }
 
     /// `job_list`: one line per live background job.
@@ -308,7 +308,7 @@ impl CompositeExecutor {
 
 /// The standard set of built-in tool schemas exposed to the model.
 ///
-/// The default build exposes the lean 8-tool *workspace* surface
+/// The default build exposes the workspace *workspace* surface
 /// (`read_file`, `write_file`, `edit_file`, `list_dir`, `search_code`,
 /// `bash`, `web_search`, `web_fetch`) followed by the `finish` control-flow
 /// termination tool. `ast` appends the structural AST surgery tools.
@@ -581,15 +581,13 @@ impl ToolExecutor for CompositeExecutor {
                             name: name.to_string(),
                             message: e.to_string(),
                         })?;
-                    return Ok(ToolOutcome {
-                        text: format!(
-                            "Started background job {} (pid {}). Use job_output(job_id={}) to inspect output or job_kill(job_id={}) to stop.",
-                            job.id(),
-                            job.pid(),
-                            job.id(),
-                            job.id()
-                        ),
-                    });
+                    return Ok(ToolOutcome::ok(format!(
+                        "Started background job {} (pid {}). Use job_output(job_id={}) to inspect output or job_kill(job_id={}) to stop.",
+                        job.id(),
+                        job.pid(),
+                        job.id(),
+                        job.id()
+                    )));
                 }
 
                 match shell::run_async(
@@ -623,7 +621,7 @@ impl ToolExecutor for CompositeExecutor {
                         if out.truncated {
                             text.push_str("\n[output truncated]");
                         }
-                        Ok(ToolOutcome { text })
+                        Ok(ToolOutcome::ok(text))
                     }
                     Err(e) => Err(ToolError::Execute {
                         name: name.to_string(),
@@ -659,9 +657,7 @@ impl ToolExecutor for CompositeExecutor {
                 match search {
                     Ok(Ok(matches)) => {
                         if matches.is_empty() {
-                            Ok(ToolOutcome {
-                                text: "No matches found.".to_string(),
-                            })
+                            Ok(ToolOutcome::ok("No matches found.".to_string()))
                         } else {
                             const MAX_AST_MATCH_CHARS: usize = 500;
                             let mut lines: Vec<String> = Vec::new();
@@ -691,9 +687,7 @@ impl ToolExecutor for CompositeExecutor {
                             if let Some(notice) = truncation_notice {
                                 lines.push(notice);
                             }
-                            Ok(ToolOutcome {
-                                text: lines.join("\n"),
-                            })
+                            Ok(ToolOutcome::ok(lines.join("\n")))
                         }
                     }
                     Ok(Err(e)) => Err(ToolError::Execute {
@@ -749,7 +743,7 @@ impl ToolExecutor for CompositeExecutor {
                         for err in &summary.errors {
                             text.push_str(&format!("\n[error] {err}"));
                         }
-                        Ok(ToolOutcome { text })
+                        Ok(ToolOutcome::ok(text))
                     }
                     Ok(Err(e)) => Err(ToolError::Execute {
                         name: name.to_string(),
@@ -780,9 +774,7 @@ impl ToolExecutor for CompositeExecutor {
                 {
                     Ok(outcome) => {
                         if outcome.results.is_empty() {
-                            Ok(ToolOutcome {
-                                text: "No search results found.".to_string(),
-                            })
+                            Ok(ToolOutcome::ok("No search results found.".to_string()))
                         } else {
                             let mut lines = Vec::new();
                             for (i, r) in outcome.results.iter().take(limit).enumerate() {
@@ -794,9 +786,7 @@ impl ToolExecutor for CompositeExecutor {
                                     r.snippet
                                 ));
                             }
-                            Ok(ToolOutcome {
-                                text: lines.join("\n\n"),
-                            })
+                            Ok(ToolOutcome::ok(lines.join("\n\n")))
                         }
                     }
                     Err(e) => Err(ToolError::Execute {
@@ -813,7 +803,7 @@ impl ToolExecutor for CompositeExecutor {
                     .or_else(|| args.get("page_range"))
                     .and_then(|v| v.as_str());
                 match self.web.fetch_docs(url, page_range).await {
-                    Ok(res) => Ok(ToolOutcome { text: res.markdown }),
+                    Ok(res) => Ok(ToolOutcome::ok(res.markdown)),
                     Err(e) => Err(ToolError::Execute {
                         name: name.to_string(),
                         message: e.to_string(),
@@ -824,9 +814,7 @@ impl ToolExecutor for CompositeExecutor {
             // Background job control: inspect, list, and terminate the
             // session's backgrounded commands.
             "job_output" => self.job_output(&args).await,
-            "job_list" => Ok(ToolOutcome {
-                text: self.render_job_list(),
-            }),
+            "job_list" => Ok(ToolOutcome::ok(self.render_job_list())),
             "job_kill" => self.job_kill(&args),
 
             // Code-Mode REPL: the per-session persistent Python worker.
@@ -840,15 +828,16 @@ impl ToolExecutor for CompositeExecutor {
             // for the rare caller that routes it here directly (e.g. the
             // salvage retry path): it acknowledges completion without
             // touching the workspace.
-            FINISH_TOOL_NAME => Ok(ToolOutcome {
-                text: "Task completed.".to_string(),
-            }),
+            FINISH_TOOL_NAME => Ok(ToolOutcome::ok("Task completed.".to_string())),
 
             // Dynamic extensions
             other => {
                 if let Some(ref ext) = self.extensions {
                     match ext.call(other, args_json).await {
-                        Ok(text) => Ok(ToolOutcome { text }),
+                        Ok((text, is_error)) => Ok(ToolOutcome {
+                            text,
+                            is_error,
+                        }),
                         Err(e) => Err(ToolError::Execute {
                             name: name.to_string(),
                             message: e.to_string(),

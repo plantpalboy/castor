@@ -42,7 +42,6 @@ pub(crate) struct PersistedToolCall {
     pub(crate) name: String,
     pub(crate) arguments: String,
 }
-
 impl From<&PersistedMessage> for Message {
     fn from(p: &PersistedMessage) -> Self {
         Message {
@@ -116,7 +115,11 @@ pub(crate) fn write_persisted(
     // pretty-printed bytes cost IO and disk on every turn for no consumer.
     match serde_json::to_vec(sanitized) {
         Ok(bytes) => {
-            if let Err(e) = fs::write(&path, bytes) {
+            let text = String::from_utf8_lossy(&bytes);
+            // Temp + atomic rename via the shared fs helper: a reader never
+            // observes a half-written history, even if the write fails
+            // mid-way.
+            if let Err(e) = crate::tools::fs::atomic_write(&path, &text) {
                 warn!(session = %session_id, "failed to persist session history: {e}");
             }
         }
@@ -467,11 +470,31 @@ pub(crate) fn mask_old_observations(
     outcome
 }
 
+/// The checkpoint user message shared by both Tier-2 compaction shapes: the
+/// original `user` prompt (stripped of any prior `[In-Flight Checkpoint #...]`
+/// block so repeated compactions do not stack), the ground-truth
+/// `Mutated files:` receipt from `mutated_file_paths`, and the checkpoint
+/// summary under a `[In-Flight Checkpoint #N]` header.
+fn checkpoint_user_message(
+    original_user: &str,
+    mutated: &[String],
+    checkpoint_summary: &str,
+    compaction_index: u32,
+) -> String {
+    let mut compacted_user =
+        format!("{original_user}\n\n[In-Flight Checkpoint #{compaction_index}]\n");
+    if !mutated.is_empty() {
+        compacted_user.push_str("Mutated files: ");
+        compacted_user.push_str(&mutated.join(", "));
+        compacted_user.push('\n');
+    }
+    compacted_user.push_str(checkpoint_summary.trim());
+    compacted_user
+}
+
 /// Tier 2 in-flight checkpoint compaction: preserves `messages[0]` (`system`)
-/// and the original `user` prompt from `messages[1]` (stripping any prior
-/// `[In-Flight Checkpoint #...]` block so repeated compactions do not stack),
-/// attaches a ground-truth `Mutated files:` receipt from `mutated_file_paths`,
-/// and resets `messages` to `[system, compacted_user]`.
+/// and the original `user` prompt from `messages[1]`, and resets `messages`
+/// to `[system, compacted_user]`.
 pub(crate) fn apply_in_flight_compaction(
     messages: &mut Vec<Message>,
     checkpoint_summary: &str,
@@ -486,14 +509,8 @@ pub(crate) fn apply_in_flight_compaction(
         None => raw_user.as_str(),
     };
     let mutated = mutated_file_paths(messages);
-    let mut compacted_user =
-        format!("{original_user}\n\n[In-Flight Checkpoint #{compaction_index}]\n");
-    if !mutated.is_empty() {
-        compacted_user.push_str("Mutated files: ");
-        compacted_user.push_str(&mutated.join(", "));
-        compacted_user.push('\n');
-    }
-    compacted_user.push_str(checkpoint_summary.trim());
+    let compacted_user =
+        checkpoint_user_message(original_user, &mutated, checkpoint_summary, compaction_index);
 
     let system_msg = messages[0].clone();
     *messages = vec![
@@ -509,12 +526,12 @@ pub(crate) fn apply_in_flight_compaction(
 
 /// Tier 2 tail-preserving checkpoint compaction: like
 /// [`apply_in_flight_compaction`], preserves `messages[0]` (`system`) and the
-/// original `user` prompt from `messages[1]` (stripping any prior checkpoint
-/// block so repeated compactions do not stack), attaches the ground-truth
-/// `Mutated files:` receipt from `mutated_file_paths`, and wraps the
-/// checkpoint summary in the conversation-checkpoint envelope — but
-/// additionally keeps `messages[anchor_idx..]` verbatim as the
-/// `<recent-context>` tail instead of discarding it.
+/// original `user` prompt from `messages[1]`, then additionally keeps
+/// `messages[anchor_idx..]` verbatim as live messages following the checkpoint
+/// user message. The checkpoint user message carries only a compact tail
+/// count note — the tail itself is the verbatim messages that immediately
+/// follow, so rendering it a second time inside the envelope would duplicate
+/// every token it costs.
 pub(crate) fn apply_checkpoint_compaction(
     messages: &mut Vec<Message>,
     checkpoint_summary: &str,
@@ -530,33 +547,25 @@ pub(crate) fn apply_checkpoint_compaction(
         None => raw_user.as_str(),
     };
     let mutated = mutated_file_paths(messages);
-    let mut compacted_user =
-        format!("{original_user}\n\n[In-Flight Checkpoint #{compaction_index}]\n");
-    if !mutated.is_empty() {
-        compacted_user.push_str("Mutated files: ");
-        compacted_user.push_str(&mutated.join(", "));
-        compacted_user.push('\n');
-    }
-    compacted_user.push_str(checkpoint_summary.trim());
+    let tail_count = messages.len().saturating_sub(anchor_idx);
+    let compacted_user = checkpoint_user_message(
+        original_user,
+        &mutated,
+        checkpoint_summary,
+        compaction_index,
+    );
 
     let system_msg = messages[0].clone();
     let tail: Vec<Message> = messages
         .get(anchor_idx..)
         .unwrap_or(&[])
         .to_vec();
-    let mut recent = String::new();
-    for m in &tail {
-        recent.push_str(&format!("[{}] ", m.role));
-        recent.push_str(m.content.trim_end());
-        recent.push('\n');
-    }
     let mut next = vec![
         system_msg,
         Message {
             role: "user".into(),
             content: format!(
-                "{compacted_user}\n\n<conversation-checkpoint>\n<summary>\n{}\n</summary>\n<recent-context>\n{recent}</recent-context>\n</conversation-checkpoint>",
-                checkpoint_summary.trim()
+                "{compacted_user}\n\n[Recent context: the {tail_count} most recent messages are retained verbatim below.]"
             ),
             tool_calls: Vec::new(),
             tool_call_id: None,

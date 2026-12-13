@@ -48,7 +48,7 @@ pub(crate) const LOOP_ADVISORY_COUNT: usize = 4;
 /// session as a loop.
 pub(crate) const LOOP_BREAK_COUNT: usize = 6;
 
-/// Repetitions of a periodic cycle (period 1..=3) inside the window that
+/// Repetitions of a periodic cycle (period 2..=3) inside the window that
 /// inject the loop advisory; the next cycle repetition ends the session.
 pub(crate) const LOOP_THRESHOLD: usize = 3;
 
@@ -119,8 +119,8 @@ impl LoopDetector {
         *self.counts.entry(hash).or_insert(0) += 1;
         if self.history.len() > self.window
             && let Some(evicted) = self.history.pop_front()
+            && let Some(slot) = self.counts.get_mut(&evicted)
         {
-            let slot = self.counts.get_mut(&evicted).expect("counted entry");
             *slot -= 1;
             if *slot == 0 {
                 self.counts.remove(&evicted);
