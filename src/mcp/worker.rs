@@ -672,6 +672,7 @@ pub async fn run_job_with_engine(
             // dispatch cwd is the workspace root itself (the common case) this
             // is a no-op relative to the prior behavior.
             exec.with_cwd(host_raw_path.clone())
+                .with_web_search_timeout(config.web_search_timeout_secs)
         }
         Err(e) => {
             let err_msg = format!("failed to initialize executor: {e}");

@@ -26,6 +26,11 @@
 //! feature) use [`WebClient::allow_loopback_for_tests`]; in-crate unit tests
 //! use the `cfg(test)` variant of the same method.
 //!
+//! Non-PDF responses honor `page_range`: the rendered document is sliced into
+//! deterministic ~[`PAGE_SIZE_BYTES`]-byte pages (character-boundary safe,
+//! `parse_page_range`-validated) and the requested page(s) are returned behind
+//! a `[Pages X-Y of N]` header — identical for HTML, JSON, and plain text.
+//!
 //! All HTTP goes through a single `reqwest` client (rustls) with short
 //! timeouts. The provider base URLs are injectable so the test suite can
 //! point them at local axum mocks (no network).
@@ -64,6 +69,15 @@ const OUTLINE_TRUNC_SUFFIX: &str = "\n... (outline truncated)";
 /// memory.
 const MAX_FETCH_BYTES: usize = 10 * 1024 * 1024;
 
+/// Default per-attempt wall-clock cap (seconds) for `web_search` provider
+/// calls, applied when no timeout is injected. Mirrors the config default
+/// (`web_search_timeout_secs`).
+const DEFAULT_SEARCH_TIMEOUT_SECS: u64 = 10;
+
+/// Nominal size of one pagination slice for non-PDF `fetch_docs` output
+/// (~4096 bytes; a slice ends on a UTF-8 character boundary).
+const PAGE_SIZE_BYTES: usize = 4096;
+
 /// Maximum number of redirects `fetch_docs` follows manually. Each hop is
 /// re-checked by the SSRF guard before the next request is sent.
 const MAX_REDIRECTS: usize = 10;
@@ -84,22 +98,32 @@ const SEARXNG_MAX_ATTEMPTS: usize = 3;
 /// dead-instance tests resolve instantly while the retry discipline
 /// (attempts, retryability, terminal error shape) stays identical.
 #[cfg(not(test))]
-const SEARXNG_RETRY_BACKOFF_MS: [u64; SEARXNG_MAX_ATTEMPTS - 1] = [200, 600];
+const SEARXNG_RETRY_BACKOFF: [std::time::Duration; SEARXNG_MAX_ATTEMPTS - 1] = [
+    std::time::Duration::from_millis(200),
+    std::time::Duration::from_millis(600),
+];
 #[cfg(test)]
-const SEARXNG_RETRY_BACKOFF_MS: [u64; SEARXNG_MAX_ATTEMPTS - 1] = [1, 1];
+const SEARXNG_RETRY_BACKOFF: [std::time::Duration; SEARXNG_MAX_ATTEMPTS - 1] = [
+    std::time::Duration::from_millis(1),
+    std::time::Duration::from_millis(1),
+];
 
-fn searxng_retry_backoff_ms() -> &'static [u64; SEARXNG_MAX_ATTEMPTS - 1] {
-    &SEARXNG_RETRY_BACKOFF_MS
-}
+/// Delay before the single `fetch_docs` retry on a transient failure
+/// (5xx response or connection reset). Test builds shrink it to milliseconds.
+#[cfg(not(test))]
+const FETCH_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(300);
+#[cfg(test)]
+const FETCH_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// Connect-phase timeout for provider HTTP clients. Tests point the client
 /// at dead loopback ports, where the connect must fail fast; production keeps
-/// the generous default so a slow-but-alive engine still connects.
+/// a bounded connect so a dead SearXNG host never stalls the search chain
+/// longer than the per-attempt wall-clock timeout.
 #[cfg(test)]
 const PROVIDER_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(150);
 
 #[cfg(not(test))]
-const PROVIDER_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const PROVIDER_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// User-Agent sent on every request (version stays in sync with the crate).
 const USER_AGENT: &str = concat!(
@@ -150,6 +174,8 @@ pub enum WebError {
     SizeExceeded { url: String, max_bytes: usize },
     #[error("PdfError: {reason}")]
     PdfParse { reason: String },
+    #[error("InvalidPageRangeError: {reason}")]
+    InvalidPageRange { reason: String },
     #[error(
         "BlockedHostError: '{host}' resolves to a blocked address ({ip}). Requests to \
          loopback, link-local, and private/metadata ranges are refused (SSRF protection). The \
@@ -214,6 +240,13 @@ pub struct WebClient {
     client: reqwest::Client,
     searxng_base: Option<String>,
     brave_base: String,
+    /// Per-attempt wall-clock cap for `web_search` provider calls.
+    search_timeout: std::time::Duration,
+    /// Delay before each SearXNG retry (index `n` → before attempt `n + 1`).
+    searxng_retry_backoff: &'static [std::time::Duration],
+    /// Delay before the single `fetch_docs` retry on transient failures
+    /// (5xx / connection reset).
+    fetch_retry_backoff: std::time::Duration,
     /// Test-support escape hatch for the `fetch_docs` SSRF guard (see
     /// [`Self::allow_loopback_for_tests`]). Never set in production code.
     #[cfg(any(test, feature = "castor-test-support"))]
@@ -221,6 +254,13 @@ pub struct WebClient {
 }
 
 impl WebClient {
+    /// Build a client with the default provider base URLs and an explicit
+    /// per-attempt wall-clock cap for `web_search` provider calls.
+    pub fn with_search_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.search_timeout = timeout;
+        self
+    }
+
     /// Build a client with the default (real) provider base URLs.
     pub fn new() -> Self {
         let client = reqwest::Client::builder()
@@ -237,6 +277,9 @@ impl WebClient {
             client,
             searxng_base: DEFAULT_SEARXNG.map(str::to_string),
             brave_base: DEFAULT_BRAVE.to_string(),
+            search_timeout: std::time::Duration::from_secs(DEFAULT_SEARCH_TIMEOUT_SECS),
+            searxng_retry_backoff: &SEARXNG_RETRY_BACKOFF,
+            fetch_retry_backoff: FETCH_RETRY_BACKOFF,
             #[cfg(any(test, feature = "castor-test-support"))]
             allow_loopback: false,
         }
@@ -251,6 +294,29 @@ impl WebClient {
             c.brave_base = b;
         }
         c
+    }
+
+    /// Per-attempt wall-clock ceiling for `web_search` provider calls
+    /// (seconds); driven by `config.web_search_timeout_secs`.
+    pub fn set_search_timeout_secs(&mut self, secs: u64) {
+        self.search_timeout = std::time::Duration::from_secs(secs);
+    }
+
+    /// Test-support: shorten the SearXNG retry backoff to milliseconds so
+    /// dead-instance tests resolve instantly while the retry discipline
+    /// (attempt count, retryability, terminal error shape) stays identical.
+    #[cfg(test)]
+    pub fn with_searxng_retry_backoff(mut self, backoff: &'static [std::time::Duration]) -> Self {
+        self.searxng_retry_backoff = backoff;
+        self
+    }
+
+    /// Test-support: shorten the `fetch_docs` transient-retry backoff so
+    /// retry tests resolve instantly.
+    #[cfg(test)]
+    pub fn with_fetch_retry_backoff(mut self, backoff: std::time::Duration) -> Self {
+        self.fetch_retry_backoff = backoff;
+        self
     }
 
     /// Test-support: permit every SSRF guard — the initial target AND every
@@ -397,17 +463,27 @@ impl WebClient {
         }
         let limit = num_results.unwrap_or(10).clamp(1, MAX_SEARCH_RESULTS);
 
+        // Every provider call is bounded by the configured wall-clock ceiling
+        // (mirrors `web_search_timeout_secs`), so a hung provider can never
+        // stall the tool call indefinitely.
+        let timeout = self.search_timeout;
+
         // 1. SearXNG (only when configured).
         if let Some(base) = self.searxng_base.as_deref() {
-            match self.search_searxng(q, base, category, limit).await {
-                Ok(response) if !response.results.is_empty() => {
+            match tokio::time::timeout(
+                timeout,
+                self.search_searxng(q, base, category, limit),
+            )
+            .await
+            {
+                Ok(Ok(response)) if !response.results.is_empty() => {
                     return Ok(SearchOutcome {
                         query: q.to_string(),
                         provider: "searxng".into(),
                         results: response.results,
                     });
                 }
-                Ok(response) => {
+                Ok(Ok(response)) => {
                     // SearXNG answered but returned nothing (even after the
                     // retry pass). Try Brave as a fallback; a Brave failure
                     // (e.g. 402 out-of-credit) must not mask the fact that
@@ -418,18 +494,32 @@ impl WebClient {
                         response.diagnostics()
                     );
                     if let Some(key) = brave_api_key.filter(|k| !k.is_empty()) {
-                        match self.search_brave(q, key, limit).await {
-                            Ok(brave_results) => {
+                        match tokio::time::timeout(
+                            timeout,
+                            self.search_brave(q, key, limit),
+                        )
+                        .await
+                        {
+                            Ok(Ok(brave_results)) => {
                                 return Ok(SearchOutcome {
                                     query: q.to_string(),
                                     provider: "brave".into(),
                                     results: brave_results,
                                 });
                             }
-                            Err(be) => {
+                            Ok(Err(be)) => {
                                 return Err(WebError::BothProvidersUnavailable {
                                     primary,
                                     fallback: be.to_string(),
+                                });
+                            }
+                            Err(_) => {
+                                return Err(WebError::BothProvidersUnavailable {
+                                    primary,
+                                    fallback: format!(
+                                        "Brave search timed out after {}s",
+                                        timeout.as_secs()
+                                    ),
                                 });
                             }
                         }
@@ -440,28 +530,86 @@ impl WebClient {
                         results: response.results,
                     });
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     // SearXNG failed. Try Brave as a fallback; if Brave also
                     // fails (e.g. 402 out-of-credit), surface BOTH failures so
                     // the real SearXNG reason is never masked by the fallback's.
                     if let Some(key) = brave_api_key.filter(|k| !k.is_empty()) {
-                        match self.search_brave(q, key, limit).await {
-                            Ok(brave_results) => {
+                        match tokio::time::timeout(
+                            timeout,
+                            self.search_brave(q, key, limit),
+                        )
+                        .await
+                        {
+                            Ok(Ok(brave_results)) => {
                                 return Ok(SearchOutcome {
                                     query: q.to_string(),
                                     provider: "brave".into(),
                                     results: brave_results,
                                 });
                             }
-                            Err(be) => {
+                            Ok(Err(be)) => {
                                 return Err(WebError::BothProvidersUnavailable {
                                     primary: format!("SearXNG at {base}: {e}"),
                                     fallback: be.to_string(),
                                 });
                             }
+                            Err(_) => {
+                                return Err(WebError::BothProvidersUnavailable {
+                                    primary: format!("SearXNG at {base}: {e}"),
+                                    fallback: format!(
+                                        "Brave search timed out after {}s",
+                                        timeout.as_secs()
+                                    ),
+                                });
+                            }
                         }
                     }
                     return Err(e);
+                }
+                _ => {
+                    // SearXNG never answered within the configured ceiling:
+                    // the provider chain fails fast instead of burning the
+                    // full client timeout.
+                    let primary = format!(
+                        "SearXNG at {base} timed out after {}s",
+                        timeout.as_secs()
+                    );
+                    if let Some(key) = brave_api_key.filter(|k| !k.is_empty()) {
+                        match tokio::time::timeout(
+                            timeout,
+                            self.search_brave(q, key, limit),
+                        )
+                        .await
+                        {
+                            Ok(Ok(brave_results)) => {
+                                return Ok(SearchOutcome {
+                                    query: q.to_string(),
+                                    provider: "brave".into(),
+                                    results: brave_results,
+                                });
+                            }
+                            Ok(Err(be)) => {
+                                return Err(WebError::BothProvidersUnavailable {
+                                    primary,
+                                    fallback: be.to_string(),
+                                });
+                            }
+                            Err(_) => {
+                                return Err(WebError::BothProvidersUnavailable {
+                                    primary,
+                                    fallback: format!(
+                                        "Brave search timed out after {}s",
+                                        timeout.as_secs()
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    return Err(WebError::SearxngUnreachable {
+                        url: base.to_string(),
+                        reason: format!("timed out after {}s", timeout.as_secs()),
+                    });
                 }
             }
         }
@@ -470,7 +618,17 @@ impl WebClient {
         if let Some(key) = brave_api_key
             && !key.is_empty()
         {
-            let results = self.search_brave(q, key, limit).await?;
+            let results = match tokio::time::timeout(timeout, self.search_brave(q, key, limit))
+                .await
+            {
+                Ok(result) => result?,
+                Err(_) => {
+                    return Err(WebError::Brave(format!(
+                        "search timed out after {}s",
+                        timeout.as_secs()
+                    )));
+                }
+            };
             return Ok(SearchOutcome {
                 query: q.to_string(),
                 provider: "brave".into(),
@@ -505,7 +663,7 @@ impl WebClient {
         let mut last_error: Option<WebError> = None;
 
         for attempt in 0..SEARXNG_MAX_ATTEMPTS {
-            let retry_in = searxng_retry_backoff_ms().get(attempt).copied();
+            let retry_in = self.searxng_retry_backoff.get(attempt).copied();
             match self.search_searxng_once(q, base, category, limit).await {
                 Ok(response) => {
                     if !response.results.is_empty() {
@@ -521,8 +679,8 @@ impl WebClient {
                     last_error = Some(error);
                 }
             }
-            if let Some(ms) = retry_in {
-                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            if let Some(delay) = retry_in {
+                tokio::time::sleep(delay).await;
             }
         }
 
@@ -755,7 +913,10 @@ impl WebClient {
         }
         let mut current_url = url.to_string();
         let mut hops = 0usize;
-        let mut resp = loop {
+        // The URL of the hop that produced the final response; the 5xx retry
+        // re-requests it outside the redirect loop.
+        let final_url;
+        let resp = loop {
             let parsed = reqwest::Url::parse(&current_url)
                 .map_err(|_| WebError::InvalidUrl(current_url.clone()))?;
             let scheme = parsed.scheme();
@@ -777,7 +938,7 @@ impl WebClient {
             #[cfg(not(any(test, feature = "castor-test-support")))]
             self.check_ssrf(&parsed, &current_url).await?;
 
-            let resp = self
+            let resp = match self
                 .client
                 .get(parsed.clone())
                 .header(
@@ -786,12 +947,38 @@ impl WebClient {
                 )
                 .send()
                 .await
-                .map_err(|e| WebError::Http {
-                    method: "GET".into(),
-                    url: current_url.clone(),
-                    status: 0,
-                    reason: e.to_string(),
-                })?;
+            {
+                // One retry on transient connection failures: a reset or a
+                // refused connection during dial is usually momentary. The
+                // retry is bounded by a short injectable backoff so a dead
+                // endpoint costs one extra attempt, not a stall.
+                Ok(resp) => resp,
+                Err(e) if is_transient_connect_error(&e) => {
+                    tokio::time::sleep(self.fetch_retry_backoff).await;
+                    self.client
+                        .get(parsed.clone())
+                        .header(
+                            "Accept",
+                            "text/html,application/xhtml+xml,application/pdf;q=0.9,application/json;q=0.8,text/plain;q=0.7,*/*;q=0.5",
+                        )
+                        .send()
+                        .await
+                        .map_err(|e| WebError::Http {
+                            method: "GET".into(),
+                            url: current_url.clone(),
+                            status: 0,
+                            reason: e.to_string(),
+                        })?
+                }
+                Err(e) => {
+                    return Err(WebError::Http {
+                        method: "GET".into(),
+                        url: current_url.clone(),
+                        status: 0,
+                        reason: e.to_string(),
+                    });
+                }
+            };
 
             // Manual redirect following: the client's automatic policy is
             // disabled (`Policy::none()`), so a 3xx is re-checked through the
@@ -833,9 +1020,35 @@ impl WebClient {
                 hops += 1;
                 continue;
             }
+            final_url = current_url.clone();
             break resp;
         };
 
+        let status = resp.status();
+        // One retry on transient server-side failures (5xx): a single retry
+        // after a short injectable backoff covers the momentary-overload case
+        // without amplifying a genuinely broken endpoint.
+        let mut resp = if status.is_server_error() {
+            tokio::time::sleep(self.fetch_retry_backoff).await;
+            match reqwest::Url::parse(&final_url) {
+                Ok(retry_url) => self
+                    .client
+                    .get(retry_url)
+                    .header(
+                        "Accept",
+                        "text/html,application/xhtml+xml,application/pdf;q=0.9,application/json;q=0.8,text/plain;q=0.7,*/*;q=0.5",
+                    )
+                    .send()
+                    .await
+                    // The retry itself failed at transport level: surface the
+                    // original server response, which is the more actionable
+                    // error.
+                    .unwrap_or(resp),
+                Err(_) => resp,
+            }
+        } else {
+            resp
+        };
         let status = resp.status();
         if !status.is_success() {
             return Err(WebError::Http {
@@ -856,11 +1069,15 @@ impl WebClient {
         let bytes = read_body_capped(&mut resp, url).await?;
 
         let category = classify(&content_type, &bytes);
-        let (out_type, markdown, length) = match category {
+        // `length` carries the pre-truncation byte count for content kinds
+        // that track one (PDF, JSON); 0 means "derive from the document".
+        let mut length = 0usize;
+        let (out_type, markdown, truncated) = match category {
             Category::Html => {
                 let text = String::from_utf8_lossy(&bytes).into_owned();
                 let md = html2md::parse_html(&text);
-                ("text/html".to_string(), md, 0)
+                let (markdown, truncated) = paginate_document(&md, page_range)?;
+                ("text/html".to_string(), markdown, truncated)
             }
             Category::Json => {
                 let v: serde_json::Value =
@@ -872,15 +1089,15 @@ impl WebClient {
                     })?;
                 // Cap the raw JSON *before* pretty-printing: a multi-megabyte
                 // document would otherwise be fully expanded (whitespace can
-                // multiply the size) only for `cap_output` to truncate it to
-                // 12 KiB. The compact form is parsed to the same value; the
-                // head of it is what the truncation notice reports on.
+                // multiply the size) only for the page slice to truncate it.
+                // The compact form is parsed to the same value; its head is
+                // what the truncation notice reports on.
                 let compact = serde_json::to_string(&v).unwrap_or_default();
-                let full_len = compact.len();
-                let head_cap = if full_len > MAX_OUTPUT_BYTES {
+                length = compact.len();
+                let head_cap = if length > MAX_OUTPUT_BYTES {
                     compact.floor_char_boundary(MAX_OUTPUT_BYTES)
                 } else {
-                    full_len
+                    length
                 };
                 let head = &compact[..head_cap];
                 // Pretty-print only the bounded head (best-effort: a head cut
@@ -889,16 +1106,18 @@ impl WebClient {
                     .ok()
                     .and_then(|v| serde_json::to_string_pretty(&v).ok())
                     .unwrap_or_else(|| head.to_string());
-                ("application/json".to_string(), s, full_len)
+                let (markdown, truncated) = paginate_document(&s, page_range)?;
+                ("application/json".to_string(), markdown, truncated)
             }
             Category::Text => {
                 let s = String::from_utf8_lossy(&bytes).into_owned();
-                (content_type.clone(), s, 0)
+                let (markdown, truncated) = paginate_document(&s, page_range)?;
+                (content_type.clone(), markdown, truncated)
             }
             Category::Pdf => {
                 let res = extract_pdf_text(&bytes, page_range)?;
-                let len = res.byte_count;
-                ("application/pdf".to_string(), res.text, len)
+                length = res.byte_count;
+                ("application/pdf".to_string(), res.text, res.truncated)
             }
             Category::Binary => {
                 return Err(WebError::Binary {
@@ -913,8 +1132,19 @@ impl WebClient {
             }
         };
 
-        let full_len = if length == 0 { markdown.len() } else { length };
-        let markdown = cap_output(&markdown, full_len);
+        // A fully-paginated document is already sliced and bounded, so the
+        // whole-document truncation path only applies when pagination did not
+        // reduce it to one page.
+        let full_len = if length == 0 {
+            if truncated {
+                markdown.len()
+            } else {
+                bytes.len()
+            }
+        } else {
+            length
+        };
+        let markdown = if truncated { markdown } else { cap_output(&markdown, full_len) };
 
         Ok(FetchResult {
             url: url.to_string(),
@@ -924,6 +1154,87 @@ impl WebClient {
             length: full_len,
         })
     }
+}
+
+/// Split `text` into deterministic ~[`PAGE_SIZE_BYTES`]-byte pages at UTF-8
+/// character boundaries.
+fn split_pages(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut pages = Vec::new();
+    let mut start = 0usize;
+    while start < bytes.len() {
+        let end = bytes.len().min(start + PAGE_SIZE_BYTES);
+        // Walk back to a character boundary when the cap lands mid-char.
+        let mut end = end;
+        while end > start && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        // Degenerate guard: a `PAGE_SIZE_BYTES`-wide window always contains a
+        // boundary, but never emit an empty page.
+        if end == start {
+            end = bytes.len().min(start + PAGE_SIZE_BYTES);
+            while end < bytes.len() && !text.is_char_boundary(end) {
+                end += 1;
+            }
+        }
+        pages.push(&text[start..end]);
+        start = end;
+    }
+    pages
+}
+
+/// Paginate a rendered (non-PDF) document: slice it into deterministic
+/// ~[`PAGE_SIZE_BYTES`]-byte pages, resolve `page_range` against the page
+/// count with [`parse_page_range`], and return the selected pages behind a
+/// `[Pages X-Y of N]` header. The second tuple element reports whether the
+/// document was actually paginated (more than one page). The selected slice
+/// never exceeds [`MAX_OUTPUT_BYTES`]: the page count is derived from the
+/// byte budget so even an `"all"` selection stays within the output cap.
+///
+/// An invalid explicit range is a typed error, never a silently ignored or
+/// empty selection.
+fn paginate_document(text: &str, page_range: Option<&str>) -> Result<(String, bool), WebError> {
+    let pages = split_pages(text);
+    if pages.len() <= 1 {
+        return Ok((text.to_string(), false));
+    }
+    let n = pages.len();
+    let (start, end) = match parse_page_range(page_range, n) {
+        Some(range) => range,
+        None => {
+            return Err(WebError::InvalidPageRange {
+                reason: format!(
+                    "invalid page range '{:?}' for a {n}-page document",
+                    page_range.unwrap_or("")
+                ),
+            });
+        }
+    };
+    // Cap the selection at the output budget: pages are ~4 KiB, so at most
+    // `MAX_OUTPUT_BYTES / PAGE_SIZE_BYTES` whole pages fit; a partially
+    // filled final page is cut at the byte budget on a char boundary.
+    let max_pages = MAX_OUTPUT_BYTES / PAGE_SIZE_BYTES;
+    let end = end.min(start + max_pages - 1);
+    let header = if start == end {
+        format!("[Pages {start} of {n}]\n\n")
+    } else {
+        format!("[Pages {start}-{end} of {n}]\n\n")
+    };
+    let budget = MAX_OUTPUT_BYTES.saturating_sub(header.len());
+    let mut body = String::new();
+    for page in &pages[start - 1..end] {
+        if body.len() + page.len() > budget {
+            let room = budget.saturating_sub(body.len());
+            let mut cut = room.min(page.len());
+            while cut > 0 && !page.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            body.push_str(&page[..cut]);
+            break;
+        }
+        body.push_str(page);
+    }
+    Ok((format!("{header}{body}"), true))
 }
 
 /// Is this address in a range `fetch_docs` must never contact?
@@ -1008,6 +1319,14 @@ fn classify(content_type: &str, bytes: &[u8]) -> Category {
 fn has_nul_byte(bytes: &[u8]) -> bool {
     let limit = bytes.len().min(8192);
     bytes[..limit].contains(&0)
+}
+
+/// Is this a transient outbound-connection failure (the class `fetch_docs`
+/// retries once)? Request-timeout and decode errors are deliberately excluded:
+/// they mean the server responded (slowly or malformed), not that the dial
+/// failed.
+fn is_transient_connect_error(e: &reqwest::Error) -> bool {
+    e.is_connect() || e.is_request()
 }
 
 /// Stream a `reqwest` response body into memory chunk-by-chunk, enforcing a
@@ -1661,6 +1980,90 @@ pub(crate) mod tests {
         assert_eq!(FORBIDDEN_HITS.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
+    /// A hung loopback provider connection must fail within the configured
+    /// wall-clock ceiling instead of burning the full client timeout: the
+    /// server accepts the connection but never answers, and the configured
+    /// timeout (here 0s — the smallest possible ceiling) bounds every attempt.
+    #[tokio::test]
+    async fn web_search_bounded_by_configured_timeout() {
+        async fn hang_handler() -> std::convert::Infallible {
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+        let app = Router::new().route("/searxng/search", get(hang_handler));
+        let base = start(app).await;
+        let mut c = WebClient::with_base_urls(Some(format!("{base}/searxng")), None);
+        c.set_search_timeout_secs(0);
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            c.web_search("rust", None, None, None),
+        )
+        .await
+        .expect("the configured ceiling must bound the search well under 5s")
+        .unwrap_err();
+        match &err {
+            WebError::SearxngUnreachable { reason, .. } => {
+                assert!(
+                    reason.to_lowercase().contains("timed out"),
+                    "expected a timeout reason, got: {reason}"
+                );
+            }
+            other => panic!("expected SearxngUnreachable, got {other:?}"),
+        }
+    }
+
+    /// Retry backoff used by the loopback attempt-cap test: short enough to
+    /// keep the test instant, long-lived enough to outlive the client.
+    const TEST_RETRY_BACKOFF: [std::time::Duration; 2] = [
+        std::time::Duration::from_millis(10),
+        std::time::Duration::from_millis(10),
+    ];
+
+    /// A loopback SearXNG that never answers gets exactly the bounded attempt
+    /// budget: the request count stays at or below the attempt cap and the
+    /// search fails fast instead of burning the full provider budget.
+    #[tokio::test]
+    async fn searxng_loopback_attempts_are_capped() {
+        static HANG_HITS: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        async fn hang_counting_handler() -> std::convert::Infallible {
+            HANG_HITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+        let app = Router::new().route("/searxng/search", get(hang_counting_handler));
+        let base = start(app).await;
+        let c = WebClient::with_base_urls(Some(format!("{base}/searxng")), None)
+            .with_searxng_retry_backoff(&TEST_RETRY_BACKOFF);
+        // The configured ceiling bounds every attempt, so a hung loopback
+        // socket fails fast: 3 attempts × the 200ms ceiling plus the retry
+        // backoffs stay far under the 5s test budget.
+        let mut c = c;
+        c.set_search_timeout_secs(0);
+        let started = std::time::Instant::now();
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            c.web_search("rust", None, None, None),
+        )
+        .await
+        .expect("attempt cap must keep the search inside the test budget")
+        .unwrap_err();
+        assert!(
+            matches!(&err, WebError::SearxngUnreachable { .. }),
+            "expected SearxngUnreachable, got {err:?}"
+        );
+        let hits = HANG_HITS.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            (1..=3).contains(&hits),
+            "attempt budget breached: {hits} requests reached the server"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "hung loopback must fail fast, took {:?}",
+            started.elapsed()
+        );
+    }
+
     // --- hostless / relative SearXNG redirect URLs -------------------------
 
     #[test]
@@ -2157,25 +2560,171 @@ pub(crate) mod tests {
         assert!(r.markdown.contains("two"), "got: {}", r.markdown);
     }
 
+    /// A document that fits in one page is returned verbatim: no `[Pages …]`
+    /// header and no truncation notice.
     #[tokio::test]
-    async fn output_cap_truncates() {
+    async fn page_range_single_page_no_header() {
         let base = start(router()).await;
-        // Production `fetch_docs` refuses loopback targets (SSRF guard); tests
-        // opt in via the test-only escape hatch to reach local axum mocks.
+        let c = WebClient::new().allow_loopback_for_tests();
+        let r = c
+            .fetch_docs(&format!("{base}/fetch/html"), None)
+            .await
+            .unwrap();
+        assert!(r.markdown.contains("Hello"), "got: {}", r.markdown);
+        assert!(
+            !r.markdown.contains("[Pages "),
+            "single-page docs must not carry a pagination header, got: {}",
+            r.markdown
+        );
+        assert!(
+            !r.markdown.contains("Content truncated"),
+            "got: {}",
+            r.markdown
+        );
+    }
+
+    /// A multi-page document with no explicit range returns the first pages
+    /// (the `parse_page_range` default) behind a `[Pages X-Y of N]` header.
+    #[tokio::test]
+    async fn page_range_defaults_to_first_pages_with_header() {
+        let base = start(router()).await;
         let c = WebClient::new().allow_loopback_for_tests();
         let r = c
             .fetch_docs(&format!("{base}/fetch/big"), None)
             .await
             .unwrap();
+        let header = r.markdown.lines().next().unwrap_or("");
         assert!(
-            r.markdown.len() <= MAX_OUTPUT_BYTES + 200,
-            "markdown should be capped, got {} bytes",
+            header.starts_with("[Pages 1-3 of "),
+            "expected first-pages header, got: {header}"
+        );
+        let total: usize = header
+            .trim_start_matches("[Pages 1-3 of ")
+            .trim_end_matches(']')
+            .parse()
+            .expect("header must end in the page count");
+        assert!(total >= 2, "fixture must span several pages, got {total}");
+        // The selected slice stays within the output cap.
+        assert!(
+            r.markdown.len() <= MAX_OUTPUT_BYTES,
+            "page slice must fit the cap, got {}",
             r.markdown.len()
         );
+    }
+
+    /// An explicit single-page selection returns exactly that page behind a
+    /// `[Pages N of M]` header.
+    #[tokio::test]
+    async fn page_range_explicit_single_page() {
+        let base = start(router()).await;
+        let c = WebClient::new().allow_loopback_for_tests();
+        let r = c
+            .fetch_docs(&format!("{base}/fetch/big"), Some("2"))
+            .await
+            .unwrap();
+        let header = r.markdown.lines().next().unwrap_or("");
         assert!(
-            r.markdown.contains("Content truncated"),
-            "expected truncation notice, got: {}",
+            header.starts_with("[Pages 2 of "),
+            "expected single-page header, got: {header}"
+        );
+        assert!(
+            r.markdown.len() <= PAGE_SIZE_BYTES + header.len() + 8,
+            "a single page must stay near one page slice, got {}",
+            r.markdown.len()
+        );
+    }
+
+    /// An explicit multi-page range returns pages X..=Y behind a
+    /// `[Pages X-Y of M]` header.
+    #[tokio::test]
+    async fn page_range_explicit_range() {
+        let base = start(router()).await;
+        let c = WebClient::new().allow_loopback_for_tests();
+        let r = c
+            .fetch_docs(&format!("{base}/fetch/big"), Some("1-2"))
+            .await
+            .unwrap();
+        let header = r.markdown.lines().next().unwrap_or("");
+        assert!(
+            header.starts_with("[Pages 1-2 of "),
+            "expected range header, got: {header}"
+        );
+    }
+
+    /// `"all"` keeps every page and reports the full page count.
+    #[tokio::test]
+    async fn page_range_all_returns_every_page() {
+        let base = start(router()).await;
+        let c = WebClient::new().allow_loopback_for_tests();
+        let r = c
+            .fetch_docs(&format!("{base}/fetch/big"), Some("all"))
+            .await
+            .unwrap();
+        let header = r.markdown.lines().next().unwrap_or("");
+        assert!(
+            header.starts_with("[Pages 1-"),
+            "expected full-range header, got: {header}"
+        );
+        // Pagination replaces whole-document truncation: the paginated body
+        // carries no truncation notice.
+        assert!(
+            !r.markdown.contains("Content truncated"),
+            "paginated output must not carry a truncation notice, got: {}",
             r.markdown
+        );
+    }
+
+    /// A range beyond the document's page count is a typed error, not a
+    /// silently ignored or empty page.
+    #[tokio::test]
+    async fn page_range_out_of_bounds_is_typed_error() {
+        let base = start(router()).await;
+        let c = WebClient::new().allow_loopback_for_tests();
+        let err = c
+            .fetch_docs(&format!("{base}/fetch/big"), Some("999"))
+            .await
+            .unwrap_err();
+        match &err {
+            WebError::InvalidPageRange { reason } => {
+                assert!(reason.contains("999"), "got: {reason}");
+            }
+            other => panic!("expected InvalidPageRange, got {other:?}"),
+        }
+    }
+
+    /// Plain-text responses paginate with the same deterministic slicing as
+    /// HTML: a one-page request returns exactly one page slice behind the
+    /// header.
+    #[tokio::test]
+    async fn page_range_text_response_slices() {
+        async fn text_handler() -> axum::response::Response {
+            let body: String = (0..20_000)
+                .map(|i| format!("line {i}\n"))
+                .collect();
+            (
+                StatusCode::OK,
+                [("content-type", "text/plain")],
+                body,
+            )
+                .into_response()
+        }
+        let app = Router::new().route("/fetch/text", get(text_handler));
+        let base = start(app).await;
+        let c = WebClient::new().allow_loopback_for_tests();
+        let r = c
+            .fetch_docs(&format!("{base}/fetch/text"), Some("1"))
+            .await
+            .unwrap();
+        let header = r.markdown.lines().next().unwrap_or("");
+        assert!(
+            header.starts_with("[Pages 1 of "),
+            "expected single-page header, got: {header}"
+        );
+        assert!(r.markdown.contains("line 0\n"), "got: {}", r.markdown);
+        assert!(
+            r.markdown.len() <= PAGE_SIZE_BYTES + header.len() + 8,
+            "one page slice must stay bounded, got {}",
+            r.markdown.len()
         );
     }
 
@@ -2265,6 +2814,64 @@ pub(crate) mod tests {
                 "{url} must be refused before any request is sent, got {err:?}"
             );
         }
+    }
+
+    /// One transient 5xx is retried exactly once after the (injectable,
+    /// test-shortened) backoff, and the retry's success is returned.
+    #[tokio::test]
+    async fn fetch_docs_retries_transient_5xx_once() {
+        static FLAKY_FETCH_HITS: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        async fn flaky_fetch_handler() -> axum::response::Response {
+            use std::sync::atomic::Ordering;
+            if FLAKY_FETCH_HITS.fetch_add(1, Ordering::SeqCst) == 0 {
+                (StatusCode::SERVICE_UNAVAILABLE, "brief outage").into_response()
+            } else {
+                html_body("<html><body><h1>Recovered</h1></body></html>")
+            }
+        }
+        let app = Router::new().route("/fetch/flaky", get(flaky_fetch_handler));
+        let base = start(app).await;
+        let c = WebClient::new()
+            .allow_loopback_for_tests()
+            .with_fetch_retry_backoff(std::time::Duration::from_millis(1));
+        let r = c.fetch_docs(&format!("{base}/fetch/flaky"), None).await.unwrap();
+        assert!(r.markdown.contains("Recovered"), "got: {}", r.markdown);
+        assert_eq!(
+            FLAKY_FETCH_HITS.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "exactly one retry after the transient 5xx"
+        );
+    }
+
+    /// A persistent 5xx is not amplified: the single retry fires and the
+    /// server error surfaces verbatim.
+    #[tokio::test]
+    async fn fetch_docs_persistent_5xx_surfaces_after_single_retry() {
+        static PERSISTENT_5XX_HITS: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        async fn persistent_5xx_handler() -> axum::response::Response {
+            PERSISTENT_5XX_HITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (StatusCode::SERVICE_UNAVAILABLE, "down").into_response()
+        }
+        let app = Router::new().route("/fetch/503", get(persistent_5xx_handler));
+        let base = start(app).await;
+        let c = WebClient::new()
+            .allow_loopback_for_tests()
+            .with_fetch_retry_backoff(std::time::Duration::from_millis(1));
+        let err = c
+            .fetch_docs(&format!("{base}/fetch/503"), None)
+            .await
+            .unwrap_err();
+        match &err {
+            WebError::Http { status, .. } => assert_eq!(*status, 503),
+            other => panic!("expected Http 503, got {other:?}"),
+        }
+        assert_eq!(
+            PERSISTENT_5XX_HITS.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "one attempt plus exactly one retry"
+        );
     }
 
     /// The SSRF guard applies ONLY to `fetch_docs`: `web_search` keeps working

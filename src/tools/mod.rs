@@ -98,7 +98,15 @@ impl CompositeExecutor {
         let fs = FsExecutor::with_policy(policy).with_ast_gate_mode(ast_gate_mode);
         let searx_base =
             searxng_url.or_else(|| crate::tools::web::DEFAULT_SEARXNG.map(str::to_string));
-        let web = WebClient::with_base_urls(searx_base, None);
+        let mut web = WebClient::with_base_urls(searx_base, None);
+        // Provider wall-clock ceiling from the loaded config (default 10s): a
+        // hung provider can never stall the tool call beyond it.
+        web.set_search_timeout_secs(
+            loaded
+                .as_ref()
+                .map(|l| l.config.web_search_timeout_secs)
+                .unwrap_or(10),
+        );
         Ok(Self {
             fs,
             workspace_root: root.clone(),
@@ -138,6 +146,12 @@ impl CompositeExecutor {
     /// Set an explicit WebClient (useful for testing with mock base URLs).
     pub fn with_web_client(mut self, web: WebClient) -> Self {
         self.web = web;
+        self
+    }
+
+    /// Override the web-search provider wall-clock ceiling (seconds).
+    pub fn with_web_search_timeout(mut self, secs: u64) -> Self {
+        self.web.set_search_timeout_secs(secs);
         self
     }
 
