@@ -209,66 +209,6 @@ pub fn validate_reasoning_effort(v: Option<&str>) -> Result<(), String> {
     }
 }
 
-/// Platform executable suffix for the castor binary (`exe` on Windows,
-/// empty elsewhere): `target/release/castor{EXE_SUFFIX}`.
-fn worker_bin_name() -> String {
-    format!("castor{}", std::env::consts::EXE_SUFFIX)
-}
-
-/// Pure resolution core of [`CastorMcpServer::resolve_worker_bin`], split
-/// out so the preference rules are unit-testable without spawning processes.
-///
-/// Preference order:
-/// 1. A canonical `target/{release,debug}/castor{EXE_SUFFIX}` that is NEWER
-///    than `current_exe`: after `scripts/dev_swap_binary.ps1` renames a
-///    running binary to `.prev` and rebuilds, spawned `__worker` processes
-///    automatically pick up the fresh release binary without restarting the
-///    long-lived MCP server. This also covers `deps/` test binaries, whose
-///    canonical build output is the intended dogfood target.
-/// 2. `current_exe` itself when it exists — an installed copy outside
-///    `target/`, or a `deps/` test binary when no canonical build output
-///    exists yet (the historical behavior).
-/// 3. The platform fallback `target/{release,debug}/castor{EXE_SUFFIX}`
-///    (debug preferred) when `current_exe` no longer exists (e.g. deleted
-///    by a rebuild).
-fn resolve_worker_bin_with(
-    current_exe: &std::path::Path,
-    cwd: &std::path::Path,
-) -> std::path::PathBuf {
-    let name = worker_bin_name();
-    let release_bin = cwd.join("target").join("release").join(&name);
-    let debug_bin = cwd.join("target").join("debug").join(&name);
-
-    // 1. Dogfood a freshly built canonical binary newer than current_exe.
-    let exe_mtime = std::fs::metadata(current_exe)
-        .and_then(|m| m.modified())
-        .ok();
-    for candidate in [&release_bin, &debug_bin] {
-        let Some(cand_mtime) = std::fs::metadata(candidate).and_then(|m| m.modified()).ok() else {
-            continue;
-        };
-        // Require a meaningfully newer candidate so same-second rebuilds
-        // during `cargo test` do not flap between binaries.
-        if exe_mtime.is_none_or(|exe_t| cand_mtime > exe_t) && candidate.exists() {
-            return candidate.clone();
-        }
-    }
-
-    // 2. current_exe is the worker binary.
-    if current_exe.exists() {
-        return current_exe.to_path_buf();
-    }
-
-    // 3. Platform fallback with EXE_SUFFIX.
-    if release_bin.exists() {
-        return release_bin;
-    }
-    if debug_bin.exists() {
-        return debug_bin;
-    }
-    current_exe.to_path_buf()
-}
-
 /// The MCP server handler.
 #[derive(Debug, Clone)]
 pub struct CastorMcpServer {
@@ -350,14 +290,6 @@ impl CastorMcpServer {
             params.timeout_ms = Some(clamp_timeout_ms(ms));
         }
         Ok(params)
-    }
-
-    /// Resolve the path to the castor worker binary (see
-    /// [`resolve_worker_bin_with`]).
-    fn resolve_worker_bin() -> std::path::PathBuf {
-        let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("castor"));
-        let cwd = std::env::current_dir().unwrap_or_default();
-        resolve_worker_bin_with(&exe, &cwd)
     }
 
     /// Sync-window disk-flush grace: resolve a task record right after the
@@ -449,151 +381,119 @@ impl CastorMcpServer {
             timeout_ms: params.timeout_ms,
         };
 
-        // Dispatch specs are inputs, not task outcomes: keep them out of the
-        // result directory so audit and telemetry never parse them as tasks.
-        let jobs_dir = state.tasks().join("jobs");
-        let _ = std::fs::create_dir_all(&jobs_dir);
-        let spec_path = jobs_dir.join(format!("job_{task_id}.json"));
-        let json_str = serde_json::to_string_pretty(&spec).unwrap_or_default();
-        if let Err(e) = std::fs::write(&spec_path, json_str) {
-            return CallToolResult::error(vec![ContentBlock::text(format!(
-                "Failed to write job spec: {e}"
-            ))]);
-        }
+        // Dispatch the job as an in-process worker task: no child process,
+        // no spec-file round-trip. The spawn registers the task's abort
+        // handle under its task id (cancel paths abort it by id), and the
+        // registry entry is removed when the task finishes.
+        let mut child = worker::spawn_in_process_worker(spec);
 
-        // Spawn detached worker process. Every stdio stream is explicitly
-        // redirected so none of the spawner's pipes can reach the child:
-        // stdin/stdout are NUL, stderr goes to the per-task worker log.
-        let bin = Self::resolve_worker_bin();
-        let mut cmd = tokio::process::Command::new(&bin);
-        cmd.arg("__worker").arg(&spec_path);
-        let log_file = jobs_dir.join(format!("worker_{task_id}.log"));
-        cmd.stdin(std::process::Stdio::null());
-        cmd.stdout(std::process::Stdio::null());
-        if let Ok(file) = std::fs::File::create(&log_file) {
-            cmd.stderr(std::process::Stdio::from(file));
-        } else {
-            cmd.stderr(std::process::Stdio::null());
-        }
-        #[cfg(unix)]
-        cmd.process_group(0);
-        #[cfg(windows)]
+        // Stamp the task with this process's pid and namespace: an in-process
+        // worker has no child pid, and the pid/scope pair tells every reader
+        // (including a status server across the Windows/WSL boundary sharing
+        // this state dir) that this task lives in this process.
         {
-            // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP: no console window
-            // and a detached process group.
-            cmd.creation_flags(0x0800_0200);
-            // Sever std-handle inheritance before spawning (see
-            // `crate::platform::clear_std_handle_inherit`); the child's
-            // explicit NUL/log-file redirects above are unaffected.
-            crate::platform::clear_std_handle_inherit();
+            let pid = std::process::id();
+            let scope = crate::platform::host_scope().to_string();
+            let _ = registry
+                .update(&task_id, |r| {
+                    r.pid = Some(pid);
+                    r.pid_scope = Some(scope);
+                })
+                .await;
         }
 
-        match cmd.spawn() {
-            Ok(mut child) => {
-                if let Some(pid) = child.id() {
-                    let scope = crate::platform::host_scope().to_string();
-                    let _ = registry
-                        .update(&task_id, |r| {
-                            r.pid = Some(pid);
-                            // Stamp the pid namespace atomically with the pid
-                            // itself: a reader (a status server across the
-                            // Windows/WSL boundary sharing this state dir) must
-                            // never observe a pid with no scope and assume it
-                            // is local to the reader's namespace.
-                            r.pid_scope = Some(scope);
-                        })
-                        .await;
-                }
+        // Zero-Turn Execution Contract: sync window for fast tasks.
+        // Configurable via CASTOR_SYNC_TIMEOUT_SECS (default 3, 0 = immediately background).
+        let sync_timeout_secs = std::env::var("CASTOR_SYNC_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(3);
 
-                // Zero-Turn Execution Contract: sync window for fast tasks.
-                // Configurable via CASTOR_SYNC_TIMEOUT_SECS (default 3, 0 = immediately background).
-                let sync_timeout_secs = std::env::var("CASTOR_SYNC_TIMEOUT_SECS")
-                    .ok()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(3);
+        if sync_timeout_secs > 0 {
+            let sync_dur = std::time::Duration::from_secs(sync_timeout_secs);
+            if let Ok(res) = tokio::time::timeout(sync_dur, &mut child).await {
+                let rec = Self::resolve_sync_window_record(&registry, &task_id).await;
 
-                if sync_timeout_secs > 0 {
-                    let sync_dur = std::time::Duration::from_secs(sync_timeout_secs);
-                    if let Ok(Ok(_)) = tokio::time::timeout(sync_dur, child.wait()).await {
-                        let rec = Self::resolve_sync_window_record(&registry, &task_id).await;
-
-                        // The child exited inside the sync window: never fall
-                        // through to the background ack below — that would
-                        // report `queued` / `ACTIVELY EXECUTING` for an
-                        // already-dead task.
-                        if let Some(r) = rec {
-                            match r.status {
-                                crate::task::registry::TaskStatus::Completed
-                                | crate::task::registry::TaskStatus::CompletedWithSalvage => {
-                                    let out = r.reason.unwrap_or_else(|| {
-                                        "Task completed successfully.".to_string()
-                                    });
-                                    return CallToolResult::success(vec![ContentBlock::text(out)]);
-                                }
-                                crate::task::registry::TaskStatus::RejectedDecomposition => {
-                                    let err = r.reason.unwrap_or_else(|| {
-                                        "Task rejected by decomposition gatekeeper.".to_string()
-                                    });
-                                    return CallToolResult::error(vec![ContentBlock::text(
-                                        format!("Decomposition rejected: {err}"),
-                                    )]);
-                                }
-                                crate::task::registry::TaskStatus::Failed => {
-                                    let err =
-                                        r.reason.unwrap_or_else(|| "Task failed.".to_string());
-                                    return CallToolResult::error(vec![ContentBlock::text(
-                                        format!("Task failed: {err}"),
-                                    )]);
-                                }
-                                crate::task::registry::TaskStatus::Cancelled => {
-                                    return CallToolResult::success(vec![ContentBlock::text(
-                                        format!("Task '{task_id}' was cancelled."),
-                                    )]);
-                                }
-                                // A terminal status we do not map above (or a
-                                // non-terminal one stamped by a worker that
-                                // already exited): report the record honestly
-                                // instead of claiming background execution.
-                                other => {
-                                    let reason = r.reason.unwrap_or_else(|| {
-                                        "Worker exited without a recorded outcome.".to_string()
-                                    });
-                                    return CallToolResult::error(vec![ContentBlock::text(
-                                        format!(
-                                            "Task '{task_id}' ended with status '{other}': {reason}"
-                                        ),
-                                    )]);
-                                }
-                            }
+                // The worker finished inside the sync window: never fall
+                // through to the background ack below — that would
+                // report `queued` / `ACTIVELY EXECUTING` for an
+                // already-dead task.
+                if let Some(r) = rec {
+                    match r.status {
+                        crate::task::registry::TaskStatus::Completed
+                        | crate::task::registry::TaskStatus::CompletedWithSalvage => {
+                            let out = match res {
+                                Ok(Ok(out)) if !out.is_empty() => out,
+                                _ => r.reason.clone().unwrap_or_else(|| {
+                                    "Task completed successfully.".to_string()
+                                }),
+                            };
+                            return CallToolResult::success(vec![ContentBlock::text(out)]);
                         }
-                        // The child exited but left no readable record: still
-                        // terminal — fail honestly rather than pretend the
-                        // task is running in the background.
-                        let _ = registry
-                            .transition(
-                                &task_id,
-                                crate::task::registry::TaskStatus::Failed,
-                                Some("Worker exited before recording a task status.".into()),
-                            )
-                            .await;
-                        return CallToolResult::error(vec![ContentBlock::text(format!(
-                            "Task '{task_id}' worker exited before recording a status."
-                        ))]);
+                        crate::task::registry::TaskStatus::RejectedDecomposition => {
+                            let err = r.reason.unwrap_or_else(|| {
+                                "Task rejected by decomposition gatekeeper.".to_string()
+                            });
+                            return CallToolResult::error(vec![ContentBlock::text(
+                                format!("Decomposition rejected: {err}"),
+                            )]);
+                        }
+                        crate::task::registry::TaskStatus::Failed => {
+                            let err =
+                                r.reason.unwrap_or_else(|| "Task failed.".to_string());
+                            return CallToolResult::error(vec![ContentBlock::text(
+                                format!("Task failed: {err}"),
+                            )]);
+                        }
+                        crate::task::registry::TaskStatus::Cancelled => {
+                            return CallToolResult::success(vec![ContentBlock::text(
+                                format!("Task '{task_id}' was cancelled."),
+                            )]);
+                        }
+                        // A terminal status we do not map above (or a
+                        // non-terminal one stamped by a worker that
+                        // already exited): report the record honestly
+                        // instead of claiming background execution.
+                        other => {
+                            let reason = r.reason.unwrap_or_else(|| {
+                                "Worker exited without a recorded outcome.".to_string()
+                            });
+                            return CallToolResult::error(vec![ContentBlock::text(
+                                format!(
+                                    "Task '{task_id}' ended with status '{other}': {reason}"
+                                ),
+                            )]);
+                        }
                     }
                 }
-            }
-            Err(e) => {
+                // The worker finished but left no readable record: still
+                // terminal — fail honestly rather than pretend the
+                // task is running in the background.
+                if let Err(e) = res {
+                    let msg = format!("Worker task failed: {e}");
+                    let _ = registry
+                        .transition(
+                            &task_id,
+                            crate::task::registry::TaskStatus::Failed,
+                            Some(msg.clone()),
+                        )
+                        .await;
+                    return CallToolResult::error(vec![ContentBlock::text(msg)]);
+                }
                 let _ = registry
                     .transition(
                         &task_id,
                         crate::task::registry::TaskStatus::Failed,
-                        Some(format!("Spawn failed: {e}")),
+                        Some("Worker exited before recording a task status.".into()),
                     )
                     .await;
                 return CallToolResult::error(vec![ContentBlock::text(format!(
-                    "Failed to spawn worker child: {e}"
+                    "Task '{task_id}' worker exited before recording a status."
                 ))]);
             }
+            // Sync window elapsed: the worker keeps running in the
+            // background; `child` is detached here and its registry entry
+            // is removed by `run_job_spec` when it finishes.
         }
 
         // Re-verify the status server is healthy right before returning background wait URLs.
@@ -686,11 +586,16 @@ impl CastorMcpServer {
                 let mut count = 0;
                 for t in tasks {
                     if !t.status.is_terminal() {
-                        // Never signal a pid from a foreign OS/pid namespace
-                        // (a shared Windows/WSL state dir): the recorded pid
-                        // means nothing here, and the local process wearing
-                        // that number is an unrelated innocent.
-                        kill_task_tree_if_local(t.pid, t.pid_scope.as_deref());
+                        // In-process workers are aborted through the
+                        // registry; foreign-pid tasks are never signalled
+                        // (a shared Windows/WSL state dir can carry a pid
+                        // from another namespace, and the local process
+                        // wearing that number is an unrelated innocent).
+                        if t.pid == Some(std::process::id()) {
+                            worker::abort_in_process_worker(&t.id);
+                        } else {
+                            kill_task_tree_if_local(t.pid, t.pid_scope.as_deref());
+                        }
                         // Idempotent cancel: never errors on a task whose
                         // worker reached a different terminal state first.
                         let _ = registry
@@ -699,6 +604,8 @@ impl CastorMcpServer {
                         count += 1;
                     }
                 }
+                // Abort any remaining in-process workers with no live record.
+                worker::abort_all_in_process_workers();
                 // Reap any stale slots left behind by killed workers.
                 let _ = gate.reap_slots();
                 CallToolResult::success(vec![ContentBlock::text(format!(
@@ -745,8 +652,13 @@ impl CastorMcpServer {
                         ))]);
                     }
                 };
-                // Foreign-scope pids are never signalled (see cancel_all).
-                kill_task_tree_if_local(rec.pid, rec.pid_scope.as_deref());
+                // An in-process worker is aborted through the registry; a
+                // foreign-scope pid is never signalled (see cancel_all).
+                if rec.pid == Some(std::process::id()) {
+                    worker::abort_in_process_worker(task_id);
+                } else {
+                    kill_task_tree_if_local(rec.pid, rec.pid_scope.as_deref());
+                }
                 // Idempotent cancel: stamps terminal `cancelled` + `ended_at`
                 // on the disk mirror (what the Trace UI reads) even if the
                 // worker races to a different terminal state concurrently, and
@@ -889,14 +801,17 @@ impl CastorMcpServer {
     }
 }
 
-/// Kill a task's worker process tree unless its pid belongs to a foreign
-/// OS/pid namespace. A state dir shared across the Windows/WSL boundary can
-/// carry a record whose `pid` names a process on the *other* OS: probing or
-/// signalling it here would hit an unrelated local process wearing the same
-/// number (or fail outright). `None` scopes are legacy records, assumed
-/// local.
+/// Kill a task's worker process tree unless its pid belongs to this process
+/// or a foreign OS/pid namespace. A state dir shared across the
+/// Windows/WSL boundary can carry a record whose `pid` names a process on
+/// the *other* OS: probing or signalling it here would hit an unrelated
+/// local process wearing the same number (or fail outright). `None` scopes
+/// are legacy records, assumed local. A pid equal to this process is a
+/// no-op: in-process workers are cancelled through the abort registry in
+/// [`crate::mcp::worker`], never by killing the MCP server itself.
 fn kill_task_tree_if_local(pid: Option<u32>, scope: Option<&str>) {
     if let Some(pid) = pid
+        && pid != std::process::id()
         && crate::platform::pid_scope_is_local(scope)
     {
         crate::platform::kill_process_tree(pid);
@@ -1582,91 +1497,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // ------------------------------------------------------------------
-    // Worker-binary resolution: EXE_SUFFIX-aware fallbacks plus fresh
-    // release dogfooding (the dev_swap_binary.ps1 hot-swap flow).
-    // ------------------------------------------------------------------
-
-    #[test]
-    fn resolve_worker_bin_prefers_newer_canonical_release_binary() {
-        let dir = std::env::temp_dir().join(format!(
-            "castor_resolve_bin_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("target/release")).unwrap();
-        std::fs::create_dir_all(dir.join("fake_deps")).unwrap();
-
-        let name = worker_bin_name();
-        // current_exe: a deps/ test binary stand-in.
-        let exe = dir.join("fake_deps").join("castor_test_exe");
-        std::fs::write(&exe, b"old test binary").unwrap();
-
-        let release = dir.join("target/release").join(&name);
-
-        // No canonical binary yet: current_exe wins (historical behavior).
-        assert_eq!(resolve_worker_bin_with(&exe, &dir), exe);
-
-        // A freshly built canonical release binary NEWER than current_exe
-        // is dogfooded by spawned __worker processes. Use explicit mtimes so
-        // coarse-granularity filesystems never tie or spin.
-        let base = std::time::SystemTime::now();
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&exe)
-            .unwrap()
-            .set_modified(base)
-            .unwrap();
-        std::fs::write(&release, b"fresh release binary").unwrap();
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&release)
-            .unwrap()
-            .set_modified(base + std::time::Duration::from_secs(10))
-            .unwrap();
-        assert_eq!(resolve_worker_bin_with(&exe, &dir), release);
-
-        // An OLDER canonical binary must NOT displace a live current_exe
-        // (e.g. a stale target/release after an installed copy upgrade).
-        std::fs::write(&exe, b"newer installed binary").unwrap();
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&exe)
-            .unwrap()
-            .set_modified(base + std::time::Duration::from_secs(20))
-            .unwrap();
-        assert_eq!(resolve_worker_bin_with(&exe, &dir), exe);
-
-        // A missing current_exe falls back to the EXE_SUFFIX canonical path.
-        let missing = dir.join("fake_deps").join("gone");
-        assert_eq!(resolve_worker_bin_with(&missing, &dir), release);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn resolve_worker_bin_uses_exe_suffix_candidates() {
-        // The fallback candidates must carry the platform executable suffix
-        // (`.exe` on Windows) so a spawned worker can actually exec them.
-        let name = worker_bin_name();
-        if cfg!(windows) {
-            assert!(
-                name.ends_with(".exe"),
-                "worker bin name must carry .exe: {name}"
-            );
-        } else {
-            assert_eq!(name, "castor");
-        }
-        // resolve_worker_bin() itself must always yield an existing path or
-        // the unmodified current_exe (never a suffix-less castor).
-        let bin = CastorMcpServer::resolve_worker_bin();
-        assert!(bin.exists() || bin.to_string_lossy().ends_with(&name));
-    }
-
     /// Seed a task record whose pid belongs to a foreign OS/pid namespace and
     /// whose pid (1) would look ALIVE to a local probe. A scope-blind kill
     /// path would `kill_process_tree(1)`; the scope guard must skip it while
@@ -1700,6 +1530,16 @@ mod tests {
         assert!(crate::platform::pid_scope_is_local(None));
         // Inert foreign call: must not panic or signal anything.
         kill_task_tree_if_local(Some(1), Some("foreign-os"));
+    }
+
+    #[test]
+    fn kill_task_tree_if_local_never_signals_this_process() {
+        // A task record stamped with this process's pid names an in-process
+        // worker: cancellation goes through the abort registry, and the
+        // kill path must be a safe no-op (signalling our own pid would take
+        // down the MCP server). Local scope makes this the dangerous case.
+        kill_task_tree_if_local(Some(std::process::id()), Some(crate::platform::host_scope()));
+        kill_task_tree_if_local(Some(std::process::id()), None);
     }
 
     #[tokio::test]
@@ -2011,15 +1851,6 @@ mod tests {
         let line = format_live_turn_status(&state, &rec).expect("must yield a line");
         assert!(line.contains("last_tool=read_file"), "{line}");
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// `resolve_worker_bin` always yields an existing path: with the real
-    /// test binary present it resolves to a path that exists (the dogfood
-    /// candidate, the current exe, or a platform fallback).
-    #[test]
-    fn resolve_worker_bin_returns_existing_path() {
-        let bin = CastorMcpServer::resolve_worker_bin();
-        assert!(bin.exists(), "resolved worker bin must exist: {}", bin.display());
     }
 
     /// path. The state-dir / config-load failure branches are exercised by

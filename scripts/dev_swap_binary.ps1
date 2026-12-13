@@ -16,9 +16,8 @@
       3. Runs `cargo build --release`, writing a fresh
          `target/release/castor.exe` live.
 
-    Because `resolve_worker_bin` prefers a canonical target/release binary
-    newer than the running `current_exe`, spawned `__worker` processes pick
-    up the fresh binary automatically — no MCP server restart needed.
+    Dispatched tasks run as in-process workers inside the MCP server, so
+    the fresh binary is picked up on the next MCP server restart.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File scripts/dev_swap_binary.ps1

@@ -123,12 +123,6 @@ pub enum Command {
         #[arg(long, default_value = "3")]
         hold_secs: u64,
     },
-    /// (internal) background worker process for a dispatched task
-    #[command(name = "__worker", hide = true)]
-    __Worker {
-        /// Path to the JSON JobSpec file
-        spec_path: String,
-    },
 }
 
 #[derive(Debug, clap::Args)]
@@ -756,49 +750,6 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             println!("HELD");
             tokio::time::sleep(std::time::Duration::from_secs(hold_secs)).await;
             guard.release();
-        }
-        Command::__Worker { spec_path } => {
-            let _ = tracing_subscriber::fmt()
-                .with_writer(std::io::stderr)
-                .with_env_filter(
-                    tracing_subscriber::EnvFilter::try_from_default_env()
-                        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-                )
-                .try_init();
-            let loaded = config::load().map_err(|e| format!("config: {e}"))?;
-            let state = state::StateDir::from_config(&loaded.config);
-            let _ = state.ensure();
-            let raw = std::fs::read_to_string(&spec_path)
-                .map_err(|e| format!("cannot read job spec {spec_path}: {e}"))?;
-            let spec: mcp::worker::JobSpec = serde_json::from_str(&raw)
-                .map_err(|e| format!("invalid job spec JSON {spec_path}: {e}"))?;
-            let task_id_clone = spec.task_id.clone();
-            let state_clone = state.clone();
-            let prev_hook = std::panic::take_hook();
-            std::panic::set_hook(Box::new(move |info| {
-                let err_msg = format!("Worker panicked: {info}");
-                let task_file = state_clone
-                    .tasks()
-                    .join(format!("task_{task_id_clone}.json"));
-                if let Ok(raw) = std::fs::read_to_string(&task_file)
-                    && let Ok(mut rec) = serde_json::from_str::<serde_json::Value>(&raw)
-                {
-                    let now = now_epoch_ms();
-                    rec["status"] = serde_json::json!("failed");
-                    rec["reason"] = serde_json::json!(err_msg);
-                    rec["ended_at"] = serde_json::json!(now);
-                    // Only write when serialization succeeds: a failed
-                    // serialization must never blank the task record with an
-                    // empty file.
-                    if let Ok(serialized) = serde_json::to_string_pretty(&rec) {
-                        let _ = crate::tools::fs::atomic_write(&task_file, &serialized);
-                    }
-                }
-                prev_hook(info);
-            }));
-            mcp::worker::run_job(&spec, &state, &loaded.config)
-                .await
-                .map_err(|e| format!("worker failed: {e}"))?;
         }
     }
     Ok(())
@@ -1803,54 +1754,6 @@ mod tests {
                 rmcp::service::ServerInitializeError::ConnectionClosed(_)
             ),
             "closed duplex half must yield ConnectionClosed, got: {err:?}"
-        );
-    }
-
-
-    #[tokio::test]
-    async fn run_with_worker_invalid_spec_json_is_typed_error() {
-        // A job spec file that is not valid JSON fails fast with the typed
-        // `invalid job spec JSON` error (the panic-hook install path is
-        // never reached).
-        let (dir, _guard) = clean_tmp_dir();
-        let state = state::StateDir::new(dir.clone());
-        state.ensure().unwrap();
-        let spec_path = dir.join("bad_job.json");
-        std::fs::write(&spec_path, "{ not json").unwrap();
-        let _lock = ENV_LOCK.lock().await;
-        // SAFETY: serialized env mutation, see the sibling test.
-        let prev = std::env::var("CASTOR_STATE_DIR").ok();
-        unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
-        let res = run_with(Cli::parse_from([
-            "castor",
-            "__worker",
-            spec_path.to_str().unwrap(),
-        ]))
-        .await;
-        match prev {
-            Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
-            None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
-        }
-        let err = res.unwrap_err().to_string();
-        assert!(err.contains("invalid job spec JSON"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn run_with_worker_missing_spec_is_a_typed_error() {
-        // The `__worker` arm fails fast (typed error, no panic) when the
-        // job spec file does not exist.
-        let (dir, _guard) = clean_tmp_dir();
-        let missing = dir.join("no_such_job.json");
-        let res = run_with(Cli::parse_from([
-            "castor",
-            "__worker",
-            missing.to_str().unwrap(),
-        ]))
-        .await;
-        let err = res.unwrap_err().to_string();
-        assert!(
-            err.contains("cannot read job spec") || err.contains("config:"),
-            "{err}"
         );
     }
 }

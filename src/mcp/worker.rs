@@ -1,10 +1,9 @@
-//! Background worker process implementation for Castor coworker tasks.
+//! In-process background worker for Castor coworker tasks.
 //!
-//! When a task is dispatched, the MCP server spawns a detached worker process:
-//!
-//! ```bash
-//! castor __worker <path-to-job-spec.json>
-//! ```
+//! Dispatched jobs run as in-process tokio tasks inside the MCP server
+//! (spawned by `crate::mcp::handle_coworker`); the process-local registry
+//! below maps each live task id to its [`tokio::task::AbortHandle`] so
+//! cancel paths can abort a job by id.
 //!
 //! **Prompt composition (KV prefix stability).** The system prompt is a pure
 //! function of the *workspace* (static persona + `[Workspace]` root + the
@@ -17,7 +16,7 @@
 //! cached prefix.
 //!
 //! The worker:
-//! 1. Loads the [`JobSpec`].
+//! 1. Takes a [`JobSpec`] directly (no intermediate serialization).
 //! 2. Runs the DGI gatekeeper classification; a rejected dispatch fails
 //!    fast before any lease is held.
 //! 3. Acquires an execution slot from the FIFO [`TaskGate`] (a queued task
@@ -28,9 +27,9 @@
 //! 7. Mirrors terminal status (`Completed` or `Failed`) to [`TaskRegistry`].
 //! 8. Releases the slot (RAII `SlotGuard`) on every exit path.
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::config::Config;
@@ -44,27 +43,77 @@ use crate::task::semaphore::{GateError, TaskGate};
 use crate::tools::CompositeExecutor;
 use crate::tools::extensions::ExtensionBridge;
 
-/// A serialized job specification written by the MCP spawner for the detached worker.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A dispatched job specification, consumed directly by the in-process
+/// worker task (no serialization round-trip).
+#[derive(Debug, Clone)]
 pub struct JobSpec {
     pub task_id: String,
     pub prompt: String,
     pub cwd: String,
     pub session_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extensions: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skills: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_command: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
 }
 
 fn now_epoch_ms() -> u64 {
     crate::platform::now_epoch_ms()
+}
+
+/// Serializes every test that mutates `CASTOR_STATE_DIR` (the process
+/// environment is global, and the config load memoizes on it).
+#[cfg(test)]
+fn state_dir_env_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    &LOCK
+}
+
+/// Process-local registry of the in-flight in-process worker tasks, keyed by
+/// task id. Cancel paths abort a live worker through this map; every entry
+/// is removed when its task finishes.
+fn worker_registry() -> &'static Mutex<HashMap<String, tokio::task::AbortHandle>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<String, tokio::task::AbortHandle>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Register the abort handle of the currently running worker task under its
+/// task id. Call as the first statement of an in-process worker task so
+/// cancel paths can abort it by id.
+pub fn register_in_process_worker(task_id: &str, handle: tokio::task::AbortHandle) {
+    if let Ok(mut map) = worker_registry().lock() {
+        map.insert(task_id.to_string(), handle);
+    }
+}
+
+/// Abort a worker task by id (no-op when no such task is in flight).
+pub fn abort_in_process_worker(task_id: &str) {
+    let handle = worker_registry()
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(task_id));
+    if let Some(handle) = handle {
+        handle.abort();
+    }
+}
+
+/// Abort every in-flight worker task and clear the registry (cancel-all
+/// paths).
+pub fn abort_all_in_process_workers() {
+    if let Ok(mut map) = worker_registry().lock() {
+        for (_, handle) in map.drain() {
+            handle.abort();
+        }
+    }
+}
+
+/// Drop a registry entry without aborting (used when a worker task finishes
+/// on its own, so its abort handle never lingers).
+pub fn remove_in_process_worker(task_id: &str) {
+    if let Ok(mut map) = worker_registry().lock() {
+        map.remove(task_id);
+    }
 }
 
 /// Resolve the wall-clock deadline for a job: `spec.timeout_ms` when set
@@ -287,9 +336,33 @@ impl Drop for HeartbeatGuard {
     }
 }
 
-/// Execute a job specification against the real local engine.
-pub async fn run_job(spec: &JobSpec, state: &StateDir, config: &Config) -> Result<String, String> {
-    let registry = TaskRegistry::new(state);
+/// Execute a job specification as an in-process worker task: register the
+/// task's abort handle (cancel paths abort it by id) and run [`run_job`].
+/// The entry is removed once the job finishes, so the registry holds only
+/// live workers.
+pub async fn run_job_spec(spec: JobSpec) -> Result<String, String> {
+    let task_id = spec.task_id.clone();
+    let result = run_job(&spec).await;
+    remove_in_process_worker(&task_id);
+    result
+}
+
+/// Spawn a [`JobSpec`] as an in-process worker task and return its
+/// `JoinHandle`. The task registers its own abort handle under the task id
+/// as its first statement (so cancel paths can abort it by id), and the
+/// registry entry is removed when the task finishes.
+pub fn spawn_in_process_worker(spec: JobSpec) -> tokio::task::JoinHandle<Result<String, String>> {
+    tokio::spawn(run_job_spec(spec))
+}
+
+/// Execute a job specification against the real local engine, loading the
+/// effective config and state dir for this dispatch (the in-process worker
+/// runs inside the MCP server, so there is no spawner-supplied context).
+pub async fn run_job(spec: &JobSpec) -> Result<String, String> {
+    let loaded = crate::config::load().map_err(|e| format!("Config error: {e}"))?;
+    let config = loaded.config;
+    let state = StateDir::from_config(&config);
+    let registry = TaskRegistry::new(&state);
     let now = now_epoch_ms();
     let _ = registry
         .update(&spec.task_id, |r| {
@@ -300,7 +373,7 @@ pub async fn run_job(spec: &JobSpec, state: &StateDir, config: &Config) -> Resul
         .await;
     let _heartbeat = HeartbeatGuard::spawn(registry.clone(), spec.task_id.clone());
 
-    let lc = crate::engine::EngineLifecycle::new(config, state);
+    let lc = crate::engine::EngineLifecycle::new(&config, &state);
     if let Err(e) = lc.ensure_running().await {
         // Wedge-heal: the engine failed its readiness gate (dead, or wedged
         // behind a health endpoint that cannot serve the configured model).
@@ -358,7 +431,7 @@ pub async fn run_job(spec: &JobSpec, state: &StateDir, config: &Config) -> Resul
             return Err(err_msg);
         }
     };
-    run_job_with_engine(spec, state, &effective_config, &engine).await
+    run_job_with_engine(spec, &state, &effective_config, &engine).await
 }
 
 /// Execute a job specification with a provided [`ChatEngine`] (supports mock engines in tests).
@@ -1267,6 +1340,20 @@ mod tests {
             .await
             .unwrap();
 
+        // The production `run_job` path loads config from `CASTOR_STATE_DIR`:
+        // pin it to this temp dir with a hermetic config (no launch command,
+        // an unreachable engine URL) so the boot readiness gate fails fast.
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"launch_command": null, "base_url": "http://127.0.0.1:1/v1"}"#,
+        )
+        .unwrap();
+        let _lock = state_dir_env_lock().lock().await;
+        // SAFETY: the lock serializes env mutation; no concurrent test
+        // reads the environment while the pin is held.
+        let prev = std::env::var("CASTOR_STATE_DIR").ok();
+        unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
+
         let spec = JobSpec {
             task_id: task_id.clone(),
             prompt: "failing boot task".into(),
@@ -1279,18 +1366,131 @@ mod tests {
             timeout_ms: None,
         };
 
-        let mut config = default_test_config(&dir);
-        config.launch_command = None;
-        config.ports.engine = 0;
-        config.base_url = None;
+        let res = run_job(&spec).await;
 
-        let res = run_job(&spec, &state, &config).await;
+        match prev {
+            Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
+            None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
+        }
+
         assert!(res.is_err());
         assert!(res.unwrap_err().contains("Engine auto-boot failed"));
 
         let rec = registry.get(&task_id).await.expect("task record exists");
         assert_eq!(rec.status, TaskStatus::Failed);
         assert!(rec.reason.unwrap().contains("Engine auto-boot failed"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `abort_in_process_worker` aborts a live in-process task cleanly:
+    /// the spawned task parks forever, its abort handle is registered under
+    /// the task id, and the abort drops it without ever completing.
+    #[tokio::test]
+    async fn abort_in_process_worker_aborts_a_live_task() {
+        let handle = tokio::spawn(std::future::pending::<()>());
+        register_in_process_worker("abort_target", handle.abort_handle());
+
+        abort_in_process_worker("abort_target");
+
+        let join = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("the aborted task must finish promptly")
+            .expect_err("an aborted task surfaces as a JoinError");
+        assert!(join.is_cancelled());
+        // The entry is gone: a second abort is a clean no-op.
+        abort_in_process_worker("abort_target");
+    }
+
+    /// `abort_all_in_process_workers` aborts every registered worker and
+    /// empties the registry; the map is reusable for later dispatches.
+    #[tokio::test]
+    async fn abort_all_in_process_workers_clears_the_registry() {
+        let h1 = tokio::spawn(std::future::pending::<()>());
+        let h2 = tokio::spawn(std::future::pending::<()>());
+        register_in_process_worker("abort_all_a", h1.abort_handle());
+        register_in_process_worker("abort_all_b", h2.abort_handle());
+
+        abort_all_in_process_workers();
+
+        for h in [h1, h2] {
+            let join = tokio::time::timeout(std::time::Duration::from_secs(5), h)
+                .await
+                .expect("both tasks must be aborted")
+                .expect_err("an aborted task surfaces as a JoinError");
+            assert!(join.is_cancelled());
+        }
+        assert!(worker_registry().lock().unwrap().is_empty());
+
+        // The registry is reusable: a fresh registration/removal cycle works.
+        let h3 = tokio::spawn(std::future::pending::<()>());
+        register_in_process_worker("abort_all_c", h3.abort_handle());
+        remove_in_process_worker("abort_all_c");
+        assert!(worker_registry().lock().unwrap().is_empty());
+        h3.abort();
+    }
+
+    /// End-to-end in-process dispatch: `spawn_in_process_worker` runs the
+    /// job inside this process (no child binary) — the task record reaches a
+    /// terminal state and the worker registry drains. A dispatch whose engine
+    /// is unreachable fails fast with a typed error, which is exactly the
+    /// observable proof that the spec executed in-process.
+    #[tokio::test]
+    async fn spawn_in_process_worker_completes_without_a_child_process() {
+        let (state, dir, _guard) = tmp_state();
+        let registry = TaskRegistry::new(&state);
+        let task_id = registry
+            .create("in-process dispatch", dir.to_str().unwrap(), "sess_inproc")
+            .await
+            .unwrap();
+
+        // Pin the config `run_job` loads: an unreachable engine (closed
+        // port, no launch command, DGI off) makes the session fail fast and
+        // deterministically.
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"launch_command": null, "base_url": "http://127.0.0.1:1/v1", "dgi_enabled": false}"#,
+        )
+        .unwrap();
+        let _lock = state_dir_env_lock().lock().await;
+        // SAFETY: the lock serializes env mutation; no concurrent test reads
+        // the environment while the pin is held.
+        let prev = std::env::var("CASTOR_STATE_DIR").ok();
+        unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
+
+        let spec = JobSpec {
+            task_id: task_id.clone(),
+            prompt: "in-process dispatch".to_string(),
+            cwd: dir.to_str().unwrap().to_string(),
+            session_id: "sess_inproc".to_string(),
+            reasoning_effort: None,
+            extensions: None,
+            skills: None,
+            test_command: None,
+            timeout_ms: Some(10_000),
+        };
+
+        let handle = spawn_in_process_worker(spec);
+        let res = tokio::time::timeout(std::time::Duration::from_secs(30), handle)
+            .await
+            .expect("the in-process worker must finish within the test budget");
+        let inner = res.expect("the worker task itself must not panic or hang");
+        let err = inner.expect_err("an unreachable engine must fail the dispatch");
+        assert!(
+            err.contains("Engine auto-boot failed"),
+            "the failure must name the engine boot gate: {err}"
+        );
+
+        match prev {
+            Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
+            None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
+        }
+
+        // The task record is terminal (the worker mirrored the failure) and
+        // the registry holds no lingering entry for it.
+        let rec = registry.get(&task_id).await.expect("task record exists");
+        assert!(rec.status.is_terminal(), "status must be terminal: {}", rec.status);
+        assert!(worker_registry().lock().unwrap().get(&task_id).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

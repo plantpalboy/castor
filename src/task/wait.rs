@@ -360,6 +360,12 @@ async fn reconcile_dead_worker(reg: &TaskRegistry, id: &str) -> Option<TaskRecor
         return None;
     }
     let pid = rec.pid?;
+    // An in-process worker's pid is this process: it is always alive from
+    // the probe's point of view, and cancelling it goes through the abort
+    // registry, never the dead-worker reconciliation.
+    if pid == std::process::id() {
+        return None;
+    }
     if !crate::platform::pid_scope_is_local(rec.pid_scope.as_deref()) {
         return None;
     }
@@ -478,9 +484,12 @@ async fn cancel_all_handler(State(server): State<StatusServer>) -> Response {
     let mut cancelled: Vec<String> = Vec::new();
     for t in tasks {
         if !t.status.is_terminal() {
-            // Never signal a foreign-scope pid (shared Windows/WSL state
-            // dir): the recorded pid names a process in another namespace.
-            if let Some(pid) = t.pid
+            // In-process workers are aborted through the registry; foreign
+            // or legacy pids are only signalled when local-scope (a shared
+            // Windows/WSL state dir can carry a pid from another namespace).
+            if t.pid == Some(std::process::id()) {
+                crate::mcp::worker::abort_in_process_worker(&t.id);
+            } else if let Some(pid) = t.pid
                 && crate::platform::pid_scope_is_local(t.pid_scope.as_deref())
             {
                 crate::platform::kill_process_tree(pid);
@@ -1432,6 +1441,39 @@ mod tests {
         assert_eq!(
             v["status"], "executing",
             "a foreign-scope pid must never be declared dead: {body}"
+        );
+    }
+
+    /// A task record stamped with this process's pid names an in-process
+    /// worker: the dead-worker reconciler must treat it as alive (the
+    /// process is, trivially) and leave the record non-terminal — canceling
+    /// it goes through the abort registry, not orphan reconciliation.
+    #[tokio::test]
+    async fn self_pid_task_is_never_reconciled_as_dead() {
+        let (state, _guard) = tmp_state();
+        let server = StatusServer::new(&state);
+        let reg = server.inner.registry.clone();
+        let addr = server.serve_ephemeral().await.unwrap();
+
+        let id = reg.create("in-process worker", "/tmp", "sc").await.unwrap();
+        let _ = reg
+            .transition(&id, TaskStatus::Executing, None)
+            .await
+            .unwrap();
+        let _ = reg
+            .update(&id, |r| {
+                r.pid = Some(std::process::id());
+                r.pid_scope = Some(crate::platform::host_scope().to_string());
+            })
+            .await
+            .unwrap();
+
+        let (status, body) = http_get(&addr, &format!("/task/{id}/status")).await;
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            v["status"], "executing",
+            "a self-pid task must never reconcile to failed: {body}"
         );
     }
 
