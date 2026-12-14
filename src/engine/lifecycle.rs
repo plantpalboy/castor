@@ -165,6 +165,11 @@ pub struct EngineLifecycle {
     client: reqwest::Client,
     child: Mutex<Option<tokio::process::Child>>,
     boot_timeout: Duration,
+    /// Interval between boot-readiness polls and stop-verification polls.
+    poll_interval: Duration,
+    /// How long `stop()` waits for the recorded process tree to die after the
+    /// kill signal before reporting failure.
+    stop_verify_timeout: Duration,
     state_dir: StateDir,
 }
 
@@ -190,12 +195,27 @@ impl EngineLifecycle {
             client,
             child: Mutex::new(None),
             boot_timeout,
+            poll_interval: BOOT_POLL,
+            stop_verify_timeout: STOP_VERIFY_TIMEOUT,
             state_dir: state.clone(),
         }
     }
 
     pub fn with_boot_timeout(mut self, d: Duration) -> Self {
         self.boot_timeout = d;
+        self
+    }
+
+    /// Test seam: interval between boot-readiness and stop-verification polls.
+    pub fn with_poll_interval(mut self, d: Duration) -> Self {
+        self.poll_interval = d;
+        self
+    }
+
+    /// Test seam: how long `stop()` waits for the recorded process tree to
+    /// die after the kill signal before reporting failure.
+    pub fn with_stop_verify_timeout(mut self, d: Duration) -> Self {
+        self.stop_verify_timeout = d;
         self
     }
 
@@ -477,7 +497,7 @@ impl EngineLifecycle {
                 Ok(()) => return Ok(()),
                 Err(error) => detail = error.to_string(),
             }
-            tokio::time::sleep(BOOT_POLL).await;
+            tokio::time::sleep(self.poll_interval).await;
         }
         Err(LifecycleError::BootTimeout {
             secs: self.boot_timeout.as_secs(),
@@ -657,7 +677,7 @@ impl EngineLifecycle {
                     detail,
                 });
             }
-            tokio::time::sleep(BOOT_POLL).await;
+            tokio::time::sleep(self.poll_interval).await;
         }
     }
 
@@ -880,13 +900,13 @@ impl EngineLifecycle {
                 .status()
                 .await;
         }
-        let deadline = tokio::time::Instant::now() + STOP_VERIFY_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + self.stop_verify_timeout;
         while tokio::time::Instant::now() < deadline {
             if !self.canary().await {
                 self.remove_pid_record();
                 return Ok(());
             }
-            tokio::time::sleep(BOOT_POLL).await;
+            tokio::time::sleep(self.poll_interval).await;
         }
         Err(LifecycleError::Stop(format!(
             "port-owner pid(s) {:?} still serving the engine on port {port} after kill",
@@ -971,7 +991,7 @@ impl EngineLifecycle {
             }
             let deadline = tokio::time::Instant::now() + UNIX_TERM_GRACE;
             while tokio::time::Instant::now() < deadline && crate::platform::pid_alive(pid) {
-                tokio::time::sleep(BOOT_POLL).await;
+                tokio::time::sleep(self.poll_interval).await;
             }
             if crate::platform::pid_alive(pid) {
                 unsafe {
@@ -981,7 +1001,7 @@ impl EngineLifecycle {
         }
 
         // Verify exit and clear the record.
-        let deadline = tokio::time::Instant::now() + STOP_VERIFY_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + self.stop_verify_timeout;
         while tokio::time::Instant::now() < deadline {
             // Reap an in-process child if we still hold one.
             {
@@ -996,7 +1016,7 @@ impl EngineLifecycle {
                 self.remove_pid_record();
                 return Ok(());
             }
-            tokio::time::sleep(BOOT_POLL).await;
+            tokio::time::sleep(self.poll_interval).await;
         }
         self.remove_pid_record();
         Err(LifecycleError::Stop(format!(
@@ -1290,14 +1310,13 @@ pub(crate) async fn readiness(config: &Config, client: &reqwest::Client) -> Resu
         .filter(|s| !s.is_empty() && *s != "auto");
 
     // Health path: probe every candidate location and keep the strongest
-    // evidence. A 200 `{"status": "ok"}` means ready immediately. The most
-    // informative non-ok response (first success-status probe, else the last
-    // one) is recorded so the fallthrough error stays honest about what the
-    // engine actually reported — readiness evidence is never silently
-    // swallowed by a later, less informative candidate's 404.
+    // evidence. A 200 `{"status": "ok"}` means ready immediately; when the
+    // engine then rejects the configured model, that rejection replaces the
+    // recorded evidence so the fallthrough error names the real blocker —
+    // readiness evidence is never silently swallowed by a later, less
+    // informative candidate's 404.
     let health_urls = super::backend::health_candidates(config);
     let mut health_evidence: Option<String> = None;
-    let mut first_evidence: Option<String> = None;
     // Every candidate is probed concurrently; evidence keeps candidate order
     // so the error message stays deterministic regardless of probe completion.
     let results = futures_util::future::join_all(health_urls.iter().map(|url| {
@@ -1330,8 +1349,8 @@ pub(crate) async fn readiness(config: &Config, client: &reqwest::Client) -> Resu
                 } else {
                     format!("health {status} from {url}: {shown}")
                 };
-                if first_evidence.is_none() {
-                    first_evidence = Some(detail.clone());
+                if health_evidence.is_none() {
+                    health_evidence = Some(detail.clone());
                 }
                 if status.is_success() {
                     let value: Value = match serde_json::from_str(&body) {
@@ -1362,8 +1381,8 @@ pub(crate) async fn readiness(config: &Config, client: &reqwest::Client) -> Resu
             }
             None => {
                 let detail = format!("health request to {url} failed: {shown}");
-                if first_evidence.is_none() {
-                    first_evidence = Some(detail);
+                if health_evidence.is_none() {
+                    health_evidence = Some(detail);
                 }
             }
         }
@@ -1472,7 +1491,6 @@ pub(crate) async fn readiness(config: &Config, client: &reqwest::Client) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Ports;
     use axum::Json;
     use axum::Router;
     use axum::response::IntoResponse;
@@ -1537,54 +1555,12 @@ mod tests {
     }
 
     fn test_config(state: &StateDir, launch: Option<&str>, stop: Option<&str>) -> Config {
-        Config {
-            model: Some("test-model".into()),
-            base_url: None,
-            api_key: None,
-            launch_command: launch.map(String::from),
-            stop_command: stop.map(String::from),
-            launch_command_windows: None,
-            launch_command_linux: None,
-            launch_command_macos: None,
-            stop_command_windows: None,
-            stop_command_linux: None,
-            stop_command_macos: None,
-            max_context: None,
-            ports: Ports {
-                engine: 0,
-                status: 0,
-            },
-            max_concurrent_tasks: 1,
-            tool_prefix: String::new(),
-            searxng_url: None,
-            brave_api_key: None,
-            boot_timeout_secs: 180,
-            dgi_enabled: true,
-            dgi_reject_margin: 1.5,
-            dgi_bypass_warm_session: false,
-            dgi_reasoning_effort: "low".to_string(),
-            dgi_timeout_secs: 30,
-            dgi_fail_open: false,
-            reasoning_open_tag: concat!("<th", "ink>").to_string(),
-            reasoning_close_tag: concat!("</th", "ink>").to_string(),
-            turn_timeout_secs: 600,
-            max_turn_reasoning_tokens: 16384,
-            tool_spill_bytes: 16384,
-            workspace_skeleton_prefix: true,
-            dgi_admit_cache_size: 256,
-            bash_timeout_ms: 30_000,
-            bash_bg_promote_on_timeout: true,
-            bash_bg_finish_nudges: 3,
-            ast_gate_mode: crate::config::AstGateMode::SpanWorsening,
-            cpg_cache_enabled: true,
-            compaction_precompute_lead_tokens: 60_000,
-            compaction_tail_share: 0.4,
-            web_search_timeout_secs: 10,
-            session_archive_after_days: 7,
-            session_compression_level: 19,
-            extra_body: None,
-            state_dir: state.root().to_path_buf(),
-        }
+        let mut config = super::super::test_config();
+        config.model = Some("test-model".into());
+        config.launch_command = launch.map(String::from);
+        config.stop_command = stop.map(String::from);
+        config.state_dir = state.root().to_path_buf();
+        config
     }
 
     /// Mock engine: /v1/models returns 404 until `ready_after` requests have
@@ -1732,7 +1708,8 @@ mod tests {
         let (_base, port) = start_mock(vec!["test-model".into()], 0).await;
         let mut cfg = test_config(&state, None, None);
         cfg.ports.engine = port;
-        let lc = EngineLifecycle::new(&cfg, &state);
+        let lc = EngineLifecycle::new(&cfg, &state)
+                .with_poll_interval(Duration::from_millis(20));
         assert!(lc.canary().await);
 
         // A healthy engine that does not list the configured id is not healthy.
@@ -1754,7 +1731,10 @@ mod tests {
         let mut cfg = test_config(&state, None, None);
         cfg.model = Some("auto".into());
         cfg.ports.engine = port;
-        assert!(EngineLifecycle::new(&cfg, &state).canary().await);
+        assert!(EngineLifecycle::new(&cfg, &state)
+            .with_poll_interval(Duration::from_millis(20))
+                .canary()
+                .await);
 
         // `model = None`: same adaptive behavior.
         let mut cfg2 = test_config(&state, None, None);
@@ -1774,7 +1754,10 @@ mod tests {
         let mut cfg = test_config(&state, None, None);
         cfg.model = Some("auto".into());
         cfg.ports.engine = port;
-        assert!(!EngineLifecycle::new(&cfg, &state).canary().await);
+        assert!(!EngineLifecycle::new(&cfg, &state)
+            .with_poll_interval(Duration::from_millis(20))
+                .canary()
+                .await);
 
         // Explicit model still matches the multi-model list correctly.
         let mut cfg2 = test_config(&state, None, None);
@@ -1794,7 +1777,8 @@ mod tests {
         let base = start_openai_mock(vec!["test-model".into()]).await;
         let mut cfg = test_config(&state, None, None);
         cfg.base_url = Some(format!("{base}/v1"));
-        let lc = EngineLifecycle::new(&cfg, &state);
+        let lc = EngineLifecycle::new(&cfg, &state)
+                .with_poll_interval(Duration::from_millis(20));
         assert!(lc.ensure_running().await.is_ok());
         health_memo().lock().unwrap().retain(|_, _| false);
         // The stamp is gone but the memo key remains covered: a fresh mark
@@ -1813,7 +1797,8 @@ mod tests {
         let base = start_openai_mock(vec!["test-model".into()]).await;
         let mut cfg = test_config(&state, None, None);
         cfg.base_url = Some(format!("{base}/v1"));
-        let lc = EngineLifecycle::new(&cfg, &state);
+        let lc = EngineLifecycle::new(&cfg, &state)
+                .with_poll_interval(Duration::from_millis(20));
         // Establish a healthy stamp for this base_url.
         assert!(lc.canary().await);
         // `stop()` must drop the stamp even though it cannot kill the mock.
@@ -1833,7 +1818,8 @@ mod tests {
         drop(listener);
         let mut cfg = test_config(&state, None, None);
         cfg.ports.engine = port;
-        let lc = EngineLifecycle::new(&cfg, &state);
+        let lc = EngineLifecycle::new(&cfg, &state)
+                .with_poll_interval(Duration::from_millis(20));
         assert!(!lc.canary().await);
         health_memo().lock().unwrap().retain(|_, _| false);
         assert!(health_memo().lock().unwrap().is_empty());
@@ -1851,7 +1837,8 @@ mod tests {
         drop(listener);
         let mut cfg = test_config(&state, None, None);
         cfg.ports.engine = port;
-        let lc = EngineLifecycle::new(&cfg, &state);
+        let lc = EngineLifecycle::new(&cfg, &state)
+                .with_poll_interval(Duration::from_millis(20));
         health_memo_mark((String::new(), "http://elsewhere.example/v1".to_string()));
         // The stamp names a different endpoint, so the probe still runs.
         assert!(lc.ensure_running().await.is_err());
@@ -1872,7 +1859,8 @@ mod tests {
         let mut cfg = test_config(&state, None, None);
         cfg.base_url = Some(format!("{base}/v1"));
         cfg.model = Some("test-model".into());
-        let lc = EngineLifecycle::new(&cfg, &state);
+        let lc = EngineLifecycle::new(&cfg, &state)
+                .with_poll_interval(Duration::from_millis(20));
         assert!(lc.canary().await, "the mock must be healthy");
         let healthy_key = ("test-model".to_string(), format!("{base}/v1"));
         assert!(health_memo().lock().unwrap().contains_key(&healthy_key));
@@ -1895,7 +1883,8 @@ mod tests {
             .unwrap()
             .insert(dead_key.clone(), expired);
 
-        let ok = EngineLifecycle::new(&dead_cfg, &state).canary().await;
+        let ok = EngineLifecycle::new(&dead_cfg, &state)
+            .with_poll_interval(Duration::from_millis(20)).canary().await;
         assert!(!ok);
         assert!(
             health_memo_fresh(&healthy_key),
@@ -1948,7 +1937,8 @@ mod tests {
         let mut cfg = test_config(&state, None, None);
         cfg.model = None;
         cfg.base_url = Some(format!("{root}/v1"));
-        let lc = EngineLifecycle::new(&cfg, &state);
+        let lc = EngineLifecycle::new(&cfg, &state)
+                .with_poll_interval(Duration::from_millis(20));
 
         let profile = lc.profile().await.unwrap();
         assert_eq!(profile.model_id, "qwen3.8-27b");
@@ -1967,7 +1957,8 @@ mod tests {
         cfg.model = Some("auto".into());
         cfg.base_url = Some(format!("{root}/v1"));
         cfg.max_context = Some(32768);
-        let lc = EngineLifecycle::new(&cfg, &state);
+        let lc = EngineLifecycle::new(&cfg, &state)
+                .with_poll_interval(Duration::from_millis(20));
 
         let profile = lc.profile().await.unwrap();
         assert_eq!(profile.model_id, "qwen3.8-27b");
@@ -1984,7 +1975,8 @@ mod tests {
         // Point at a closed port: discovery cannot fingerprint the engine.
         cfg.base_url = Some("http://127.0.0.1:1/v1".into());
         let _ = root;
-        let lc = EngineLifecycle::new(&cfg, &state);
+        let lc = EngineLifecycle::new(&cfg, &state)
+                .with_poll_interval(Duration::from_millis(20));
         let err = lc.profile().await.unwrap_err().to_string();
         assert!(
             err.contains("connection to") || err.contains("no models"),
@@ -2013,7 +2005,9 @@ mod tests {
         )
         .unwrap();
 
-        let lc = EngineLifecycle::new(&cfg, &state).with_boot_timeout(Duration::from_secs(5));
+        let lc = EngineLifecycle::new(&cfg, &state)
+            .with_poll_interval(Duration::from_millis(20))
+                .with_boot_timeout(Duration::from_millis(500));
         lc.boot()
             .await
             .expect("contended boot must converge on healthy");
@@ -2027,7 +2021,8 @@ mod tests {
         let (_base, port) = start_mock(vec!["test-model".into()], 0).await;
         let mut cfg = test_config(&state, Some("sleep 30"), None);
         cfg.ports.engine = port;
-        let lc = EngineLifecycle::new(&cfg, &state);
+        let lc = EngineLifecycle::new(&cfg, &state)
+                .with_poll_interval(Duration::from_millis(20));
         let err = lc.boot().await.unwrap_err();
         assert!(matches!(err, LifecycleError::AlreadyRunning), "{err:?}");
     }
@@ -2040,7 +2035,8 @@ mod tests {
         let (_base, port) = start_mock(vec!["test-model".into()], 0).await;
         let mut cfg = test_config(&state, None, None);
         cfg.ports.engine = port;
-        let lc = EngineLifecycle::new(&cfg, &state);
+        let lc = EngineLifecycle::new(&cfg, &state)
+                .with_poll_interval(Duration::from_millis(20));
         assert!(lc.ensure_running().await.is_ok());
     }
 
@@ -2053,7 +2049,8 @@ mod tests {
         let mut cfg = test_config(&state, None, None);
         cfg.launch_command = None;
         cfg.ports.engine = port;
-        let lc = EngineLifecycle::new(&cfg, &state);
+        let lc = EngineLifecycle::new(&cfg, &state)
+                .with_poll_interval(Duration::from_millis(20));
         // With no launch command the readiness evidence is reported verbatim;
         // the engine never becomes healthy here, so this must be an error.
         let err = lc.ensure_running().await.unwrap_err();
@@ -2070,7 +2067,9 @@ mod tests {
         let touch_cmd = test_touch(&marker);
         let mut cfg = test_config(&state, Some(&touch_cmd), None);
         cfg.ports.engine = port;
-        let lc = EngineLifecycle::new(&cfg, &state).with_boot_timeout(Duration::from_millis(2000));
+        let lc = EngineLifecycle::new(&cfg, &state)
+            .with_poll_interval(Duration::from_millis(20))
+                .with_boot_timeout(Duration::from_millis(2000));
         let err = lc.boot().await.unwrap_err();
         match &err {
             // The launcher (`touch`) exits immediately without the engine
@@ -2129,7 +2128,9 @@ mod tests {
         };
         let mut cfg = test_config(&state, Some(wrapper), None);
         cfg.ports.engine = port;
-        let lc = EngineLifecycle::new(&cfg, &state).with_boot_timeout(Duration::from_secs(10));
+        let lc = EngineLifecycle::new(&cfg, &state)
+            .with_poll_interval(Duration::from_millis(20))
+                .with_boot_timeout(Duration::from_secs(10));
         // The wrapper exits at once; the exited branch's confirming canary
         // probe (or the boot loop's first poll) sees the healthy engine, so
         // convergence succeeds — never `LaunchExitedEarly`.
@@ -2146,7 +2147,9 @@ mod tests {
         let touch_cmd = test_touch(&stop_marker);
         let mut cfg = test_config(&state, Some(&sleep_cmd), Some(&touch_cmd));
         cfg.ports.engine = port;
-        let lc = EngineLifecycle::new(&cfg, &state).with_boot_timeout(Duration::from_millis(500));
+        let lc = EngineLifecycle::new(&cfg, &state)
+            .with_poll_interval(Duration::from_millis(20))
+                .with_boot_timeout(Duration::from_millis(500));
 
         assert!(!lc.check_wedge().await.unwrap());
         assert!(!lc.check_wedge().await.unwrap());
@@ -2186,7 +2189,8 @@ mod tests {
         // counter increments to the threshold).
         let mut dead_cfg = test_config(&state, None, Some(&touch_cmd));
         dead_cfg.ports.engine = 1; // nothing listens here
-        let lc_dead = EngineLifecycle::new(&dead_cfg, &state);
+        let lc_dead = EngineLifecycle::new(&dead_cfg, &state)
+                .with_poll_interval(Duration::from_millis(20));
         for _ in 0..2 {
             assert!(!lc_dead.check_wedge().await.unwrap());
         }
@@ -2204,7 +2208,9 @@ mod tests {
         let sleep_cmd = test_sleep(30.0);
         let mut cfg = test_config(&state, Some(&sleep_cmd), Some(&touch_cmd));
         cfg.ports.engine = port;
-        let lc = EngineLifecycle::new(&cfg, &state).with_boot_timeout(Duration::from_secs(5));
+        let lc = EngineLifecycle::new(&cfg, &state)
+            .with_poll_interval(Duration::from_millis(20))
+                .with_boot_timeout(Duration::from_millis(500));
         assert_eq!(
             lc.wedge.read(),
             3,
@@ -2232,7 +2238,9 @@ mod tests {
         let (_base, port) = start_mock(vec!["test-model".into()], u64::MAX).await;
         let mut cfg = test_config(&state, Some(&touch_cmd), Some(&touch_cmd));
         cfg.ports.engine = port;
-        let lc = EngineLifecycle::new(&cfg, &state).with_boot_timeout(Duration::from_millis(500));
+        let lc = EngineLifecycle::new(&cfg, &state)
+            .with_poll_interval(Duration::from_millis(20))
+                .with_boot_timeout(Duration::from_millis(500));
 
         assert!(!lc.check_wedge().await.unwrap());
         assert!(!lc.check_wedge().await.unwrap());
@@ -2260,16 +2268,18 @@ mod tests {
         let stop_marker = state.root().join("stopped2.marker");
         let (_base, port) = start_mock(vec!["test-model".into()], u64::MAX).await;
         let sleep_cmd = test_sleep(30.0);
-        let delay_touch_cmd = test_delay_and_touch(200, &stop_marker);
+        let delay_touch_cmd = test_delay_and_touch(50, &stop_marker);
         let mut cfg = test_config(&state, Some(&sleep_cmd), Some(&delay_touch_cmd));
         cfg.ports.engine = port;
         let lc = Arc::new(
-            EngineLifecycle::new(&cfg, &state).with_boot_timeout(Duration::from_millis(800)),
+            EngineLifecycle::new(&cfg, &state)
+                .with_poll_interval(Duration::from_millis(20))
+                .with_boot_timeout(Duration::from_millis(800)),
         );
 
         let a = lc.clone();
         let ta = tokio::spawn(async move { a.heal().await });
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
         let b = lc.clone();
         let tb = tokio::spawn(async move { b.heal().await });
 
@@ -2302,7 +2312,8 @@ mod tests {
         let marker = state.root().join("stop.marker");
         let touch_cmd = test_touch(&marker);
         let cfg = test_config(&state, None, Some(&touch_cmd));
-        let lc = EngineLifecycle::new(&cfg, &state);
+        let lc = EngineLifecycle::new(&cfg, &state)
+                .with_poll_interval(Duration::from_millis(20));
         lc.stop().await.unwrap();
         assert!(marker.exists());
     }
@@ -2344,7 +2355,8 @@ mod tests {
         )
         .unwrap();
 
-        let lc = EngineLifecycle::new(&cfg, &state);
+        let lc = EngineLifecycle::new(&cfg, &state)
+                .with_poll_interval(Duration::from_millis(20));
         let err = lc.stop().await.unwrap_err();
         // The engine is still healthy after the ineffective stop_command: the
         // stop must fail rather than silently clear ownership.
@@ -2420,7 +2432,8 @@ mod tests {
         std::fs::write(state.root().join("engine.pid"), record.to_string()).unwrap();
 
         let cfg = test_config(&state, None, None);
-        let lc = EngineLifecycle::new(&cfg, &state);
+        let lc = EngineLifecycle::new(&cfg, &state)
+                .with_poll_interval(Duration::from_millis(20));
         // No stop_command and a live record: the recorded tree is killed and
         // the record cleared only after death is verified.
         lc.stop().await.unwrap();
@@ -2468,7 +2481,9 @@ mod tests {
         let sleep_cmd = test_sleep(30.0);
         let mut cfg = test_config(&state, Some(&sleep_cmd), None);
         cfg.ports.engine = port;
-        let lc = EngineLifecycle::new(&cfg, &state).with_boot_timeout(Duration::from_secs(5));
+        let lc = EngineLifecycle::new(&cfg, &state)
+            .with_poll_interval(Duration::from_millis(20))
+                .with_boot_timeout(Duration::from_millis(500));
         lc.boot().await.unwrap();
         assert!(pidfile.exists(), "boot should record ownership");
         lc.stop().await.unwrap();
@@ -2497,7 +2512,9 @@ mod tests {
         )
         .unwrap();
 
-        let lc = EngineLifecycle::new(&cfg, &state).with_boot_timeout(Duration::from_millis(500));
+        let lc = EngineLifecycle::new(&cfg, &state)
+            .with_poll_interval(Duration::from_millis(20))
+                .with_boot_timeout(Duration::from_millis(500));
         // The stale foreign lock is reclaimed (renamed to a tombstone) and
         // re-acquired by us, so boot proceeds to the timeout rather than
         // failing with BootLockHeld.
@@ -2530,7 +2547,9 @@ mod tests {
             None,
         );
         cfg.ports.engine = port;
-        let lc = EngineLifecycle::new(&cfg, &state).with_boot_timeout(Duration::from_secs(5));
+        let lc = EngineLifecycle::new(&cfg, &state)
+            .with_poll_interval(Duration::from_millis(20))
+                .with_boot_timeout(Duration::from_millis(500));
         lc.boot().await.unwrap();
 
         let record = lc.read_pid_record().expect("boot must record engine.pid");
@@ -2574,7 +2593,8 @@ mod tests {
         cfg.model = None;
         cfg.ports.engine = 0; // unused when base_url is configured
         cfg.base_url = Some(format!("{base}/v1"));
-        let lc = EngineLifecycle::new(&cfg, &state);
+        let lc = EngineLifecycle::new(&cfg, &state)
+                .with_poll_interval(Duration::from_millis(20));
         assert!(lc.canary().await);
         assert_eq!(lc.canary_model().await.as_deref(), Some("remote-model"));
     }
@@ -2761,7 +2781,9 @@ mod tests {
         cfg.launch_command = Some("cmd /c D:\\LLM\\start.bat".into());
         // Port 1: nothing healthy, so boot_inner proceeds to the guard.
         cfg.ports.engine = 1;
-        let lc = EngineLifecycle::new(&cfg, &state).with_boot_timeout(Duration::from_secs(2));
+        let lc = EngineLifecycle::new(&cfg, &state)
+            .with_poll_interval(Duration::from_millis(20))
+                .with_boot_timeout(Duration::from_secs(2));
         // The guard fires only when the WSL interop bridge is unreachable:
         // with a reachable cmd.exe, `shell_command` routes the Windows-shaped
         // command through interop and boot proceeds past the guard (this test
@@ -2873,7 +2895,8 @@ mod tests {
         let record = json!({"pid": 1, "scope": "not-this-os-namespace", "boot_id": null});
         std::fs::write(state.root().join("engine.pid"), record.to_string()).unwrap();
         let cfg = test_config(&state, None, None);
-        let lc = EngineLifecycle::new(&cfg, &state);
+        let lc = EngineLifecycle::new(&cfg, &state)
+                .with_poll_interval(Duration::from_millis(20));
         let err = lc.stop().await.unwrap_err();
         match err {
             LifecycleError::Stop(msg) => {
@@ -2901,7 +2924,8 @@ mod tests {
         let (_base, port) = start_mock(vec!["test-model".into()], 0).await;
         let mut cfg = test_config(&state, None, None);
         cfg.ports.engine = port;
-        let lc = EngineLifecycle::new(&cfg, &state);
+        let lc = EngineLifecycle::new(&cfg, &state)
+                .with_poll_interval(Duration::from_millis(20));
         let err = lc.stop().await.unwrap_err();
         match err {
             LifecycleError::Stop(msg) => {

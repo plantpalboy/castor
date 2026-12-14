@@ -1922,7 +1922,6 @@ fn assemble(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Ports;
     use axum::Json;
     use axum::Router;
     use axum::body::Body;
@@ -1930,54 +1929,13 @@ mod tests {
     use axum::response::IntoResponse;
     use axum::routing::{get, post};
     use futures_util::stream;
-    use std::path::PathBuf;
 
     fn test_config(base_url: &str) -> Config {
-        Config {
-            model: Some("test-model".into()),
-            base_url: Some(base_url.into()),
-            api_key: Some("sk-test".into()),
-            launch_command: None,
-            stop_command: None,
-            launch_command_windows: None,
-            launch_command_linux: None,
-            launch_command_macos: None,
-            stop_command_windows: None,
-            stop_command_linux: None,
-            stop_command_macos: None,
-            max_context: None,
-            ports: Ports::default(),
-            max_concurrent_tasks: 1,
-            tool_prefix: String::new(),
-            searxng_url: None,
-            brave_api_key: None,
-            boot_timeout_secs: 180,
-            dgi_enabled: true,
-            dgi_reject_margin: 1.5,
-            dgi_bypass_warm_session: false,
-            dgi_reasoning_effort: "low".to_string(),
-            dgi_timeout_secs: 30,
-            dgi_fail_open: false,
-            reasoning_open_tag: concat!("<th", "ink>").to_string(),
-            reasoning_close_tag: concat!("</th", "ink>").to_string(),
-            turn_timeout_secs: 600,
-            max_turn_reasoning_tokens: 16384,
-            tool_spill_bytes: 16384,
-            workspace_skeleton_prefix: true,
-            dgi_admit_cache_size: 256,
-            bash_timeout_ms: 30_000,
-            bash_bg_promote_on_timeout: true,
-            bash_bg_finish_nudges: 3,
-            ast_gate_mode: crate::config::AstGateMode::SpanWorsening,
-            cpg_cache_enabled: true,
-            compaction_precompute_lead_tokens: 60_000,
-            compaction_tail_share: 0.4,
-            web_search_timeout_secs: 10,
-            session_archive_after_days: 7,
-            session_compression_level: 19,
-            extra_body: None,
-            state_dir: PathBuf::from("/tmp/castor-test"),
-        }
+        let mut config = super::super::test_config();
+        config.model = Some("test-model".into());
+        config.base_url = Some(base_url.into());
+        config.api_key = Some("sk-test".into());
+        config
     }
 
     fn msg() -> Message {

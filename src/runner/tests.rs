@@ -8,6 +8,7 @@ use crate::engine::{Completion, Metrics, ToolCall};
 use crate::state::StateDir;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// One recorded engine call: the message history, the tool schemas, and
 /// the stream flag (the flag lets tests verify the salvage call runs
@@ -1774,7 +1775,9 @@ async fn watchdog_disabled_returns_first_completion_untouched() {
     };
     // `turn_timeout_secs = 0` disables the timeout; `max = 0` disables the
     // token-budget trigger.
-    let res = chat_with_watchdog(&engine, &[], &[], None, 0, 0, &logger, 1)
+    let res = chat_with_watchdog(&engine, &[], &[], None,
+        &TurnBudget { timeout: Duration::from_secs(0), reasoning_tokens: 0 },
+        &logger, 1)
         .await
         .unwrap();
     // The primary (stalling) completion was returned as-is; the retry was
@@ -1799,7 +1802,9 @@ async fn watchdog_reasoning_budget_retry_preserves_prefix_and_effort() {
         efforts: tokio::sync::Mutex::new(Vec::new()),
         messages: tokio::sync::Mutex::new(Vec::new()),
     };
-    let res = chat_with_watchdog(&engine, &[], &[], Some("high"), 0, 16_384, &logger, 1)
+    let res = chat_with_watchdog(&engine, &[], &[], Some("high"),
+        &TurnBudget { timeout: Duration::from_secs(0), reasoning_tokens: 16_384 },
+        &logger, 1)
         .await
         .unwrap();
     // The retry's (non-stalling) completion is what comes back.
@@ -1846,7 +1851,9 @@ async fn watchdog_below_budget_does_not_retry() {
         efforts: tokio::sync::Mutex::new(Vec::new()),
         messages: tokio::sync::Mutex::new(Vec::new()),
     };
-    let res = chat_with_watchdog(&engine, &[], &[], Some("high"), 0, 16_384, &logger, 1)
+    let res = chat_with_watchdog(&engine, &[], &[], Some("high"),
+        &TurnBudget { timeout: Duration::from_secs(0), reasoning_tokens: 16_384 },
+        &logger, 1)
         .await
         .unwrap();
     assert_eq!(res.finish_reason.as_deref(), Some("length"));
@@ -1908,7 +1915,9 @@ async fn watchdog_timeout_retry_preserves_prefix_and_effort() {
         messages: tokio::sync::Mutex::new(Vec::new()),
     };
     let engine = SlowThenOkEngine { inner };
-    let res = chat_with_watchdog(&engine, &[], &[], Some("high"), 1, 0, &logger, 1)
+    let res = chat_with_watchdog(&engine, &[], &[], Some("high"),
+        &TurnBudget { timeout: Duration::from_secs(1), reasoning_tokens: 0 },
+        &logger, 1)
         .await
         .unwrap();
     assert_eq!(res.finish_reason.as_deref(), Some("stop"));
@@ -1979,7 +1988,9 @@ async fn watchdog_repetition_loop_retry_preserves_prefix_and_effort() {
         efforts: tokio::sync::Mutex::new(Vec::new()),
         messages: tokio::sync::Mutex::new(Vec::new()),
     };
-    let res = chat_with_watchdog(&engine, &[], &[], Some("xhigh"), 0, 0, &logger, 1)
+    let res = chat_with_watchdog(&engine, &[], &[], Some("xhigh"),
+        &TurnBudget { timeout: Duration::from_secs(0), reasoning_tokens: 0 },
+        &logger, 1)
         .await
         .unwrap();
     assert_eq!(res.finish_reason.as_deref(), Some("stop"));
@@ -2027,7 +2038,9 @@ async fn watchdog_repetition_loop_persistent_failure_does_not_infinite_loop() {
     let engine = AlwaysLoopEngine {
         calls: std::sync::atomic::AtomicUsize::new(0),
     };
-    let err = chat_with_watchdog(&engine, &[], &[], Some("xhigh"), 0, 0, &logger, 1)
+    let err = chat_with_watchdog(&engine, &[], &[], Some("xhigh"),
+        &TurnBudget { timeout: Duration::from_secs(0), reasoning_tokens: 0 },
+        &logger, 1)
         .await
         .unwrap_err();
     assert!(matches!(err, EngineError::RepetitionLoop { .. }));
@@ -3033,7 +3046,9 @@ async fn watchdog_retry_timeout_surfaces_http_408() {
     let engine = HangOnRetryEngine {
         calls: std::sync::atomic::AtomicUsize::new(0),
     };
-    let err = chat_with_watchdog(&engine, &[], &[], None, 1, 0, &logger, 1)
+    let err = chat_with_watchdog(&engine, &[], &[], None,
+        &TurnBudget { timeout: Duration::from_secs(1), reasoning_tokens: 0 },
+        &logger, 1)
         .await
         .unwrap_err();
     match err {
@@ -3103,7 +3118,9 @@ async fn watchdog_reasoning_budget_double_exhaustion_lands_gracefully() {
     let engine = AlwaysOverBudgetEngine {
         calls: std::sync::atomic::AtomicUsize::new(0),
     };
-    let res = chat_with_watchdog(&engine, &[], &[], None, 0, 512, &logger, 1)
+    let res = chat_with_watchdog(&engine, &[], &[], None,
+        &TurnBudget { timeout: Duration::from_secs(0), reasoning_tokens: 512 },
+        &logger, 1)
         .await
         .expect("double exhaustion must land as a graceful length completion");
     assert_eq!(res.finish_reason.as_deref(), Some("length"));
@@ -3180,7 +3197,9 @@ async fn watchdog_reasoning_budget_retry_other_error_propagates() {
     let engine = BudgetThenLoopEngine {
         calls: std::sync::atomic::AtomicUsize::new(0),
     };
-    let err = chat_with_watchdog(&engine, &[], &[], None, 0, 512, &logger, 1)
+    let err = chat_with_watchdog(&engine, &[], &[], None,
+        &TurnBudget { timeout: Duration::from_secs(0), reasoning_tokens: 512 },
+        &logger, 1)
         .await
         .unwrap_err();
     assert!(

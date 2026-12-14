@@ -782,8 +782,10 @@ async fn chat_turn_with_sse_retry(
         messages,
         tools,
         effort,
-        wd_timeout,
-        wd_max_reasoning,
+        &crate::runner::watchdog::TurnBudget {
+            timeout: std::time::Duration::from_secs(wd_timeout),
+            reasoning_tokens: wd_max_reasoning,
+        },
         max_tokens,
         logger,
         turns,

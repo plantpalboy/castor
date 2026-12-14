@@ -299,6 +299,16 @@ async fn stdio_task_status_and_cancel() {
 /// that a follow-up call still parses.
 #[tokio::test]
 async fn stdio_purity_server_stop_never_leaks_child_output() {
+    /// Kills the recorded sleeper on drop so an assertion failure mid-test
+    /// can never leak a 60s orphan child.
+    struct SleeperGuard(std::process::Child);
+    impl Drop for SleeperGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     let (state_guard, mut child, mut reader, mut stdin) =
         spawn(&[("CASTOR_SYNC_TIMEOUT_SECS", "0")]);
     let state_dir = state_guard.path().to_path_buf();
@@ -308,7 +318,7 @@ async fn stdio_purity_server_stop_never_leaks_child_output() {
     // sleeper is a plain long-running child: the stop path kills it by
     // pid, so its own duration is irrelevant — it only has to outlive the
     // assertions below.
-    let mut sleeper = if cfg!(windows) {
+    let sleeper = if cfg!(windows) {
         std::process::Command::new("cmd")
             .args(["/c", "ping", "-n", "60", "127.0.0.1", ">nul"])
             .spawn()
@@ -319,9 +329,10 @@ async fn stdio_purity_server_stop_never_leaks_child_output() {
             .spawn()
             .unwrap()
     };
+    let sleeper = SleeperGuard(sleeper);
     std::fs::write(
         state_dir.join("engine.pid"),
-        json!({"pid": sleeper.id()}).to_string(),
+        json!({"pid": sleeper.0.id()}).to_string(),
     )
     .unwrap();
 
@@ -357,8 +368,7 @@ async fn stdio_purity_server_stop_never_leaks_child_output() {
     let follow = read_jsonrpc_line(&mut reader).await;
     assert_eq!(follow["id"], json!(3), "follow-up call corrupted: {follow}");
 
-    let _ = sleeper.kill();
-    let _ = sleeper.wait();
+    drop(sleeper);
     drop(stdin);
     let _ = child.wait().await;
 }

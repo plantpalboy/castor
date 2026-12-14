@@ -1387,6 +1387,12 @@ fn fingerprint_set(files: &[PathBuf], canon_root: &Path) -> Option<u64> {
 mod tests {
     use super::*;
 
+    /// Serialized across the whole test module: the graph cache is a
+    /// process-wide LRU, so a concurrent build from another test can evict
+    /// an entry between a test's two builds and break pointer-identity
+    /// assertions. Every cache-sensitive test holds this guard.
+    static CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Test seam: reset the process-wide graph cache.
     fn clear_graph_cache() {
         graph_cache().lock().unwrap().entries.clear();
@@ -1397,6 +1403,7 @@ mod tests {
     /// bound, which a loaded machine can stretch even for a pure hit.
     #[test]
     fn cpg_cache_hit_returns_same_arc_fast() {
+        let _cache_guard = CACHE_TEST_LOCK.lock().unwrap();
         clear_graph_cache();
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("src");
@@ -1418,6 +1425,7 @@ mod tests {
     /// fresh `Arc` carrying the edit.
     #[test]
     fn cpg_cache_invalidated_by_file_edit() {
+        let _cache_guard = CACHE_TEST_LOCK.lock().unwrap();
         clear_graph_cache();
         let tmp = tempfile::tempdir().unwrap();
         fs::write(tmp.path().join("a.rs"), "pub fn original() {}\n").unwrap();
@@ -1443,6 +1451,7 @@ mod tests {
     /// cache holds at most the cap and the oldest entry is evicted.
     #[test]
     fn cpg_cache_is_bounded_and_evicts() {
+        let _cache_guard = CACHE_TEST_LOCK.lock().unwrap();
         clear_graph_cache();
         let base = tempfile::tempdir().unwrap();
         let mut roots = Vec::new();

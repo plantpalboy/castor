@@ -1,5 +1,7 @@
 //! Wall-clock timeout watchdog and token monitoring for chat dispatches.
 
+use std::time::Duration;
+
 use tracing::warn;
 
 use crate::engine::{ChatOptions, Completion, EngineError, Message, Metrics, ToolSchema};
@@ -7,12 +9,24 @@ use crate::runner::ChatEngine;
 use crate::runner::events::EventLogger;
 use crate::runner::messages::msg;
 
+/// The watchdog's two stall triggers for a single turn: a wall-clock ceiling
+/// on `engine.chat` and the reasoning-token budget that marks a
+/// `length`/empty-tool-call turn as stalled.
+pub(crate) struct TurnBudget {
+    /// Wall-clock ceiling for one `engine.chat` call; zero disables the
+    /// timeout.
+    pub timeout: Duration,
+    /// Minimum reasoning tokens that mark a `length`/empty-tool-call turn as
+    /// stalled; `0` disables the trigger.
+    pub reasoning_tokens: u32,
+}
+
 /// Shared zero-invalidation stall retry: preserves the exact message prefix
-/// and `reasoning_effort`, logs `turn_stall_retry`, and appends `nudge` at the
-/// tail. When `turn_timeout_secs > 0` the retry call is itself wrapped in the
-/// same wall-clock timeout as the primary call, so a hung retry is surfaced as
-/// a typed `EngineError::Http { status: 408, .. }` (Request Timeout) instead of
-/// blocking the session forever.
+/// and `reasoning_effort`, logs `turn_stall_retry`, and appends `nudge` at
+/// the tail. When the budget's wall-clock ceiling is non-zero the retry call
+/// is itself wrapped in the same timeout as the primary call, so a hung retry
+/// is surfaced as a typed `EngineError::Http { status: 408, .. }` (Request
+/// Timeout) instead of blocking the session forever.
 #[allow(clippy::too_many_arguments)] // shared single-call stall retry helper
 async fn retry_with_nudge(
     engine: &dyn ChatEngine,
@@ -20,7 +34,7 @@ async fn retry_with_nudge(
     tools: &[ToolSchema],
     effort: Option<&str>,
     chat_options: ChatOptions,
-    turn_timeout_secs: u64,
+    budget: &TurnBudget,
     logger: &EventLogger,
     turn: u32,
     reason: &str,
@@ -42,17 +56,17 @@ async fn retry_with_nudge(
     let mut retry_messages = messages.to_vec();
     retry_messages.push(msg("user", nudge));
     let retry = engine.chat_with_options(&retry_messages, tools, true, effort, chat_options);
-    if turn_timeout_secs > 0 {
-        match tokio::time::timeout(std::time::Duration::from_secs(turn_timeout_secs), retry).await {
+    if !budget.timeout.is_zero() {
+        match tokio::time::timeout(budget.timeout, retry).await {
             Ok(r) => r,
             Err(_elapsed) => {
                 warn!(
                     turn = turn,
-                    "turn retry stalled on wall-clock timeout ({}s)", turn_timeout_secs
+                    "turn retry stalled on wall-clock timeout ({:?})", budget.timeout
                 );
                 Err(EngineError::Http {
                     status: 408,
-                    body: format!("Turn retry timed out after {turn_timeout_secs}s"),
+                    body: format!("Turn retry timed out after {:?}", budget.timeout),
                 })
             }
         }
@@ -70,45 +84,32 @@ const REASONING_BUDGET_RETRY_NUDGE: &str = "[System: Previous deliberation excee
 /// Chat with watchdog: wraps `engine.chat` in a wall-clock timeout, aborts
 /// and retries runaway repetition loops, and monitors reasoning token ceilings.
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)] // each argument is a distinct watchdog input
 pub(crate) async fn chat_with_watchdog(
     engine: &dyn ChatEngine,
     messages: &[Message],
     tools: &[ToolSchema],
     effort: Option<&str>,
-    turn_timeout_secs: u64,
-    max_turn_reasoning_tokens: u32,
+    budget: &TurnBudget,
     logger: &EventLogger,
     turn: u32,
 ) -> Result<Completion, EngineError> {
-    chat_with_watchdog_bounded(
-        engine,
-        messages,
-        tools,
-        effort,
-        turn_timeout_secs,
-        max_turn_reasoning_tokens,
-        None,
-        logger,
-        turn,
-    )
-    .await
+    chat_with_watchdog_bounded(engine, messages, tools, effort, budget, None, logger, turn).await
 }
 
-/// Bounded variant of [`chat_with_watchdog`] forwarding an optional `max_tokens`
-/// completion ceiling and mid-stream `max_turn_reasoning_tokens` cutoff.
+/// Bounded variant of [`chat_with_watchdog`] forwarding an optional
+/// `max_tokens` completion ceiling.
 #[allow(clippy::too_many_arguments)] // each argument is a distinct watchdog input
 pub(crate) async fn chat_with_watchdog_bounded(
     engine: &dyn ChatEngine,
     messages: &[Message],
     tools: &[ToolSchema],
     effort: Option<&str>,
-    turn_timeout_secs: u64,
-    max_turn_reasoning_tokens: u32,
+    budget: &TurnBudget,
     max_tokens: Option<u32>,
     logger: &EventLogger,
     turn: u32,
 ) -> Result<Completion, EngineError> {
+    let max_turn_reasoning_tokens = budget.reasoning_tokens;
     let chat_options = ChatOptions {
         max_tokens,
         max_turn_reasoning_tokens: Some(max_turn_reasoning_tokens),
@@ -116,9 +117,9 @@ pub(crate) async fn chat_with_watchdog_bounded(
     };
 
     // 1. Issue the primary call, optionally under a wall-clock timeout.
-    let first = if turn_timeout_secs > 0 {
+    let first = if !budget.timeout.is_zero() {
         match tokio::time::timeout(
-            std::time::Duration::from_secs(turn_timeout_secs),
+            budget.timeout,
             engine.chat_with_options(messages, tools, true, effort, chat_options),
         )
         .await
@@ -127,8 +128,8 @@ pub(crate) async fn chat_with_watchdog_bounded(
             Err(_elapsed) => {
                 warn!(
                     turn = turn,
-                    "turn stalled on wall-clock timeout ({}s); retrying once (prefix preserved, effort = {effort:?})",
-                    turn_timeout_secs
+                    "turn stalled on wall-clock timeout ({:?}); retrying once (prefix preserved, effort = {effort:?})",
+                    budget.timeout
                 );
                 return retry_with_nudge(
                     engine,
@@ -136,11 +137,11 @@ pub(crate) async fn chat_with_watchdog_bounded(
                     tools,
                     effort,
                     chat_options,
-                    turn_timeout_secs,
+                    budget,
                     logger,
                     turn,
                     "timeout",
-                    serde_json::json!({ "turn_timeout_secs": turn_timeout_secs }),
+                    serde_json::json!({ "turn_timeout_secs": budget.timeout.as_secs() }),
                     "[System: Previous turn timed out. Do not deliberate; emit your next tool call or final response immediately.]",
                 )
                 .await;
@@ -171,7 +172,7 @@ pub(crate) async fn chat_with_watchdog_bounded(
                 tools,
                 effort,
                 chat_options,
-                turn_timeout_secs,
+                budget,
                 logger,
                 turn,
                 "repetition_loop",
@@ -198,7 +199,7 @@ pub(crate) async fn chat_with_watchdog_bounded(
                 tools,
                 effort,
                 chat_options,
-                turn_timeout_secs,
+                budget,
                 logger,
                 turn,
                 "reasoning_token_budget",
@@ -249,7 +250,7 @@ pub(crate) async fn chat_with_watchdog_bounded(
             tools,
             effort,
             chat_options,
-            turn_timeout_secs,
+            budget,
             logger,
             turn,
             "reasoning_token_budget",

@@ -226,9 +226,10 @@ fn gamma() {
         "Error message must specify AmbiguousTargetError, got: {}",
         err_msg
     );
-    // Must report candidate line numbers (line 2 and line 11)
+    // The error must name the exact candidate lines of both duplicate blocks
+    // (line 2 and line 11), formatted as "(candidate lines: 2, 11)".
     assert!(
-        err_msg.contains('2') && (err_msg.contains("11") || err_msg.contains("10")),
+        err_msg.contains("(candidate lines: 2, 11)"),
         "Error message must report exact candidate line numbers to guide the model, got: {}",
         err_msg
     );

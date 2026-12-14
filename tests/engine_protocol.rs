@@ -152,9 +152,15 @@ impl Drop for Fixture {
             return;
         };
         if cfg!(windows) {
-            let _ = std::process::Command::new("taskkill")
+            // A non-zero exit means the tree outlived the fixture: surface
+            // it so a leaked engine server is never silent.
+            let killed = std::process::Command::new("taskkill")
                 .args(["/F", "/T", "/PID", &pid.to_string()])
                 .status();
+            assert!(
+                matches!(&killed, Ok(status) if status.success()),
+                "leftover fixture engine pid {pid} could not be terminated: {killed:?}"
+            );
         } else {
             #[cfg(unix)]
             unsafe {
@@ -365,7 +371,7 @@ fn launch_exit_and_timeout_preserve_errors_and_cleanup() {
         fixture.manage();
         let port = fixture.port();
         fixture.release_port();
-        let failed = bounded_output(fixture.cli_timeout("start", 3).env(flag, "1"));
+        let failed = bounded_output(fixture.cli_timeout("start", 1).env(flag, "1"));
         assert!(!failed.status.success(), "{}", text(&failed));
         assert!(text(&failed).contains(expected), "{}", text(&failed));
         assert!(std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).is_err());
@@ -806,35 +812,32 @@ async fn live_managed_engine_tool_round_trip() {
 
 /// Adversarial verification: lifecycle management is determined strictly by
 /// whether a `launch_command` is configured — never by an engine product name.
-#[test]
-fn test_lifecycle_management_is_launch_command_only() {
+#[tokio::test]
+async fn test_lifecycle_management_is_launch_command_only() {
+    use axum::{Json, routing::get};
     use castor::engine::backend::EngineProfile;
 
-    let mut cfg = Fixture::new("http://127.0.0.1:18020/v1").config.clone();
-
-    // The wire contract has no product branching: the profile records only
-    // whether a launch_command is configured.
-    cfg.launch_command = Some("echo managed".into());
-    assert!(
-        EngineProfile {
-            model_id: "any".into(),
-            max_context: None,
-            engine_version: None,
-            is_managed: cfg.launch_command.is_some(),
-        }
-        .is_managed
-    );
-
+    // Exercise the real production classifier: `EngineProfile::discover`
+    // derives `is_managed` strictly from `Config::effective_launch_command`
+    // against a live `/v1/models` endpoint — never from an engine product
+    // name or any other field.
+    let base = mock(
+        Router::new().route(
+            "/v1/models",
+            get(|| async { Json(json!({"data":[{"id":"fixture"}]})) }),
+        ),
+    )
+    .await;
+    let mut cfg = Fixture::new(&base).config.clone();
     cfg.launch_command = None;
-    assert!(
-        !EngineProfile {
-            model_id: "any".into(),
-            max_context: None,
-            engine_version: None,
-            is_managed: cfg.launch_command.is_some(),
-        }
-        .is_managed
-    );
+    cfg.stop_command = None;
+    let client = reqwest::Client::new();
+    let unmanaged = EngineProfile::discover(&cfg, &client).await.unwrap();
+    assert!(!unmanaged.is_managed, "no launch_command configured");
+
+    cfg.launch_command = Some("echo managed".into());
+    let managed = EngineProfile::discover(&cfg, &client).await.unwrap();
+    assert!(managed.is_managed, "launch_command configured");
 }
 
 /// Adversarial verification that reasoning-only streams populate reasoning_content
