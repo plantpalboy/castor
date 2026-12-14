@@ -28,33 +28,41 @@ use crate::config::Config;
 /// `.cmd` / `.sh` launcher to the executable it invokes.
 const SCRIPT_READ_LIMIT_BYTES: u64 = 64 * 1024;
 
-/// Flags whose *value* is a secret: recorded as the bare flag with a `"[REDACTED]"`
-/// placeholder value. Any flag whose name contains `KEY`, `TOKEN`, `SECRET`,
-/// `PASSWORD`, `PAT`, `CRED`, `BEARER`, `COOKIE`, or `AUTH` (case-insensitive)
-/// is redacted by the same rule.
-const SECRET_FLAG_NAMES: &[&str] = &[
-    "--api-key",
-    "--token",
-    "--hf-token",
-    "--password",
-    "--key",
-    "--secret",
-    "--apikey",
-    "--access-token",
-];
-
-/// Substrings of a flag name that mark its value as a secret.
-const SECRET_FLAG_SUBSTRINGS: &[&str] = &[
+/// Secret flag names matched by whole flag-name segment (leading dashes
+/// stripped, split on `-`/`_`). Substring matching is deliberately avoided:
+/// raw substrings like `PAT` collide innocently (`--drafter-path` contains
+/// "PATH"), so `--drafter-path` must never be redacted. Compound segments
+/// (`github-pat`, `auth-token`, `client-cred`) match on their parts, and
+/// `apikey`/`authtoken` are matched whole because `apikey` contains `key`.
+const SECRET_FLAG_SEGMENTS: &[&str] = &[
+    "PAT",
+    "AUTH",
+    "CRED",
+    "CREDENTIAL",
+    "CREDENTIALS",
     "KEY",
     "TOKEN",
     "SECRET",
     "PASSWORD",
-    "PAT",
-    "CRED",
+    "PASSWD",
     "BEARER",
     "COOKIE",
-    "AUTH",
+    "APIKEY",
+    "AUTHTOKEN",
 ];
+
+/// True when a flag-name segment (case-insensitive, dashes/underscores
+/// stripped, e.g. `ghpat`, `authtoken`) is a secret marker.
+fn segment_is_secret(segment: &str) -> bool {
+    let squashed: String = segment
+        .chars()
+        .filter(|c| *c != '-' && *c != '_')
+        .collect();
+    SECRET_FLAG_SEGMENTS
+        .iter()
+        .any(|m| squashed.eq_ignore_ascii_case(m))
+}
+
 
 /// The engine provenance record stamped on a session's first `session_start`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -641,13 +649,19 @@ fn parse_launcher_line(line: &str) -> Option<(PathBuf, Vec<String>)> {
 /// detached (`--token VALUE`) and attached (`--token=VALUE`) forms are
 /// redacted. A detached secret flag consumes the next token ONLY when that
 /// token does not start with `-` (so `--token --model` keeps `--model`).
+/// Redact secret flag values. A secret flag is one whose name carries a
+/// [`SECRET_FLAG_SEGMENTS`] marker on a dash/underscore-separated segment
+/// (or a squashed compound segment like `apikey`), so innocuous names
+/// containing substrings (`--drafter-path`, `--model-path`, `--patch`)
+/// are never redacted. Both detached (`--token VALUE`) and attached
+/// (`--token=VALUE`) forms are redacted. A detached secret flag consumes
+/// the next token ONLY when that token does not start with `-` (so
+/// `--token --model` keeps `--model`).
 fn is_secret_flag(flag: &str) -> bool {
     let name = flag.split('=').next().unwrap_or(flag);
-    if SECRET_FLAG_NAMES.contains(&name) {
-        return true;
-    }
-    let upper = name.to_ascii_uppercase();
-    SECRET_FLAG_SUBSTRINGS.iter().any(|m| upper.contains(*m))
+    name.trim_start_matches('-')
+        .split(['-', '_'])
+        .any(segment_is_secret)
 }
 
 fn redact_flags(flags: &[String]) -> Vec<String> {
@@ -1003,6 +1017,60 @@ mod tests {
         assert_eq!(redacted[0], "--gh-pat");
         // The non-secret flag and its value pass through untouched.
         assert_eq!(&redacted[redacted.len() - 2..], ["--model", "m1"]);
+    }
+
+    #[test]
+    fn path_like_flags_are_never_redacted() {
+        // Regression: `PAT` matched as a raw substring inside `PATH` made
+        // `--drafter-path` render as `[REDACTED]`. Secret markers must only
+        // match on flag-name word segments, never substrings.
+        let flags = vec![
+            "--drafter-path".to_string(),
+            r"D:\models\draft.gguf".to_string(),
+            "--model-path".to_string(),
+            "/tmp/m.gguf".to_string(),
+            "--cache-path".to_string(),
+            "/tmp/cache".to_string(),
+            "--patch".to_string(),
+            "fix.diff".to_string(),
+            "--pattern".to_string(),
+            "tok".to_string(),
+            "--author".to_string(),
+            "alice".to_string(),
+        ];
+        let redacted = redact_flags(&flags);
+        assert_eq!(redacted, flags);
+    }
+
+    #[test]
+    fn segment_based_secret_flags_are_redacted() {
+        // Secret markers match on word segments: these must ALL redact.
+        let flags = vec![
+            "--pat".to_string(),
+            "ghp_123".to_string(),
+            "--github-pat".to_string(),
+            "ghp_123".to_string(),
+            "--credential".to_string(),
+            "sec".to_string(),
+            "--bearer".to_string(),
+            "tok".to_string(),
+            "--api-key".to_string(),
+            "sk-1".to_string(),
+            "--auth-token".to_string(),
+            "atk".to_string(),
+            "--passwd".to_string(),
+            "pw".to_string(),
+            "--apikey".to_string(),
+            "ak".to_string(),
+        ];
+        let redacted = redact_flags(&flags);
+        assert_eq!(redacted.len(), flags.len());
+        for secret in ["ghp_123", "sec", "tok", "sk-1", "atk", "pw", "ak"] {
+            assert!(
+                !redacted.iter().any(|f| f == secret),
+                "{secret} must be redacted, got {redacted:?}"
+            );
+        }
     }
 
     #[test]
