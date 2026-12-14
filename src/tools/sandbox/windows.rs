@@ -41,6 +41,22 @@ use sha2::{Digest, Sha256};
 
 use crate::config::{SandboxConfig, SandboxLevel};
 
+/// Serialize the whole handle-inheritance window of every confined spawn:
+/// pipe creation, `CreateProcessAsUserW` with `bInheritHandles = TRUE`, and
+/// the parent's close of the child-side pipe ends. Without it, a concurrent
+/// spawn in another thread can mark handles inheritable or create new
+/// inheritable pipe handles while a sibling `CreateProcessAsUserW` is
+/// mid-flight, and the two children end up holding each other's pipe ends:
+/// the output pipes never reach EOF (every writer stays alive through the
+/// sibling), the capture readers hang forever, and the shell call stalls
+/// until its timeout — the parallel-spawn pipe-EOF deadlock this lock
+/// eliminates permanently.
+///
+/// Poison-tolerant by design: every lock holder only performs idempotent
+/// Win32 calls (pipe creation, ACL grants, `CreateProcessAsUserW`), so a
+/// panic inside one holder leaves no inconsistent state for the next.
+static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
 /// Derive the four capability-SID sub-authorities from the workspace: the
 /// first 16 bytes of the SHA-256 digest of the lowercased canonical
 /// workspace path. Two workspaces get distinct sub-authorities unless their
@@ -108,7 +124,7 @@ mod imp {
     use windows_sys::Win32::System::SystemServices::SE_GROUP_LOGON_ID;
     use windows_sys::Win32::System::Threading::{
         CreateProcessAsUserW, CREATE_SUSPENDED, GetExitCodeProcess,
-        OpenProcessToken, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW, INFINITE,
+        OpenProcessToken, ResumeThread, STARTF_USESTDHANDLES, INFINITE,
         WaitForSingleObject,
     };
 
@@ -865,7 +881,14 @@ mod imp {
     /// edit it) under `token`, assign it to `job`, then resume its main
     /// thread: the process never runs a single instruction outside the job.
     /// `stdin` / `stdout` / `stderr` are inheritable handles wired through
-    /// `STARTUPINFOW`; each must be a pipe, anything else is refused.
+    /// `STARTUPINFOEXW`; each must be a pipe, anything else is refused.
+    ///
+    /// The whole inheritable-handle window (the `CreateProcessAsUserW` call
+    /// with `bInheritHandles = TRUE`) runs under [`SPAWN_LOCK`] so a
+    /// concurrent spawn can never leak its pipe handles into this child —
+    /// the parallel-spawn pipe-EOF deadlock this eliminates permanently.
+    /// The child's inheritable set is further narrowed to exactly the three
+    /// stdio handles through `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_assigned(
         token: HANDLE,
@@ -890,29 +913,90 @@ mod imp {
                 ));
             }
         }
+        // Serialize the inheritable-handle window against every other confined
+        // spawn in the process (see the module-level `SPAWN_LOCK`): without it,
+        // a concurrent spawn can leak its pipe handles into this child and the
+        // two children hold each other's pipe ends — the output pipes never
+        // reach EOF and the capture readers hang forever.
+        let _spawn_guard = super::SPAWN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let cwd_wide: Option<Vec<u16>> = cwd.map(wide);
         let mut info: windows_sys::Win32::System::Threading::PROCESS_INFORMATION =
             unsafe { std::mem::zeroed() };
+        // The exact inheritable set: strictly the three stdio slots. Without
+        // the attribute list, `bInheritHandles = TRUE` would hand the child
+        // EVERY inheritable handle in the parent process.
+        let handle_list: [HANDLE; 3] = [stdin, stdout, stderr];
+        let mut attr_size = 0usize;
+        unsafe {
+            windows_sys::Win32::System::Threading::InitializeProcThreadAttributeList(
+                std::ptr::null_mut(),
+                1,
+                0,
+                &mut attr_size,
+            );
+        }
+        let mut attr_buf: Vec<usize> = vec![0; attr_size.max(std::mem::size_of::<usize>())];
         let ok = unsafe {
-            let mut startup: STARTUPINFOW = std::mem::zeroed();
-            startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-            startup.dwFlags = STARTF_USESTDHANDLES;
-            startup.hStdInput = stdin;
-            startup.hStdOutput = stdout;
-            startup.hStdError = stderr;
-            CreateProcessAsUserW(
+            let mut startup_ex: windows_sys::Win32::System::Threading::STARTUPINFOEXW =
+                std::mem::zeroed();
+            let si = &mut startup_ex.StartupInfo;
+            // `EXTENDED_STARTUPINFO_PRESENT` validates `cb` against the
+            // EXTENDED struct: it MUST be `sizeof(STARTUPINFOEXW)`.
+            si.cb = std::mem::size_of::<
+                windows_sys::Win32::System::Threading::STARTUPINFOEXW,
+            >() as u32;
+            si.dwFlags = STARTF_USESTDHANDLES;
+            si.hStdInput = stdin;
+            si.hStdOutput = stdout;
+            si.hStdError = stderr;
+            startup_ex.lpAttributeList = attr_buf.as_mut_ptr().cast();
+            let inited =
+                windows_sys::Win32::System::Threading::InitializeProcThreadAttributeList(
+                    startup_ex.lpAttributeList,
+                    1,
+                    0,
+                    &mut attr_size,
+                );
+            if inited == FALSE {
+                return Err(io::Error::last_os_error());
+            }
+            let updated =
+                windows_sys::Win32::System::Threading::UpdateProcThreadAttribute(
+                    startup_ex.lpAttributeList,
+                    0,
+                    windows_sys::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_HANDLE_LIST
+                        as usize,
+                    handle_list.as_ptr().cast(),
+                    std::mem::size_of_val(&handle_list),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+            if updated == FALSE {
+                windows_sys::Win32::System::Threading::DeleteProcThreadAttributeList(
+                    startup_ex.lpAttributeList,
+                );
+                return Err(io::Error::last_os_error());
+            }
+            let ok = CreateProcessAsUserW(
                 token,
                 std::ptr::null(),
                 cmdline,
                 std::ptr::null(),
                 std::ptr::null(),
                 TRUE,
-                CREATE_SUSPENDED,
+                CREATE_SUSPENDED
+                    | windows_sys::Win32::System::Threading::EXTENDED_STARTUPINFO_PRESENT,
                 std::ptr::null(),
                 cwd_wide.as_ref().map_or(std::ptr::null(), |w| w.as_ptr()),
-                &raw const startup,
+                &raw const startup_ex.StartupInfo,
                 &mut info,
-            )
+            );
+            windows_sys::Win32::System::Threading::DeleteProcThreadAttributeList(
+                startup_ex.lpAttributeList,
+            );
+            ok
         };
         if ok == FALSE {
             return Err(io::Error::last_os_error());
@@ -1104,6 +1188,76 @@ pub fn prepare(
     workspace: &Path,
     cfg: &SandboxConfig,
 ) -> Result<Confinement, crate::tools::sandbox::SandboxError> {
+    prepare_with_extra(workspace, cfg, &[])
+}
+
+/// The dev-tool write grants every confined child needs but that live under
+/// `HOME`: a package-manager home (`CARGO_HOME` / `RUSTUP_HOME`, whose
+/// `.package-cache` lock and toolchain registry `cargo`/`rustup` must write)
+/// and a user git home (`$HOME/.gitconfig`, which `git` writes on config
+/// changes). The grant is a capability ACE for the workspace SID only — the
+/// directory stays read-only for every other principal — and it keeps
+/// `cargo check` / `cargo test` / `git` working under `WRITE_RESTRICTED`
+/// without ever opening the global temp dir or any user data root.
+fn dev_tool_write_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    // `CARGO_HOME` may be unset: cargo's default is `$USERPROFILE\.cargo`
+    // (or `$HOME\.cargo`), which still needs the grant when `cargo` runs.
+    // The grant targets the `.package-cache` lock FILE (never the whole
+    // `.cargo` tree): a directory-wide ACE write-back is linear in the
+    // number of entries and multi-seconds on a populated toolchain home —
+    // measured live at 3.5s on `.cargo` and 7s on `.rustup`, which stalled
+    // every confined shell spawn behind `SPAWN_LOCK`.
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .filter(|v| !v.is_empty())
+                .map(|p| PathBuf::from(p).join(".cargo"))
+        });
+    if let Some(home) = cargo_home {
+        let lock = home.join(".package-cache");
+        if lock.is_file() {
+            roots.push(lock);
+        }
+    }
+    if let Some(home) = std::env::var_os("RUSTUP_HOME").filter(|v| !v.is_empty()) {
+        // rustup only WRITES its update marker inside the home; everything
+        // else it reads is already world-readable.
+        let marker = PathBuf::from(&home).join("update-hash");
+        if marker.is_file() {
+            roots.push(marker);
+        }
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+        .filter(|v| !v.is_empty())
+    {
+        let gitconfig = PathBuf::from(profile).join(".gitconfig");
+        if gitconfig.is_file() {
+            roots.push(gitconfig);
+        }
+    }
+    roots
+}
+
+/// Prepare Windows confinement for every confined child of `workspace`.
+///
+/// `extra_roots` names directories whose capability ACE is granted in addition
+/// to the policy write roots — the shell layer passes the workspace scratch
+/// tmp and the dev-tool homes so `cargo`/`rustup`/`git` writes succeed under
+/// `WRITE_RESTRICTED` instead of failing or hanging on a denied lock file.
+///
+/// The spawn-critical work — job creation, DACL grants, restricted token —
+/// runs under [`SPAWN_LOCK`] so a concurrent spawn can never interleave
+/// inheritable-handle creation with this child's `CreateProcessAsUserW`
+/// window. The job handle is a plain `Arc` clone (cheap, lock-free).
+pub fn prepare_with_extra(
+    workspace: &Path,
+    cfg: &SandboxConfig,
+    extra_roots: &[PathBuf],
+) -> Result<Confinement, crate::tools::sandbox::SandboxError> {
     let fail_closed = cfg.effective_fail_closed();
     let level = cfg.level;
     let job = hardened_job(level).ok_or_else(|| {
@@ -1115,6 +1269,10 @@ pub fn prepare(
     if level == SandboxLevel::Permissive {
         return Ok(Confinement::JobOnly { job });
     }
+
+    let _guard = SPAWN_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
 
     let Some(cap) = write_capability_sid(workspace) else {
         if fail_closed {
@@ -1128,17 +1286,38 @@ pub fn prepare(
         return Ok(Confinement::JobOnly { job });
     };
 
-    let mut granted = true;
-    for root in child_write_roots(workspace, cfg) {
-        // The scratch tmp is a sanctioned child write location that may not
-        // exist yet; create it so the capability ACE can be granted (a grant
-        // on a missing directory would fail with NotFound).
-        if let Err(e) = std::fs::create_dir_all(&root) {
-            granted = false;
-            tracing::warn!(path = %root.display(), error = %e, "workspace-write root could not be created");
-            break;
+    // The policy write roots plus the caller's extra roots, deduped so a
+    // repeated scratch/dev-tool path never grants the same ACE twice.
+    let mut roots = child_write_roots(workspace, cfg);
+    let policy_roots = roots.clone();
+    for extra in extra_roots {
+        if !roots.iter().any(|r| r == extra) {
+            roots.push(extra.clone());
         }
-        if let Err(e) = imp::grant_capability_ace(&root, cap.sid()) {
+    }
+
+    let mut granted = true;
+    for root in &roots {
+        // Policy roots (workspace, scratch tmp) are mandatory: create the
+        // scratch tmp when missing so the ACE can be granted, and fail the
+        // confinement when a policy root cannot be granted. Extra roots are
+        // optional (e.g. a `$HOME/.gitconfig` that does not exist): a missing
+        // or ungranted extra root is skipped, never fatal.
+        let optional = !policy_roots.iter().any(|r| r == root);
+        if !root.exists() {
+            if optional {
+                continue;
+            }
+            if let Err(e) = std::fs::create_dir_all(root) {
+                granted = false;
+                tracing::warn!(path = %root.display(), error = %e, "workspace-write root could not be created");
+                break;
+            }
+        }
+        if let Err(e) = imp::grant_capability_ace(root, cap.sid()) {
+            if optional {
+                continue;
+            }
             granted = false;
             tracing::warn!(path = %root.display(), error = %e, "workspace-write capability ACE grant failed");
             break;
@@ -1390,6 +1569,15 @@ fn restricted_spawn(
 ) -> io::Result<(SpawnedChild, RestrictedPipes)> {
     use windows_sys::Win32::Foundation::{CloseHandle, FALSE, HANDLE};
 
+    // Serialize the whole inheritable-handle window (pipe creation →
+    // `CreateProcessAsUserW` with `bInheritHandles = TRUE` → parent close of
+    // the child-side ends) against every other confined spawn in the process:
+    // a concurrent spawn must never leave an inheritable pipe handle live
+    // while this child's `CreateProcessAsUserW` snapshots the handle table,
+    // or the two children hold each other's pipe ends and neither output pipe
+    // ever reaches EOF.
+    let _spawn_guard = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
     fn make_pipe() -> io::Result<(HANDLE, HANDLE)> {
         let mut read: HANDLE = std::ptr::null_mut();
         let mut write: HANDLE = std::ptr::null_mut();
@@ -1457,6 +1645,10 @@ fn spawn_inner(
 ) -> io::Result<(SpawnedChild, RestrictedPipes)> {
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::{CloseHandle, FALSE};
+    use windows_sys::Win32::System::Threading::{
+        InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTUPINFOEXW,
+        UpdateProcThreadAttribute,
+    };
 
     // Build the wide command line: program + quoted args, NUL-terminated.
     let mut cmdline: Vec<u16> = Vec::new();
@@ -1485,16 +1677,62 @@ fn spawn_inner(
 
     let mut info: windows_sys::Win32::System::Threading::PROCESS_INFORMATION =
         unsafe { std::mem::zeroed() };
+    // The exact handle list the child may inherit: strictly the three stdio
+    // slots. Without this attribute `bInheritHandles = TRUE` would hand the
+    // child EVERY inheritable handle in the parent process (tokio's own
+    // pipes, the console, ...), which is both a leak and a source of
+    // cross-child pipe interference. The attribute lives in a
+    // `STARTUPINFOEXW` sized for the attribute buffer; the buffer itself is
+    // zeroed and freed after the call.
+    let handle_list: [windows_sys::Win32::Foundation::HANDLE; 3] =
+        [stdin_read, stdout_write, stderr_write];
+    // Probe the attribute-buffer size: the first call with a null list
+    // always fails but sets the required size in `attr_size`.
+    let mut attr_size = 0usize;
+    unsafe {
+        InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut attr_size);
+    }
+    debug_assert!(attr_size >= std::mem::size_of::<usize>());
+    let mut attr_buf: Vec<usize> = vec![0; attr_size.max(std::mem::size_of::<usize>())];
     let ok = unsafe {
-        let mut startup: windows_sys::Win32::System::Threading::STARTUPINFOW =
-            std::mem::zeroed();
-        startup.cb = std::mem::size_of::<windows_sys::Win32::System::Threading::STARTUPINFOW>()
+        let mut startup_ex: STARTUPINFOEXW = std::mem::zeroed();
+        let si = &mut startup_ex.StartupInfo;
+        // `EXTENDED_STARTUPINFO_PRESENT` validates `cb` against the EXTENDED
+        // struct: it MUST be `sizeof(STARTUPINFOEXW)`, not the plain
+        // `STARTUPINFOW` size (the latter fails the spawn with
+        // `ERROR_INVALID_PARAMETER` — proved live).
+        si.cb = std::mem::size_of::<windows_sys::Win32::System::Threading::STARTUPINFOEXW>()
             as u32;
-        startup.dwFlags = windows_sys::Win32::System::Threading::STARTF_USESTDHANDLES;
-        startup.hStdInput = stdin_read;
-        startup.hStdOutput = stdout_write;
-        startup.hStdError = stderr_write;
-        windows_sys::Win32::System::Threading::CreateProcessAsUserW(
+        si.dwFlags = windows_sys::Win32::System::Threading::STARTF_USESTDHANDLES;
+        si.hStdInput = stdin_read;
+        si.hStdOutput = stdout_write;
+        si.hStdError = stderr_write;
+        startup_ex.lpAttributeList = attr_buf.as_mut_ptr().cast();
+        let inited = InitializeProcThreadAttributeList(
+            startup_ex.lpAttributeList,
+            1,
+            0,
+            &mut attr_size,
+        );
+        if inited == FALSE {
+            return Err(io::Error::last_os_error());
+        }
+        let updated = UpdateProcThreadAttribute(
+            startup_ex.lpAttributeList,
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as _,
+            handle_list.as_ptr().cast(),
+            std::mem::size_of_val(&handle_list),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        if updated == FALSE {
+            windows_sys::Win32::System::Threading::DeleteProcThreadAttributeList(
+                startup_ex.lpAttributeList,
+            );
+            return Err(io::Error::last_os_error());
+        }
+        let ok = windows_sys::Win32::System::Threading::CreateProcessAsUserW(
             token,
             std::ptr::null(),
             cmdline.as_mut_ptr(),
@@ -1503,12 +1741,17 @@ fn spawn_inner(
             windows_sys::Win32::Foundation::TRUE,
             windows_sys::Win32::System::Threading::CREATE_SUSPENDED
                 | windows_sys::Win32::System::Threading::CREATE_NO_WINDOW
-                | windows_sys::Win32::System::Threading::CREATE_UNICODE_ENVIRONMENT,
+                | windows_sys::Win32::System::Threading::CREATE_UNICODE_ENVIRONMENT
+                | windows_sys::Win32::System::Threading::EXTENDED_STARTUPINFO_PRESENT,
             std::ptr::null(),
             cwd_wide.as_ref().map_or(std::ptr::null(), |w| w.as_ptr()),
-            &raw const startup,
+            &raw const startup_ex.StartupInfo,
             &mut info,
-        )
+        );
+        windows_sys::Win32::System::Threading::DeleteProcThreadAttributeList(
+            startup_ex.lpAttributeList,
+        );
+        ok
     };
     if ok == FALSE {
         return Err(io::Error::last_os_error());
@@ -1518,6 +1761,15 @@ fn spawn_inner(
         unsafe {
             CloseHandle(info.hProcess);
             CloseHandle(info.hThread);
+            // The child never resumed, but it still inherited all six
+            // handles: close the parent's copies immediately so no pipe end
+            // leaks past the error path.
+            CloseHandle(stdin_read);
+            CloseHandle(stdin_write);
+            CloseHandle(stdout_read);
+            CloseHandle(stdout_write);
+            CloseHandle(stderr_read);
+            CloseHandle(stderr_write);
         }
         return Err(e);
     }
@@ -1525,16 +1777,20 @@ fn spawn_inner(
         windows_sys::Win32::System::Threading::ResumeThread(info.hThread);
         CloseHandle(info.hThread);
     }
-    // The child inherited all six handles. Wrap the parent's three ends
-    // (stdin write, stdout read, stderr read) as owned `File`s; the
-    // child-side write ends (stdout_write, stderr_write) close here — the
-    // child's own copies keep the pipes alive until it exits.
+    // The child inherited the three stdio handles. Wrap the parent's three
+    // ends (stdin write, stdout read, stderr read) as owned `File`s; the
+    // child-side write ends (stdout_write, stderr_write) and the child-side
+    // stdin read end close here — the child's own copies keep the pipes alive
+    // until it exits. Closing them immediately (success AND every error path
+    // above) is what keeps a leaked write end from holding the parent's
+    // output readers open past the child's death.
     // SAFETY: every handle came from `CreatePipe` in the caller and is
     // still open; ownership of the three parent ends transfers to the
-    // `File`s, and the two child-side write ends are closed below.
+    // `File`s, and the three child-side ends are closed below.
     let pipes = unsafe {
         CloseHandle(stdout_write);
         CloseHandle(stderr_write);
+        CloseHandle(stdin_read);
         RestrictedPipes {
             stdin_write: Some(std::fs::File::from_raw_handle(stdin_write)),
             stdout_read: Some(std::fs::File::from_raw_handle(stdout_read)),
@@ -1693,8 +1949,18 @@ fn restricted_live_spawn(
     use windows_sys::Win32::Foundation::{CloseHandle, FALSE, TRUE};
     use windows_sys::Win32::System::Threading::{
         CreateProcessAsUserW, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
-        STARTF_USESTDHANDLES, STARTUPINFOW,
+        EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTUPINFOEXW, STARTF_USESTDHANDLES,
+        UpdateProcThreadAttribute,
     };
+
+    // Serialize the inheritable-handle window against every other confined
+    // spawn (see `SPAWN_LOCK`): the stdin pipe, `CreateProcessAsUserW` with
+    // `bInheritHandles = TRUE`, and the parent's close of the child-side end
+    // must be atomic with respect to sibling spawns, or a sibling's pipe end
+    // leaks into this child (and vice versa) and the output pipes never reach
+    // EOF.
+    let _spawn_guard = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let (Some(stdout), Some(stderr)) = (stdio.1, stdio.2) else {
         return Err(io::Error::new(
@@ -1702,28 +1968,30 @@ fn restricted_live_spawn(
             "restricted live spawn requires piped stdout and stderr",
         ));
     };
-    let (stdin, stdin_from_caller) = match stdio.0 {
-        Some(h) => (h, true),
-        None => (
+    // A `None` stdin means the caller configured `Stdio::null()`: hand the
+    // child a fresh read end of an immediately-closed pipe, so its stdin
+    // reads hit EOF at once instead of blocking on an inherited open pipe
+    // (the write end is closed right after `CreateProcessAsUserW`, and the
+    // handle rides the explicit inherit list below).
+    let (stdin, stdin_from_caller, stdin_pipe_write) = match stdio.0 {
+        Some(h) => (h, true, None),
+        None => {
+            let mut read: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+            let mut write: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+            // SAFETY: two fresh out-params owned by this frame.
             unsafe {
-                // A handle to NUL: the child's reads hit EOF immediately.
-                let name: Vec<u16> = "NUL"
-                    .encode_utf16()
-                    .chain(std::iter::once(0))
-                    .collect();
-                windows_sys::Win32::Storage::FileSystem::CreateFileW(
-                    name.as_ptr(),
-                    windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ,
-                    windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ
-                        | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE,
+                if windows_sys::Win32::System::Pipes::CreatePipe(
+                    &mut read,
+                    &mut write,
                     std::ptr::null(),
-                    windows_sys::Win32::Storage::FileSystem::OPEN_EXISTING,
-                    windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL,
-                    std::ptr::null_mut(),
-                )
-            },
-            false,
-        ),
+                    0,
+                ) == FALSE
+                {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            (read, false, Some(write))
+        }
     };
     if stdin.is_null() || stdin == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
@@ -1753,32 +2021,91 @@ fn restricted_live_spawn(
 
     let mut info: windows_sys::Win32::System::Threading::PROCESS_INFORMATION =
         unsafe { std::mem::zeroed() };
+    // The exact inheritable-handle list: strictly the three stdio slots (see
+    // the matching attribute block in `spawn_inner` for why).
+    let handle_list: [windows_sys::Win32::Foundation::HANDLE; 3] = [stdin, stdout, stderr];
+    let mut attr_size = 0usize;
+    unsafe {
+        InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut attr_size);
+    }
+    let mut attr_buf: Vec<usize> = vec![0; attr_size.max(std::mem::size_of::<usize>())];
     let ok = unsafe {
-        let mut startup: STARTUPINFOW = std::mem::zeroed();
-        startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        let mut startup_ex: STARTUPINFOEXW = std::mem::zeroed();
+        let si = &mut startup_ex.StartupInfo;
+        // `EXTENDED_STARTUPINFO_PRESENT` validates `cb` against the EXTENDED
+        // struct: it MUST be `sizeof(STARTUPINFOEXW)`, not the plain
+        // `STARTUPINFOW` size (the latter fails the spawn with
+        // `ERROR_INVALID_PARAMETER` — proved live).
+        si.cb = std::mem::size_of::<windows_sys::Win32::System::Threading::STARTUPINFOEXW>()
+            as u32;
         // `lpDesktop` stays null: the child inherits the current desktop.
-        startup.dwFlags = STARTF_USESTDHANDLES;
-        startup.hStdInput = stdin;
-        startup.hStdOutput = stdout;
-        startup.hStdError = stderr;
-        CreateProcessAsUserW(
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = stdin;
+        si.hStdOutput = stdout;
+        si.hStdError = stderr;
+        startup_ex.lpAttributeList = attr_buf.as_mut_ptr().cast();
+        let inited = InitializeProcThreadAttributeList(
+            startup_ex.lpAttributeList,
+            1,
+            0,
+            &mut attr_size,
+        );
+        if inited == FALSE {
+            if !stdin_from_caller {
+                CloseHandle(stdin);
+                if let Some(w) = stdin_pipe_write {
+                    CloseHandle(w);
+                }
+            }
+            return Err(io::Error::last_os_error());
+        }
+        let updated = UpdateProcThreadAttribute(
+            startup_ex.lpAttributeList,
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as _,
+            handle_list.as_ptr().cast(),
+            std::mem::size_of_val(&handle_list),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        if updated == FALSE {
+            windows_sys::Win32::System::Threading::DeleteProcThreadAttributeList(
+                startup_ex.lpAttributeList,
+            );
+            if !stdin_from_caller {
+                CloseHandle(stdin);
+                if let Some(w) = stdin_pipe_write {
+                    CloseHandle(w);
+                }
+            }
+            return Err(io::Error::last_os_error());
+        }
+        let ok = CreateProcessAsUserW(
             token,
             std::ptr::null(),
             cmdline.as_mut_ptr(),
             std::ptr::null(),
             std::ptr::null(),
             TRUE,
-            CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT
+                | EXTENDED_STARTUPINFO_PRESENT,
             std::ptr::null(),
             cwd_wide.as_ref().map_or(std::ptr::null(), |w| w.as_ptr()),
-            &raw const startup,
+            &raw const startup_ex.StartupInfo,
             &mut info,
-        )
+        );
+        windows_sys::Win32::System::Threading::DeleteProcThreadAttributeList(
+            startup_ex.lpAttributeList,
+        );
+        ok
     };
     if ok == FALSE {
         if !stdin_from_caller {
             unsafe {
                 CloseHandle(stdin);
+                if let Some(w) = stdin_pipe_write {
+                    CloseHandle(w);
+                }
             }
         }
         return Err(io::Error::last_os_error());
@@ -1790,6 +2117,9 @@ fn restricted_live_spawn(
             CloseHandle(info.hThread);
             if !stdin_from_caller {
                 CloseHandle(stdin);
+                if let Some(w) = stdin_pipe_write {
+                    CloseHandle(w);
+                }
             }
         }
         return Err(e);
@@ -1797,6 +2127,16 @@ fn restricted_live_spawn(
     unsafe {
         windows_sys::Win32::System::Threading::ResumeThread(info.hThread);
         CloseHandle(info.hThread);
+    }
+    // The child holds its own copies of all three stdio handles: close the
+    // parent's null-stdin write end immediately so the child's stdin reads
+    // see EOF instead of an open pipe.
+    if !stdin_from_caller
+        && let Some(w) = stdin_pipe_write
+    {
+        unsafe {
+            CloseHandle(w);
+        }
     }
     let pid = unsafe { windows_sys::Win32::System::Threading::GetProcessId(info.hProcess) };
     Ok(ConfinedSpawn::Restricted {
@@ -1830,7 +2170,11 @@ pub async fn spawn_confined_command(
     workspace: &Path,
     cfg: &SandboxConfig,
 ) -> Option<tokio::process::Child> {
-    let confinement = match prepare(workspace, cfg) {
+    // The dev-tool write roots (`CARGO_HOME`/`RUSTUP_HOME` package-cache
+    // locks, `$HOME/.gitconfig`) join the capability grants so a confined
+    // `cargo`/`git` child never blocks on a denied lock file.
+    let extra = dev_tool_write_roots();
+    let confinement = match prepare_with_extra(workspace, cfg, &extra) {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(
@@ -2061,9 +2405,58 @@ mod tests {
         let confinement = prepare(ws.path(), &cfg(SandboxLevel::Standard)).unwrap();
         let out = run_cmd(ws.path(), &confinement, "git --version");
         let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             out.status.success() && stdout.contains("git version"),
-            "git must run under confinement: {stdout}"
+            "git must run under confinement: {stdout} (exit {:?}) {stderr}",
+            out.status.code()
+        );
+    }
+
+    /// Eight concurrent confined spawns — each with stdout/stderr output and
+    /// a grandchild process — must ALL complete cleanly within five seconds.
+    /// This is the deterministic regression for the parallel-spawn pipe-EOF
+    /// deadlock: without the `SPAWN_LOCK` serialization plus the explicit
+    /// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, concurrent `CreateProcessAsUserW`
+    /// calls leak inheritable pipe handles into sibling children, the output
+    /// pipes never reach EOF, and the drains hang forever.
+    #[test]
+    fn eight_concurrent_confined_spawns_complete_within_five_seconds() {
+        // One confinement per worker thread: `Confinement` is deliberately
+        // not `Sync` (it owns a raw token handle), so each thread prepares
+        // its own — which also exercises eight concurrent `prepare` calls
+        // against the shared `SPAWN_LOCK`.
+        let start = std::time::Instant::now();
+        let mut handles = Vec::new();
+        for i in 0..8u32 {
+            handles.push(std::thread::spawn(move || {
+                let ws = tempfile::tempdir().unwrap();
+                let confinement = prepare(ws.path(), &cfg(SandboxLevel::Standard)).unwrap();
+                // Each child writes stdout AND stderr: two pipe writers per
+                // child, eight children, one spawn window each.
+                let script =
+                    format!("echo child-{i} & echo err-{i} 1>&2 & cmd /c \"echo grand-{i}\"");
+                let out = run_cmd(ws.path(), &confinement, &script);
+                assert!(
+                    out.status.success(),
+                    "child {i} must exit 0 (code {:?}): stdout={} stderr={}",
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(stdout.contains(&format!("child-{i}")), "stdout: {stdout}");
+                assert!(stderr.contains(&format!("err-{i}")), "stderr: {stderr}");
+            }));
+        }
+        for h in handles {
+            h.join().expect("concurrent confined spawn must not panic");
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "eight concurrent confined spawns must finish within 5s, took {elapsed:?}"
         );
     }
 
@@ -2162,7 +2555,26 @@ mod tests {
             let _ = unsafe { std::fs::File::from_raw_handle(stderr_send.raw()) }.read_to_end(&mut err);
             (buf, err)
         });
-        let status = imp::wait_for_exit(spawned.process.get(), spawned.thread.get());
+        // Bounded wait: a hung child must fail the test loudly instead of
+        // hanging the whole suite (the regression this guards against is a
+        // pipe-EOF deadlock, which shows up exactly here).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut status = None;
+        while std::time::Instant::now() < deadline {
+            let wait = unsafe {
+                windows_sys::Win32::System::Threading::WaitForSingleObject(
+                    spawned.process.get(),
+                    200,
+                )
+            };
+            if wait == windows_sys::Win32::Foundation::WAIT_OBJECT_0 {
+                status = Some(imp::wait_for_exit(spawned.process.get(), spawned.thread.get()));
+                break;
+            }
+        }
+        let Some(status) = status else {
+            panic!("run_cmd: confined child did not exit within 10s — pipe-EOF deadlock regression");
+        };
         let (buf, err) = out.join().expect("drain thread");
         std::process::Output {
             status,

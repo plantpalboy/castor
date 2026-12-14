@@ -799,8 +799,16 @@ fn policy_global_temp_dir_is_not_a_write_root() {
     let err = policy.resolve("../outside.txt").unwrap_err();
     assert!(matches!(err, SandboxError::PathEscape(_)), "{err}");
     // The sanctioned temp location lives under the workspace scratch dir.
+    // `workspace_root()` is the policy's canonical (long-path) spelling; the
+    // guard's `temp_dir()`-based path can be an 8.3 short path on Windows
+    // (`C:\Users\RUNNER~1\...`), so compare against the canonical root.
     let scratch = policy.scratch_tmp_dir();
-    assert!(scratch.starts_with(&ws));
+    assert!(
+        scratch.starts_with(policy.workspace_root()),
+        "scratch {} is not under canonical workspace root {}",
+        scratch.display(),
+        policy.workspace_root().display()
+    );
     assert!(
         scratch.ends_with(".scratch/tmp") || scratch.to_string_lossy().ends_with(".scratch\\tmp")
     );
