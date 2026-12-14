@@ -22,7 +22,7 @@
 
 <p align="center">
   <a href="https://usecastor.dev">Website</a> ·
-  <a href="https://usecastor.dev/proof/">94-Day Proof</a> ·
+  <a href="https://usecastor.dev/proof/">101-Day Proof</a> ·
   <a href="https://usecastor.dev/deployments/">Deployment Atlas</a> ·
   <a href="https://usecastor.dev/security/">Security</a> ·
   <a href="docs/README.md">Docs</a>
@@ -122,16 +122,16 @@ Verified benchmarks (1:1 harness, identical client clock):
 
 ---
 
-## Measured 94-day ledger & benchmarks
+## Measured 101-day ledger & benchmarks
 
-Figures below come from the live `castor stats` derivation (94 days) on the single-developer workstation above: `RTX 3090 24 GB`, `Qwen4-35B-A3B ATX-24GB-4.6bpw`, native Windows llamAmpere. The ledger is penny-for-penny reproducible from the on-disk session JSONL.
+Figures below come from the published ledger behind [usecastor.dev/proof](https://usecastor.dev/proof/) (101 days, including the archived baseline) on the single-developer workstation above: `RTX 3090 24 GB`, `Qwen4-35B-A3B ATX-24GB-4.6bpw`, native Windows llamAmpere. It is penny-for-penny reproducible from the on-disk session JSONL.
 
 | Metric | Measured value | Notes |
 |---|---:|---|
-| **Turns** | **66,742** | Across 1,566 sessions |
-| **Tool calls** | **91,842** | 97.4% success rate |
-| **Total tokens** | **4.63B** | prompt + output |
-| **KV prefix-cache hit** | **95.0%** | aggregate |
+| **Turns** | **105,953** | Across 1,934 sessions (1,502 live + 432 archived) |
+| **Tool calls** | **139,400** | 97.5% success rate |
+| **Total tokens** | **8.90B** | prompt + output |
+| **KV prefix-cache hit** | **96.8%** | aggregate |
 
 Empirical prompt depth (turn-corpus audit): `p50 ≈ 42K`, `p99 ≈ 135K`; `77%+` of sessions run strictly solo (`N=1`).
 
@@ -141,19 +141,19 @@ At Claude Sonnet 5 / GPT-6.2-Sol list rates (`$2.00` in / `$0.20` cache read / `
 
 | Cost path | Value | Notes |
 |---|---:|---|
-| **Cloud API equivalent** | **\$1,979.49** | \$0.531 per 1M tokens |
-| **Local power** | **\$11.34** | 62.99 kWh @ \$0.18/kWh — \$0.0030 per 1M tokens (conservative wall-clock @ 250W) |
-| **Net saved** | **\$1,968.15** | 99.43% lower — 177x cheaper |
+| **Cloud API equivalent** | **\$3,297.70** | \$0.371 per 1M tokens |
+| **Local power** | **\$13.55** | 75.28 kWh @ \$0.18/kWh — \$0.0015 per 1M tokens (conservative wall-clock @ 250W) |
+| **Net saved** | **\$3,284.15** | 99.59% lower — 247x cheaper |
 
 ### Multi-tier offload savings ladder
 
-The exact same 3.73B-token workload with the same 5-min cache TTL split, priced at each tier's peer models:
+The exact same 8.90B-token workload with the same 5-min cache TTL split, priced at each tier's peer models:
 
 | Tier | Peer models (`$in / $cache read / $5-min write / $out` per 1M) | Cloud equivalent |
 |---|---|---:|
-| **1. Peer coding equivalent** | Claude Sonnet 5 / GPT-6.2-Sol (`$2 / $0.20 / $2.50 / $10`) | **\$1,979.49** |
-| **2. Flagship architect offload** | Claude Opus 5.5 / Gemini 4 Argon (`$4 / $0.20 / $5 / $20`) | **\$3,280.65** |
-| **3. Heavy / fast flagship offload** | GPT-6.2-Astra / Opus 5.5 Fast (`$8 / $0.40 / $10 / $40`) | **\$6,561.29** |
+| **1. Peer coding equivalent** | Claude Sonnet 5 / GPT-6.2-Sol (`$2 / $0.20 / $2.50 / $10`) | **\$3,297.70** |
+| **2. Flagship architect offload** | Claude Opus 5.5 / Gemini 4 Argon (`$4 / $0.20 / $5 / $20`) | **\$4,902.67** |
+| **3. Heavy / fast flagship offload** | GPT-6.2-Astra / Opus 5.5 Fast (`$8 / $0.40 / $10 / $40`) | **\$9,805.34** |
 
 ### Repo-level coding benchmarks (contamination-free)
 
