@@ -6,7 +6,7 @@ Castor is a hardened, agent-first coding harness exposed over MCP. It pairs any 
 
 Local inference engines and unsandboxed JS agent harnesses each leave a gap. Castor fills both:
 
-**1. Kernel-grade OS sandboxing.** Every tool call runs inside a 5-layer path-containment policy, with Linux Landlock confinement, Windows Job Object kill-on-close (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), a fail-closed lexical shell scanner, and in-memory AST syntax validation that rolls back before any write hits disk. Nothing escapes the workspace tree; nothing detached outlives its task.
+**1. Kernel-grade OS sandboxing.** Every tool call runs inside a 5-layer path-containment policy, with Linux Landlock (ABI v7, requested) + seccomp-bpf confinement, a zero-elevation Windows restricted token (`CreateRestrictedToken` with a per-workspace capability SID) plus hardened Job Object, macOS Seatbelt (`sandbox-exec`) profiles, a fail-closed lexical shell scanner, and in-memory AST syntax validation that rolls back before any write hits disk. Writes are confined to the workspace tree; confinement boundaries and their honest limits are documented in [SECURITY.md](SECURITY.md).
 
 **2. Cycle-aware and stream-level loop detection.** A sliding-window action-hash detector catches periodic and rotating tool-call cycles, while a stream-level circuit breaker halts runaway repetition inside a single model output — before it burns tokens or hangs the session.
 
@@ -75,6 +75,30 @@ castor contracts --check             # CI gate: fail on contract drift
 ## Configuration
 
 Precedence is env > `~/.castor/config.json` > defaults. The config file is strict: unknown keys fail fast. `launch_command` / `stop_command` are optional managed lifecycle hooks — with neither set, Castor connects to an already-running engine at `base_url`. The canonical operating contracts live in the registry rendered by `castor contracts` (`src/contracts/`).
+
+### Sandbox configuration
+
+The child-process sandbox is configured through `sandbox_level` plus granular overrides (each in `~/.castor/config.json` and as a `CASTOR_SANDBOX_*` env var):
+
+| Knob | Env var | Meaning |
+|---|---|---|
+| `sandbox_level` | `CASTOR_SANDBOX_LEVEL` | `strict`, `standard` (default), or `permissive` |
+| `sandbox_allow_network` | `CASTOR_SANDBOX_ALLOW_NETWORK` | Explicit child network override; `null` follows the level (`strict` denies, `standard`/`permissive` allow) |
+| `sandbox_allow_ssh` | `CASTOR_SANDBOX_ALLOW_SSH` | Explicit SSH-credential override; `null` follows the level (`permissive` only) |
+| `sandbox_extra_read_paths` | `CASTOR_SANDBOX_EXTRA_READ_PATHS` | Comma-separated extra read-only roots beyond the workspace |
+| `sandbox_extra_write_paths` | `CASTOR_SANDBOX_EXTRA_WRITE_PATHS` | Comma-separated extra writable roots beyond the workspace |
+| `sandbox_env_passthrough` | `CASTOR_SANDBOX_ENV_PASSTHROUGH` | Comma-separated env vars kept for children despite scrubbing |
+| `sandbox_fail_closed` | `CASTOR_SANDBOX_FAIL_CLOSED` | Refuse the spawn when confinement cannot be enforced, instead of degrading |
+
+An SSH workflow (children can read `~/.ssh`), for example:
+
+```json
+{ "sandbox_allow_ssh": true }
+```
+
+or, to relax every level default at once: `{ "sandbox_level": "permissive" }`.
+
+The per-OS confinement mechanisms and their exact boundaries are documented in [SECURITY.md](SECURITY.md#os-sandbox).
 
 ## Documentation
 

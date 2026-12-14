@@ -41,6 +41,34 @@ Castor enforces zero-trust containment at every tool boundary:
   in command position (wrapper and argument positions are unaffected), so no detached
   process can outlive the task that spawned it.
 
+### Per-OS confinement
+
+Every sandboxed child additionally runs under an OS-level confinement, configured
+through `sandbox_level` (`strict` / `standard` [default] / `permissive`) and the
+granular `sandbox_*` knobs documented in the README. All levels scrub the child
+environment (credentials removed unless listed in `sandbox_env_passthrough`), use
+capability-rooted (`cap-std`) file access where the platform allows, and — for
+codemode — install a CPython `sys.addaudithook` audit filter before any user code
+runs.
+
+| OS | Mechanism | What it enforces |
+|---|---|---|
+| **Linux** | Landlock LSM (ABI v7 requested; best-effort downgrade on older kernels) + pure-Rust `seccompiler` BPF filter | Filesystem access allow-listed to the workspace, `.scratch/tmp`, listed `/dev` nodes, and `sandbox_extra_write_paths`; TCP/UDP network denial at the Landlock and seccomp layers (AF_UNIX exempt); `io_uring`, `ptrace`, and cross-process memory access denied. |
+| **Windows** | Zero-elevation `CreateRestrictedToken(WRITE_RESTRICTED)` with a per-workspace capability SID (`S-1-32-…`, derived from SHA-256 of the canonical workspace path) + hardened Job Object (`KILL_ON_JOB_CLOSE`, active-process cap, UI restrictions) | Writes succeed only on directories carrying the workspace's inheritable capability ACE; no elevation or admin rights required. |
+| **macOS** | `sandbox-exec` Seatbelt profile (default-allow base with explicit `(deny file-write*)` outside the workspace roots, `(deny network*)` when network is denied) | Filesystem writes confined to the workspace roots. |
+
+**Honest boundaries.** Linux Landlock rules are allow-additive within the
+workspace root — an obfuscated `bash` script cannot be statically analyzed, so
+confinement holds at the kernel layer (paths, network, syscalls), not at the
+semantic layer. Windows Tier-1 enforces OS-level write and UI/process
+confinement without UAC or admin, but kernel network egress filtering is not
+available at this tier — network denial on Windows is policy-level (env scrub,
+codemode audit hook), not kernel-enforced; kernel network enforcement exists on
+Linux (Landlock/seccomp) and macOS (Seatbelt). On Windows, when the filesystem
+or token layer cannot be prepared, the child degrades to the hardened job only
+and the degradation is reported (refused outright under
+`sandbox_fail_closed: true`).
+
 File edits in `fs.rs` use atomic fsync writes via `NamedTempFile` to prevent torn states.
 Structural mutations via `ast_replace` validate syntax in-memory before writing to disk,
 atomically rolling back if parsing fails.
