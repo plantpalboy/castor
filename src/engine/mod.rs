@@ -61,6 +61,13 @@ pub(crate) fn test_config() -> crate::config::Config {
         session_archive_after_days: 7,
         session_compression_level: 19,
         extra_body: None,
+        sandbox_level: crate::config::SandboxLevel::default(),
+        sandbox_allow_network: None,
+        sandbox_allow_ssh: None,
+        sandbox_extra_read_paths: Vec::new(),
+        sandbox_extra_write_paths: Vec::new(),
+        sandbox_env_passthrough: Vec::new(),
+        sandbox_fail_closed: None,
         state_dir: std::path::PathBuf::from("/tmp/castor-test"),
     }
 }

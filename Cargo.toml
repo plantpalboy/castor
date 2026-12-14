@@ -72,6 +72,9 @@ async-trait = "0.1.92"
 html2md = "0.2"
 chrono = "0.4"
 humantime = "2.1"
+# Capability-rooted file access (openat-anchored opens) for the sandbox's
+# TOCTOU-free workspace I/O helpers.
+cap-std = "4.0"
 # POSIX command-line splitting/quoting for launcher-script provenance parsing.
 shlex = "1.3"
 path-clean = "1.0"
@@ -105,12 +108,16 @@ zstd = { version = "0.13", default-features = false, features = ["arrays"] }
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# Kernel-level filesystem confinement for the sandboxed shell child.
-# Only applied when the running kernel exposes the Landlock LSM (Linux >= 5.13).
-landlock = "0.4"
+# Kernel-level filesystem confinement for sandboxed children (Landlock LSM,
+# Linux >= 5.13; ABI v7 requested so every kernel enforces its maximum
+# supported rule set).
+landlock = "0.4.8"
+# Pure-Rust seccomp-bpf filter builder: the syscall-deny layer for sandboxed
+# children (no C toolchain, no libseccomp).
+seccompiler = "0.5"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Threading", "Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Console", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Threading", "Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Console", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Memory", "Win32_System_SystemServices", "Win32_Storage_FileSystem", "Win32_System_Pipes"] }
 
 # Dev/test builds: line-tables-only debug info. MSVC link.exe emits one .pdb per
 # linked artifact and the default debug=true made castor's pdb ~220-270 MB per

@@ -552,8 +552,9 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             // reboot/crash and reclaim stale slots before anything else serves.
             task::wait::boot_reap(&state).await;
             let disable_daemons = match std::env::var("CASTOR_DISABLE_DAEMONS") {
-                Ok(v) => config::parse_bool(&v)
-                    .map_err(|e| format!("CASTOR_DISABLE_DAEMONS: {e}"))?,
+                Ok(v) => {
+                    config::parse_bool(&v).map_err(|e| format!("CASTOR_DISABLE_DAEMONS: {e}"))?
+                }
                 Err(_) => false,
             };
             let supervisor = if disable_daemons {
@@ -849,8 +850,16 @@ mod tests {
     #[test]
     fn all_subcommands_parse() {
         for name in [
-            "mcp", "status", "wait", "trace", "server", "config", "install",
-            "stats", "gc", "contracts",
+            "mcp",
+            "status",
+            "wait",
+            "trace",
+            "server",
+            "config",
+            "install",
+            "stats",
+            "gc",
+            "contracts",
         ] {
             let args: Vec<&str> = match name {
                 "server" => vec!["castor", "server", "status"],
@@ -954,6 +963,13 @@ mod tests {
             session_archive_after_days: 7,
             session_compression_level: 19,
             extra_body: None,
+            sandbox_level: config::SandboxLevel::default(),
+            sandbox_allow_network: None,
+            sandbox_allow_ssh: None,
+            sandbox_extra_read_paths: Vec::new(),
+            sandbox_extra_write_paths: Vec::new(),
+            sandbox_env_passthrough: Vec::new(),
+            sandbox_fail_closed: None,
             state_dir: state.root().to_path_buf(),
         }
     }
@@ -1456,17 +1472,17 @@ mod tests {
         // Scoped so the std guard drops before any await point; the shared
         // lock still serializes every env-mutating test in the crate.
         {
-        let _lock = SHARED_ENV_LOCK.lock().await;
-        // SAFETY: the lock above serializes every env-mutating test;
-        // no other thread reads the environment concurrently.
-        let prev = std::env::var("CASTOR_STATE_DIR").ok();
-        unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
-        let res = run_with(Cli::parse_from(["castor", "config"])).await;
-        match prev {
-            Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
-            None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
-        }
-        assert!(res.is_ok(), "config must render from defaults: {res:?}");
+            let _lock = SHARED_ENV_LOCK.lock().await;
+            // SAFETY: the lock above serializes every env-mutating test;
+            // no other thread reads the environment concurrently.
+            let prev = std::env::var("CASTOR_STATE_DIR").ok();
+            unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
+            let res = run_with(Cli::parse_from(["castor", "config"])).await;
+            match prev {
+                Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
+                None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
+            }
+            assert!(res.is_ok(), "config must render from defaults: {res:?}");
         }
     }
 
@@ -1563,17 +1579,17 @@ mod tests {
         // Scoped so the std guard drops before any await point; the shared
         // lock still serializes every env-mutating test in the crate.
         {
-        let _lock = SHARED_ENV_LOCK.lock().await;
-        // SAFETY: the lock serializes env-mutating tests; no concurrent
-        // thread reads the environment while the pin is held.
-        let prev = std::env::var("CASTOR_STATE_DIR").ok();
-        unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
-        let res = run_with(Cli::parse_from(["castor", "stats", "--json", "--no-color"])).await;
-        match prev {
-            Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
-            None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
-        }
-        assert!(res.is_ok(), "stats --json must run on empty state");
+            let _lock = SHARED_ENV_LOCK.lock().await;
+            // SAFETY: the lock serializes env-mutating tests; no concurrent
+            // thread reads the environment while the pin is held.
+            let prev = std::env::var("CASTOR_STATE_DIR").ok();
+            unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
+            let res = run_with(Cli::parse_from(["castor", "stats", "--json", "--no-color"])).await;
+            match prev {
+                Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
+                None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
+            }
+            assert!(res.is_ok(), "stats --json must run on empty state");
         }
     }
 
@@ -1584,24 +1600,24 @@ mod tests {
         // Scoped so the std guard drops before any await point; the shared
         // lock still serializes every env-mutating test in the crate.
         {
-        let _lock = SHARED_ENV_LOCK.lock().await;
-        // SAFETY: serialized env mutation, see the sibling test.
-        let prev = std::env::var("CASTOR_STATE_DIR").ok();
-        unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
-        let res = run_with(Cli::parse_from([
-            "castor",
-            "stats",
-            "--json",
-            "--since",
-            "24h",
-            "--no-color",
-        ]))
-        .await;
-        match prev {
-            Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
-            None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
-        }
-        assert!(res.is_ok(), "stats --since must run");
+            let _lock = SHARED_ENV_LOCK.lock().await;
+            // SAFETY: serialized env mutation, see the sibling test.
+            let prev = std::env::var("CASTOR_STATE_DIR").ok();
+            unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
+            let res = run_with(Cli::parse_from([
+                "castor",
+                "stats",
+                "--json",
+                "--since",
+                "24h",
+                "--no-color",
+            ]))
+            .await;
+            match prev {
+                Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
+                None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
+            }
+            assert!(res.is_ok(), "stats --since must run");
         }
     }
 
@@ -1612,23 +1628,23 @@ mod tests {
         // Scoped so the std guard drops before any await point; the shared
         // lock still serializes every env-mutating test in the crate.
         {
-        let _lock = SHARED_ENV_LOCK.lock().await;
-        // SAFETY: serialized env mutation, see the sibling test.
-        let prev = std::env::var("CASTOR_STATE_DIR").ok();
-        unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
-        let res = run_with(Cli::parse_from([
-            "castor",
-            "stats",
-            "--since",
-            "not-a-duration",
-        ]))
-        .await;
-        match prev {
-            Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
-            None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
-        }
-        let err = res.unwrap_err().to_string();
-        assert!(err.contains("--since"), "{err}");
+            let _lock = SHARED_ENV_LOCK.lock().await;
+            // SAFETY: serialized env mutation, see the sibling test.
+            let prev = std::env::var("CASTOR_STATE_DIR").ok();
+            unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
+            let res = run_with(Cli::parse_from([
+                "castor",
+                "stats",
+                "--since",
+                "not-a-duration",
+            ]))
+            .await;
+            match prev {
+                Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
+                None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
+            }
+            let err = res.unwrap_err().to_string();
+            assert!(err.contains("--since"), "{err}");
         }
     }
 
@@ -1724,17 +1740,17 @@ mod tests {
         // Scoped so the std guard drops before any await point; the shared
         // lock still serializes every env-mutating test in the crate.
         {
-        let _lock = SHARED_ENV_LOCK.lock().await;
-        // SAFETY: the lock serializes env-mutating tests; no concurrent
-        // thread reads the environment while the pin is held.
-        let prev = std::env::var("CASTOR_STATE_DIR").ok();
-        unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
-        let res = run_with(Cli::parse_from(["castor", "stats", "--verify"])).await;
-        match prev {
-            Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
-            None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
-        }
-        assert!(res.is_ok(), "stats --verify must pass on empty state");
+            let _lock = SHARED_ENV_LOCK.lock().await;
+            // SAFETY: the lock serializes env-mutating tests; no concurrent
+            // thread reads the environment while the pin is held.
+            let prev = std::env::var("CASTOR_STATE_DIR").ok();
+            unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
+            let res = run_with(Cli::parse_from(["castor", "stats", "--verify"])).await;
+            match prev {
+                Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
+                None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
+            }
+            assert!(res.is_ok(), "stats --verify must pass on empty state");
         }
     }
 
@@ -1746,24 +1762,24 @@ mod tests {
         // Scoped so the std guard drops before any await point; the shared
         // lock still serializes every env-mutating test in the crate.
         {
-        let _lock = SHARED_ENV_LOCK.lock().await;
-        // SAFETY: serialized env mutation, see the sibling test.
-        let prev = std::env::var("CASTOR_STATE_DIR").ok();
-        unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
-        let res = run_with(Cli::parse_from([
-            "castor",
-            "stats",
-            "--by-day",
-            "--extremes",
-            "--live-only",
-            "--no-color",
-        ]))
-        .await;
-        match prev {
-            Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
-            None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
-        }
-        assert!(res.is_ok(), "stats card must render: {res:?}");
+            let _lock = SHARED_ENV_LOCK.lock().await;
+            // SAFETY: serialized env mutation, see the sibling test.
+            let prev = std::env::var("CASTOR_STATE_DIR").ok();
+            unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
+            let res = run_with(Cli::parse_from([
+                "castor",
+                "stats",
+                "--by-day",
+                "--extremes",
+                "--live-only",
+                "--no-color",
+            ]))
+            .await;
+            match prev {
+                Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
+                None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
+            }
+            assert!(res.is_ok(), "stats card must render: {res:?}");
         }
     }
 
@@ -1801,26 +1817,26 @@ mod tests {
         // Scoped so the std guard drops before any await point; the shared
         // lock still serializes every env-mutating test in the crate.
         {
-        let _lock = SHARED_ENV_LOCK.lock().await;
-        // SAFETY: serialized env mutation, see the sibling test.
-        let prev = std::env::var("CASTOR_STATE_DIR").ok();
-        unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
-        let res = run_with(Cli::parse_from([
-            "castor",
-            "wait",
-            "task_wait_default",
-            "--timeout-s",
-            "1",
-        ]))
-        .await;
-        match prev {
-            Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
-            None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
-        }
-        assert!(
-            res.is_ok(),
-            "wait via config state dir must succeed: {res:?}"
-        );
+            let _lock = SHARED_ENV_LOCK.lock().await;
+            // SAFETY: serialized env mutation, see the sibling test.
+            let prev = std::env::var("CASTOR_STATE_DIR").ok();
+            unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
+            let res = run_with(Cli::parse_from([
+                "castor",
+                "wait",
+                "task_wait_default",
+                "--timeout-s",
+                "1",
+            ]))
+            .await;
+            match prev {
+                Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
+                None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
+            }
+            assert!(
+                res.is_ok(),
+                "wait via config state dir must succeed: {res:?}"
+            );
         }
     }
 

@@ -61,6 +61,100 @@ impl AstGateMode {
     }
 }
 
+/// The sandbox security posture: how tightly child environments and
+/// filesystem policy are constrained. Serialized lowercase (`strict`,
+/// `standard`, `permissive`) in `config.json` and the JSON config surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxLevel {
+    Strict,
+    #[default]
+    Standard,
+    Permissive,
+}
+
+impl SandboxLevel {
+    /// The canonical on-disk / display spelling of this level.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SandboxLevel::Strict => "strict",
+            SandboxLevel::Standard => "standard",
+            SandboxLevel::Permissive => "permissive",
+        }
+    }
+}
+
+impl std::fmt::Display for SandboxLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SandboxLevel {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "strict" => Ok(SandboxLevel::Strict),
+            "standard" => Ok(SandboxLevel::Standard),
+            "permissive" => Ok(SandboxLevel::Permissive),
+            other => Err(format!(
+                "expected 'strict', 'standard', or 'permissive' (got {other:?})"
+            )),
+        }
+    }
+}
+
+/// Resolved sandbox knobs derived from the loaded [`Config`]: the level and
+/// its explicit overrides collapsed into the effective booleans the
+/// filesystem policy, child-env scrubber, and codemode worker all read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SandboxConfig {
+    pub level: SandboxLevel,
+    pub allow_network: Option<bool>,
+    pub allow_ssh: Option<bool>,
+    pub extra_read_paths: Vec<String>,
+    pub extra_write_paths: Vec<String>,
+    pub env_passthrough: Vec<String>,
+    pub fail_closed: Option<bool>,
+}
+
+impl SandboxConfig {
+    /// Derive from the live config (the seven sandbox fields, verbatim).
+    pub fn from_config(c: &Config) -> Self {
+        Self {
+            level: c.sandbox_level,
+            allow_network: c.sandbox_allow_network,
+            allow_ssh: c.sandbox_allow_ssh,
+            extra_read_paths: c.sandbox_extra_read_paths.clone(),
+            extra_write_paths: c.sandbox_extra_write_paths.clone(),
+            env_passthrough: c.sandbox_env_passthrough.clone(),
+            fail_closed: c.sandbox_fail_closed,
+        }
+    }
+
+    /// Whether network egress is allowed: the explicit override, else the
+    /// level default (off only under `strict`).
+    pub fn effective_allow_network(&self) -> bool {
+        self.allow_network
+            .unwrap_or(self.level != SandboxLevel::Strict)
+    }
+
+    /// Whether SSH credentials may be read: the explicit override, else the
+    /// level default (on only under `permissive`).
+    pub fn effective_allow_ssh(&self) -> bool {
+        self.allow_ssh
+            .unwrap_or(self.level == SandboxLevel::Permissive)
+    }
+
+    /// Whether the sandbox fails closed: the explicit override, else the
+    /// level default (closed only under `strict`).
+    pub fn effective_fail_closed(&self) -> bool {
+        self.fail_closed
+            .unwrap_or(self.level == SandboxLevel::Strict)
+    }
+}
+
 /// Ports used by the castor services.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ports {
@@ -205,6 +299,28 @@ pub struct Config {
     /// zstd compression level applied to archived session files. Env:
     /// `CASTOR_SESSION_COMPRESSION_LEVEL`.
     pub session_compression_level: i32,
+    /// The sandbox security posture every tool execution runs under. Env:
+    /// `CASTOR_SANDBOX_LEVEL`. Default `standard`.
+    pub sandbox_level: SandboxLevel,
+    /// Explicit network override for sandboxed children. `None` follows the
+    /// level default. Env: `CASTOR_SANDBOX_ALLOW_NETWORK`.
+    pub sandbox_allow_network: Option<bool>,
+    /// Explicit SSH-credential override for sandboxed children. `None`
+    /// follows the level default. Env: `CASTOR_SANDBOX_ALLOW_SSH`.
+    pub sandbox_allow_ssh: Option<bool>,
+    /// Extra read-only roots the sandbox admits beyond the workspace. Env:
+    /// `CASTOR_SANDBOX_EXTRA_READ_PATHS` (comma-separated).
+    pub sandbox_extra_read_paths: Vec<String>,
+    /// Extra writable roots the sandbox admits beyond the workspace. Env:
+    /// `CASTOR_SANDBOX_EXTRA_WRITE_PATHS` (comma-separated).
+    pub sandbox_extra_write_paths: Vec<String>,
+    /// Variable names the strict child environment passes through by exact
+    /// name. Env: `CASTOR_SANDBOX_ENV_PASSTHROUGH` (comma-separated).
+    pub sandbox_env_passthrough: Vec<String>,
+    /// Fail-closed override: `Some(true)` denies every path the policy does
+    /// not explicitly admit. `None` follows the level default. Env:
+    /// `CASTOR_SANDBOX_FAIL_CLOSED`.
+    pub sandbox_fail_closed: Option<bool>,
     /// Extra top-level keys merged into every chat-completion request body
     /// (never clobbering core `model` / `messages` / `stream`). Lets exotic
     /// OpenAI-compatible server knobs work declaratively from `config.json`
@@ -312,6 +428,13 @@ pub struct Sources {
     pub web_search_timeout_secs: Source,
     pub session_archive_after_days: Source,
     pub session_compression_level: Source,
+    pub sandbox_level: Source,
+    pub sandbox_allow_network: Source,
+    pub sandbox_allow_ssh: Source,
+    pub sandbox_extra_read_paths: Source,
+    pub sandbox_extra_write_paths: Source,
+    pub sandbox_env_passthrough: Source,
+    pub sandbox_fail_closed: Source,
     pub extra_body: Source,
     pub state_dir: Source,
 }
@@ -354,6 +477,13 @@ impl Sources {
             "web_search_timeout_secs" => self.web_search_timeout_secs,
             "session_archive_after_days" => self.session_archive_after_days,
             "session_compression_level" => self.session_compression_level,
+            "sandbox_level" => self.sandbox_level,
+            "sandbox_allow_network" => self.sandbox_allow_network,
+            "sandbox_allow_ssh" => self.sandbox_allow_ssh,
+            "sandbox_extra_read_paths" => self.sandbox_extra_read_paths,
+            "sandbox_extra_write_paths" => self.sandbox_extra_write_paths,
+            "sandbox_env_passthrough" => self.sandbox_env_passthrough,
+            "sandbox_fail_closed" => self.sandbox_fail_closed,
             "extra_body" => self.extra_body,
             "state_dir" => self.state_dir,
             _ => Source::Default,
@@ -432,6 +562,13 @@ struct FileConfig {
     web_search_timeout_secs: Option<u64>,
     session_archive_after_days: Option<u32>,
     session_compression_level: Option<i32>,
+    sandbox_level: Option<SandboxLevel>,
+    sandbox_allow_network: Option<bool>,
+    sandbox_allow_ssh: Option<bool>,
+    sandbox_extra_read_paths: Option<Vec<String>>,
+    sandbox_extra_write_paths: Option<Vec<String>>,
+    sandbox_env_passthrough: Option<Vec<String>>,
+    sandbox_fail_closed: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -445,7 +582,10 @@ pub struct PartialPorts {
 /// directory, or the config files' content reloads from scratch.
 #[derive(PartialEq)]
 struct ConfigFingerprint {
-    env: (std::collections::BTreeMap<String, OsString>, Option<PathBuf>),
+    env: (
+        std::collections::BTreeMap<String, OsString>,
+        Option<PathBuf>,
+    ),
     /// The exact bytes of `<state_dir>/config.json`; `None` when the file
     /// does not exist (its later creation must invalidate the cache).
     file: Option<Vec<u8>>,
@@ -459,9 +599,7 @@ impl ConfigFingerprint {
         // Mirror `load_with`'s state-dir resolution exactly: the env override
         // wins, else the home-derived default.
         let state_dir = match env.0.get("CASTOR_STATE_DIR") {
-            Some(v) if !v.is_empty() => {
-                crate::platform::to_host_path(PathBuf::from(v.clone()))
-            }
+            Some(v) if !v.is_empty() => crate::platform::to_host_path(PathBuf::from(v.clone())),
             _ => default_state_dir(),
         };
         let file = fs_content_stamp(&state_dir.join("config.json"));
@@ -483,7 +621,10 @@ fn fs_content_stamp(path: &std::path::Path) -> Option<Vec<u8>> {
 /// Values are kept as raw `OsString`s so a non-UTF-8 change is still a
 /// distinct fingerprint (lossy conversion could collapse two different byte
 /// strings onto one string).
-fn env_fingerprint() -> (std::collections::BTreeMap<String, OsString>, Option<PathBuf>) {
+fn env_fingerprint() -> (
+    std::collections::BTreeMap<String, OsString>,
+    Option<PathBuf>,
+) {
     let mut vars = std::collections::BTreeMap::new();
     for (key, value) in std::env::vars_os() {
         let Some(key) = key.to_str() else { continue };
@@ -498,8 +639,7 @@ fn env_fingerprint() -> (std::collections::BTreeMap<String, OsString>, Option<Pa
 /// Memoization of [`load`]: the parsed config is reused while the config
 /// file (mtime + size) and the `CASTOR_*` environment are unchanged. Any
 /// mutation — file edit, env override, state-dir swap — misses and reloads.
-static LOAD_CACHE: OnceLock<Mutex<Option<(ConfigFingerprint, LoadedConfig)>>> =
-    OnceLock::new();
+static LOAD_CACHE: OnceLock<Mutex<Option<(ConfigFingerprint, LoadedConfig)>>> = OnceLock::new();
 
 fn load_cache() -> &'static Mutex<Option<(ConfigFingerprint, LoadedConfig)>> {
     LOAD_CACHE.get_or_init(|| Mutex::new(None))
@@ -556,9 +696,7 @@ fn parse_ast_gate_mode(v: &str) -> Result<AstGateMode, String> {
 
 /// Resolve the effective state dir for an env getter: the non-empty
 /// `CASTOR_STATE_DIR` override wins, else the home-derived default.
-fn resolve_state_dir_for(
-    get_env: &dyn Fn(&str) -> Option<String>,
-) -> (PathBuf, Source) {
+fn resolve_state_dir_for(get_env: &dyn Fn(&str) -> Option<String>) -> (PathBuf, Source) {
     match get_env("CASTOR_STATE_DIR") {
         Some(v) if !v.is_empty() => (crate::platform::to_host_path(PathBuf::from(v)), Source::Env),
         _ => (default_state_dir(), Source::Default),
@@ -596,13 +734,13 @@ fn load_with_rest(get_env: &dyn Fn(&str) -> Option<String>) -> Result<LoadedConf
         parse: impl Fn(&str) -> Result<T, E>,
     ) -> Result<Option<T>, ConfigError> {
         match get_env(key) {
-            Some(v) if !v.is_empty() => parse(&v)
-                .map(Some)
-                .map_err(|e| ConfigError::InvalidValue {
+            Some(v) if !v.is_empty() => {
+                parse(&v).map(Some).map_err(|e| ConfigError::InvalidValue {
                     key: key.to_string(),
                     value: v.clone(),
                     reason: e.to_string(),
-                }),
+                })
+            }
             _ => Ok(None),
         }
     }
@@ -612,9 +750,8 @@ fn load_with_rest(get_env: &dyn Fn(&str) -> Option<String>) -> Result<LoadedConf
     let env_u64 = |key: &str| env_typed(&get_env, key, |v| v.parse::<u64>());
     let env_usize = |key: &str| env_typed(&get_env, key, |v| v.parse::<usize>());
     let env_f64 = |key: &str| env_typed(&get_env, key, |v| v.parse::<f64>());
-    let env_bool = |key: &str| -> Result<Option<bool>, ConfigError> {
-        env_typed(&get_env, key, parse_bool)
-    };
+    let env_bool =
+        |key: &str| -> Result<Option<bool>, ConfigError> { env_typed(&get_env, key, parse_bool) };
     let env_i32 = |key: &str| -> Result<Option<i32>, ConfigError> {
         env_typed(&get_env, key, |v| v.parse::<i32>())
     };
@@ -655,9 +792,7 @@ fn load_with_rest(get_env: &dyn Fn(&str) -> Option<String>) -> Result<LoadedConf
     // Optional string knobs resolve env > user file > auto file (source is
     // the winning layer); defaulted knobs resolve through the full
     // env > user file > auto file > default kernel.
-    let pick_opt_str = |env: Option<String>,
-                        file: Option<String>,
-                        auto: Option<String>| {
+    let pick_opt_str = |env: Option<String>, file: Option<String>, auto: Option<String>| {
         pick_opt_layers(vec![
             (env, Source::Env),
             (file, Source::File),
@@ -754,8 +889,10 @@ fn load_with_rest(get_env: &dyn Fn(&str) -> Option<String>) -> Result<LoadedConf
         auto.and_then(|f| f.boot_timeout_secs),
         180,
     );
-    let (extra_body, src_extra_body) =
-        pick_extra_body(file.and_then(|f| f.extra_body.clone()), auto.and_then(|f| f.extra_body.clone()));
+    let (extra_body, src_extra_body) = pick_extra_body(
+        file.and_then(|f| f.extra_body.clone()),
+        auto.and_then(|f| f.extra_body.clone()),
+    );
 
     // DGI tuning knobs: env > user file > auto file > default for every knob.
     let (dgi_enabled, src_dgi_enabled) = pick4(
@@ -868,11 +1005,15 @@ fn load_with_rest(get_env: &dyn Fn(&str) -> Option<String>) -> Result<LoadedConf
     );
     let (ast_gate_mode, src_ast_gate_mode) = pick4(
         match env_str("CASTOR_AST_GATE_MODE") {
-            Some(v) => Some(parse_ast_gate_mode(&v).map_err(|reason| ConfigError::InvalidValue {
-                key: "ast_gate_mode".to_string(),
-                value: v.clone(),
-                reason,
-            })?),
+            Some(v) => {
+                Some(
+                    parse_ast_gate_mode(&v).map_err(|reason| ConfigError::InvalidValue {
+                        key: "ast_gate_mode".to_string(),
+                        value: v.clone(),
+                        reason,
+                    })?,
+                )
+            }
             None => None,
         },
         file.and_then(|f| f.ast_gate_mode),
@@ -914,6 +1055,67 @@ fn load_with_rest(get_env: &dyn Fn(&str) -> Option<String>) -> Result<LoadedConf
         file.and_then(|f| f.session_compression_level),
         auto.and_then(|f| f.session_compression_level),
         19,
+    );
+
+    // Sandbox security knobs: env > user file > auto file > built-in default.
+    let parse_sandbox_level =
+        |v: String| -> Result<SandboxLevel, String> { v.parse::<SandboxLevel>() };
+    let (sandbox_level, src_sandbox_level) = pick4(
+        match env_str("CASTOR_SANDBOX_LEVEL") {
+            Some(v) => Some(parse_sandbox_level(v.clone()).map_err(|reason| {
+                ConfigError::InvalidValue {
+                    key: "sandbox_level".to_string(),
+                    value: v.clone(),
+                    reason,
+                }
+            })?),
+            None => None,
+        },
+        file.and_then(|f| f.sandbox_level),
+        auto.and_then(|f| f.sandbox_level),
+        SandboxLevel::default(),
+    );
+    let (sandbox_allow_network, src_sandbox_allow_network) = pick_opt_layers(vec![
+        (env_bool("CASTOR_SANDBOX_ALLOW_NETWORK")?, Source::Env),
+        (file.and_then(|f| f.sandbox_allow_network), Source::File),
+        (auto.and_then(|f| f.sandbox_allow_network), Source::Auto),
+    ]);
+    let (sandbox_allow_ssh, src_sandbox_allow_ssh) = pick_opt_layers(vec![
+        (env_bool("CASTOR_SANDBOX_ALLOW_SSH")?, Source::Env),
+        (file.and_then(|f| f.sandbox_allow_ssh), Source::File),
+        (auto.and_then(|f| f.sandbox_allow_ssh), Source::Auto),
+    ]);
+    let (sandbox_fail_closed, src_sandbox_fail_closed) = pick_opt_layers(vec![
+        (env_bool("CASTOR_SANDBOX_FAIL_CLOSED")?, Source::Env),
+        (file.and_then(|f| f.sandbox_fail_closed), Source::File),
+        (auto.and_then(|f| f.sandbox_fail_closed), Source::Auto),
+    ]);
+    // Comma-separated list knobs: each layer is one string split on commas;
+    // empty entries are dropped so trailing/adjacent separators are inert.
+    let parse_list = |s: String| -> Vec<String> {
+        s.split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let (sandbox_extra_read_paths, src_sandbox_extra_read_paths) = pick_list(
+        env_str("CASTOR_SANDBOX_EXTRA_READ_PATHS"),
+        file.and_then(|f| f.sandbox_extra_read_paths.clone()),
+        auto.and_then(|f| f.sandbox_extra_read_paths.clone()),
+        &parse_list,
+    );
+    let (sandbox_extra_write_paths, src_sandbox_extra_write_paths) = pick_list(
+        env_str("CASTOR_SANDBOX_EXTRA_WRITE_PATHS"),
+        file.and_then(|f| f.sandbox_extra_write_paths.clone()),
+        auto.and_then(|f| f.sandbox_extra_write_paths.clone()),
+        &parse_list,
+    );
+    let (sandbox_env_passthrough, src_sandbox_env_passthrough) = pick_list(
+        env_str("CASTOR_SANDBOX_ENV_PASSTHROUGH"),
+        file.and_then(|f| f.sandbox_env_passthrough.clone()),
+        auto.and_then(|f| f.sandbox_env_passthrough.clone()),
+        &parse_list,
     );
 
     Ok(LoadedConfig {
@@ -959,6 +1161,13 @@ fn load_with_rest(get_env: &dyn Fn(&str) -> Option<String>) -> Result<LoadedConf
             web_search_timeout_secs,
             session_archive_after_days,
             session_compression_level,
+            sandbox_level,
+            sandbox_allow_network,
+            sandbox_allow_ssh,
+            sandbox_extra_read_paths,
+            sandbox_extra_write_paths,
+            sandbox_env_passthrough,
+            sandbox_fail_closed,
             extra_body,
             state_dir,
         },
@@ -999,6 +1208,13 @@ fn load_with_rest(get_env: &dyn Fn(&str) -> Option<String>) -> Result<LoadedConf
             web_search_timeout_secs: src_web_search_timeout_secs,
             session_archive_after_days: src_session_archive_after_days,
             session_compression_level: src_session_compression_level,
+            sandbox_level: src_sandbox_level,
+            sandbox_allow_network: src_sandbox_allow_network,
+            sandbox_allow_ssh: src_sandbox_allow_ssh,
+            sandbox_extra_read_paths: src_sandbox_extra_read_paths,
+            sandbox_extra_write_paths: src_sandbox_extra_write_paths,
+            sandbox_env_passthrough: src_sandbox_env_passthrough,
+            sandbox_fail_closed: src_sandbox_fail_closed,
             extra_body: src_extra_body,
             state_dir: state_dir_src,
         },
@@ -1019,12 +1235,26 @@ pub fn format_loaded(loaded: &LoadedConfig) -> String {
     fn secret(v: Option<&str>) -> &str {
         if v.is_some() { "***" } else { "<unset>" }
     }
-    let rows: [(&str, std::borrow::Cow<'_, str>, Source); 40] = [
+    fn opt_bool(v: Option<bool>) -> String {
+        match v {
+            Some(b) => b.to_string(),
+            None => "<unset>".to_string(),
+        }
+    }
+    let rows: [(&str, std::borrow::Cow<'_, str>, Source); 47] = [
         ("model", opt(c.model.as_deref()).into(), s.model),
         ("base_url", opt(c.base_url.as_deref()).into(), s.base_url),
         ("api_key", secret(c.api_key.as_deref()).into(), s.api_key),
-        ("launch_command", opt(c.launch_command.as_deref()).into(), s.launch_command),
-        ("stop_command", opt(c.stop_command.as_deref()).into(), s.stop_command),
+        (
+            "launch_command",
+            opt(c.launch_command.as_deref()).into(),
+            s.launch_command,
+        ),
+        (
+            "stop_command",
+            opt(c.stop_command.as_deref()).into(),
+            s.stop_command,
+        ),
         (
             "effective_launch_command",
             opt(c.effective_launch_command()).into(),
@@ -1037,25 +1267,48 @@ pub fn format_loaded(loaded: &LoadedConfig) -> String {
         ),
         (
             "max_context",
-            c.max_context.map(|v| v.to_string()).unwrap_or_else(|| "<unset>".into()).into(),
+            c.max_context
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "<unset>".into())
+                .into(),
             s.max_context,
         ),
-        ("ports.engine", c.ports.engine.to_string().into(), s.port_engine),
-        ("ports.status", c.ports.status.to_string().into(), s.port_status),
+        (
+            "ports.engine",
+            c.ports.engine.to_string().into(),
+            s.port_engine,
+        ),
+        (
+            "ports.status",
+            c.ports.status.to_string().into(),
+            s.port_status,
+        ),
         (
             "max_concurrent_tasks",
             c.max_concurrent_tasks.to_string().into(),
             s.max_concurrent_tasks,
         ),
         ("tool_prefix", c.tool_prefix.as_str().into(), s.tool_prefix),
-        ("searxng_url", opt(c.searxng_url.as_deref()).into(), s.searxng_url),
-        ("brave_api_key", secret(c.brave_api_key.as_deref()).into(), s.brave_api_key),
+        (
+            "searxng_url",
+            opt(c.searxng_url.as_deref()).into(),
+            s.searxng_url,
+        ),
+        (
+            "brave_api_key",
+            secret(c.brave_api_key.as_deref()).into(),
+            s.brave_api_key,
+        ),
         (
             "boot_timeout_secs",
             c.boot_timeout_secs.to_string().into(),
             s.boot_timeout_secs,
         ),
-        ("dgi_enabled", c.dgi_enabled.to_string().into(), s.dgi_enabled),
+        (
+            "dgi_enabled",
+            c.dgi_enabled.to_string().into(),
+            s.dgi_enabled,
+        ),
         (
             "dgi_reject_margin",
             c.dgi_reject_margin.to_string().into(),
@@ -1076,7 +1329,11 @@ pub fn format_loaded(loaded: &LoadedConfig) -> String {
             c.dgi_timeout_secs.to_string().into(),
             s.dgi_timeout_secs,
         ),
-        ("dgi_fail_open", c.dgi_fail_open.to_string().into(), s.dgi_fail_open),
+        (
+            "dgi_fail_open",
+            c.dgi_fail_open.to_string().into(),
+            s.dgi_fail_open,
+        ),
         (
             "reasoning_open_tag",
             c.reasoning_open_tag.as_str().into(),
@@ -1112,7 +1369,11 @@ pub fn format_loaded(loaded: &LoadedConfig) -> String {
             c.dgi_admit_cache_size.to_string().into(),
             s.dgi_admit_cache_size,
         ),
-        ("bash_timeout_ms", c.bash_timeout_ms.to_string().into(), s.bash_timeout_ms),
+        (
+            "bash_timeout_ms",
+            c.bash_timeout_ms.to_string().into(),
+            s.bash_timeout_ms,
+        ),
         (
             "bash_bg_promote_on_timeout",
             c.bash_bg_promote_on_timeout.to_string().into(),
@@ -1128,7 +1389,11 @@ pub fn format_loaded(loaded: &LoadedConfig) -> String {
             c.ast_gate_mode.as_str().to_string().into(),
             s.ast_gate_mode,
         ),
-        ("cpg_cache_enabled", c.cpg_cache_enabled.to_string().into(), s.cpg_cache_enabled),
+        (
+            "cpg_cache_enabled",
+            c.cpg_cache_enabled.to_string().into(),
+            s.cpg_cache_enabled,
+        ),
         (
             "compaction_precompute_lead_tokens",
             c.compaction_precompute_lead_tokens.to_string().into(),
@@ -1155,8 +1420,48 @@ pub fn format_loaded(loaded: &LoadedConfig) -> String {
             s.session_compression_level,
         ),
         (
+            "sandbox_level",
+            c.sandbox_level.to_string().into(),
+            s.sandbox_level,
+        ),
+        (
+            "sandbox_allow_network",
+            opt_bool(c.sandbox_allow_network).into(),
+            s.sandbox_allow_network,
+        ),
+        (
+            "sandbox_allow_ssh",
+            opt_bool(c.sandbox_allow_ssh).into(),
+            s.sandbox_allow_ssh,
+        ),
+        (
+            "sandbox_extra_read_paths",
+            c.sandbox_extra_read_paths.join(",").into(),
+            s.sandbox_extra_read_paths,
+        ),
+        (
+            "sandbox_extra_write_paths",
+            c.sandbox_extra_write_paths.join(",").into(),
+            s.sandbox_extra_write_paths,
+        ),
+        (
+            "sandbox_env_passthrough",
+            c.sandbox_env_passthrough.join(",").into(),
+            s.sandbox_env_passthrough,
+        ),
+        (
+            "sandbox_fail_closed",
+            opt_bool(c.sandbox_fail_closed).into(),
+            s.sandbox_fail_closed,
+        ),
+        (
             "extra_body",
-            if c.extra_body.is_some() { "<set>" } else { "<unset>" }.into(),
+            if c.extra_body.is_some() {
+                "<set>"
+            } else {
+                "<unset>"
+            }
+            .into(),
             s.extra_body,
         ),
         (
@@ -1201,15 +1506,42 @@ pub fn format_json(loaded: &LoadedConfig) -> serde_json::Value {
     let mut map = serde_json::Map::new();
     map.insert("model".into(), kv(c.model.clone(), s.model));
     map.insert("base_url".into(), kv(c.base_url.clone(), s.base_url));
-    map.insert("api_key".into(), kv(redacted(c.api_key.as_deref()), s.api_key));
-    map.insert("launch_command".into(), kv(c.launch_command.clone(), s.launch_command));
-    map.insert("stop_command".into(), kv(c.stop_command.clone(), s.stop_command));
-    map.insert("launch_command_windows".into(), kv(c.launch_command_windows.clone(), s.launch_command));
-    map.insert("launch_command_linux".into(), kv(c.launch_command_linux.clone(), s.launch_command));
-    map.insert("launch_command_macos".into(), kv(c.launch_command_macos.clone(), s.launch_command));
-    map.insert("stop_command_windows".into(), kv(c.stop_command_windows.clone(), s.stop_command));
-    map.insert("stop_command_linux".into(), kv(c.stop_command_linux.clone(), s.stop_command));
-    map.insert("stop_command_macos".into(), kv(c.stop_command_macos.clone(), s.stop_command));
+    map.insert(
+        "api_key".into(),
+        kv(redacted(c.api_key.as_deref()), s.api_key),
+    );
+    map.insert(
+        "launch_command".into(),
+        kv(c.launch_command.clone(), s.launch_command),
+    );
+    map.insert(
+        "stop_command".into(),
+        kv(c.stop_command.clone(), s.stop_command),
+    );
+    map.insert(
+        "launch_command_windows".into(),
+        kv(c.launch_command_windows.clone(), s.launch_command),
+    );
+    map.insert(
+        "launch_command_linux".into(),
+        kv(c.launch_command_linux.clone(), s.launch_command),
+    );
+    map.insert(
+        "launch_command_macos".into(),
+        kv(c.launch_command_macos.clone(), s.launch_command),
+    );
+    map.insert(
+        "stop_command_windows".into(),
+        kv(c.stop_command_windows.clone(), s.stop_command),
+    );
+    map.insert(
+        "stop_command_linux".into(),
+        kv(c.stop_command_linux.clone(), s.stop_command),
+    );
+    map.insert(
+        "stop_command_macos".into(),
+        kv(c.stop_command_macos.clone(), s.stop_command),
+    );
     map.insert("max_context".into(), kv(c.max_context, s.max_context));
     map.insert(
         "ports".into(),
@@ -1223,36 +1555,154 @@ pub fn format_json(loaded: &LoadedConfig) -> serde_json::Value {
             // other. Each leaf carries its own `source`.
         }),
     );
-    map.insert("max_concurrent_tasks".into(), kv(c.max_concurrent_tasks, s.max_concurrent_tasks));
-    map.insert("tool_prefix".into(), kv(c.tool_prefix.clone(), s.tool_prefix));
-    map.insert("searxng_url".into(), kv(c.searxng_url.clone(), s.searxng_url));
-    map.insert("brave_api_key".into(), kv(redacted(c.brave_api_key.as_deref()), s.brave_api_key));
-    map.insert("boot_timeout_secs".into(), kv(c.boot_timeout_secs, s.boot_timeout_secs));
+    map.insert(
+        "max_concurrent_tasks".into(),
+        kv(c.max_concurrent_tasks, s.max_concurrent_tasks),
+    );
+    map.insert(
+        "tool_prefix".into(),
+        kv(c.tool_prefix.clone(), s.tool_prefix),
+    );
+    map.insert(
+        "searxng_url".into(),
+        kv(c.searxng_url.clone(), s.searxng_url),
+    );
+    map.insert(
+        "brave_api_key".into(),
+        kv(redacted(c.brave_api_key.as_deref()), s.brave_api_key),
+    );
+    map.insert(
+        "boot_timeout_secs".into(),
+        kv(c.boot_timeout_secs, s.boot_timeout_secs),
+    );
     map.insert("dgi_enabled".into(), kv(c.dgi_enabled, s.dgi_enabled));
-    map.insert("dgi_reject_margin".into(), kv(c.dgi_reject_margin, s.dgi_reject_margin));
-    map.insert("dgi_bypass_warm_session".into(), kv(c.dgi_bypass_warm_session, s.dgi_bypass_warm_session));
-    map.insert("dgi_reasoning_effort".into(), kv(c.dgi_reasoning_effort.clone(), s.dgi_reasoning_effort));
-    map.insert("dgi_timeout_secs".into(), kv(c.dgi_timeout_secs, s.dgi_timeout_secs));
+    map.insert(
+        "dgi_reject_margin".into(),
+        kv(c.dgi_reject_margin, s.dgi_reject_margin),
+    );
+    map.insert(
+        "dgi_bypass_warm_session".into(),
+        kv(c.dgi_bypass_warm_session, s.dgi_bypass_warm_session),
+    );
+    map.insert(
+        "dgi_reasoning_effort".into(),
+        kv(c.dgi_reasoning_effort.clone(), s.dgi_reasoning_effort),
+    );
+    map.insert(
+        "dgi_timeout_secs".into(),
+        kv(c.dgi_timeout_secs, s.dgi_timeout_secs),
+    );
     map.insert("dgi_fail_open".into(), kv(c.dgi_fail_open, s.dgi_fail_open));
-    map.insert("dgi_admit_cache_size".into(), kv(c.dgi_admit_cache_size, s.dgi_admit_cache_size));
-    map.insert("reasoning_open_tag".into(), kv(c.reasoning_open_tag.clone(), s.reasoning_open_tag));
-    map.insert("reasoning_close_tag".into(), kv(c.reasoning_close_tag.clone(), s.reasoning_close_tag));
-    map.insert("turn_timeout_secs".into(), kv(c.turn_timeout_secs, s.turn_timeout_secs));
-    map.insert("max_turn_reasoning_tokens".into(), kv(c.max_turn_reasoning_tokens, s.max_turn_reasoning_tokens));
-    map.insert("tool_spill_bytes".into(), kv(c.tool_spill_bytes, s.tool_spill_bytes));
-    map.insert("workspace_skeleton_prefix".into(), kv(c.workspace_skeleton_prefix, s.workspace_skeleton_prefix));
-    map.insert("bash_timeout_ms".into(), kv(c.bash_timeout_ms, s.bash_timeout_ms));
-    map.insert("bash_bg_promote_on_timeout".into(), kv(c.bash_bg_promote_on_timeout, s.bash_bg_promote_on_timeout));
-    map.insert("bash_bg_finish_nudges".into(), kv(c.bash_bg_finish_nudges, s.bash_bg_finish_nudges));
-    map.insert("ast_gate_mode".into(), kv(c.ast_gate_mode.as_str().to_string(), s.ast_gate_mode));
-    map.insert("cpg_cache_enabled".into(), kv(c.cpg_cache_enabled, s.cpg_cache_enabled));
-    map.insert("compaction_precompute_lead_tokens".into(), kv(c.compaction_precompute_lead_tokens, s.compaction_precompute_lead_tokens));
-    map.insert("compaction_tail_share".into(), kv(c.compaction_tail_share, s.compaction_tail_share));
-    map.insert("web_search_timeout_secs".into(), kv(c.web_search_timeout_secs, s.web_search_timeout_secs));
-    map.insert("session_archive_after_days".into(), kv(c.session_archive_after_days, s.session_archive_after_days));
-    map.insert("session_compression_level".into(), kv(c.session_compression_level, s.session_compression_level));
+    map.insert(
+        "dgi_admit_cache_size".into(),
+        kv(c.dgi_admit_cache_size, s.dgi_admit_cache_size),
+    );
+    map.insert(
+        "reasoning_open_tag".into(),
+        kv(c.reasoning_open_tag.clone(), s.reasoning_open_tag),
+    );
+    map.insert(
+        "reasoning_close_tag".into(),
+        kv(c.reasoning_close_tag.clone(), s.reasoning_close_tag),
+    );
+    map.insert(
+        "turn_timeout_secs".into(),
+        kv(c.turn_timeout_secs, s.turn_timeout_secs),
+    );
+    map.insert(
+        "max_turn_reasoning_tokens".into(),
+        kv(c.max_turn_reasoning_tokens, s.max_turn_reasoning_tokens),
+    );
+    map.insert(
+        "tool_spill_bytes".into(),
+        kv(c.tool_spill_bytes, s.tool_spill_bytes),
+    );
+    map.insert(
+        "workspace_skeleton_prefix".into(),
+        kv(c.workspace_skeleton_prefix, s.workspace_skeleton_prefix),
+    );
+    map.insert(
+        "bash_timeout_ms".into(),
+        kv(c.bash_timeout_ms, s.bash_timeout_ms),
+    );
+    map.insert(
+        "bash_bg_promote_on_timeout".into(),
+        kv(c.bash_bg_promote_on_timeout, s.bash_bg_promote_on_timeout),
+    );
+    map.insert(
+        "bash_bg_finish_nudges".into(),
+        kv(c.bash_bg_finish_nudges, s.bash_bg_finish_nudges),
+    );
+    map.insert(
+        "ast_gate_mode".into(),
+        kv(c.ast_gate_mode.as_str().to_string(), s.ast_gate_mode),
+    );
+    map.insert(
+        "cpg_cache_enabled".into(),
+        kv(c.cpg_cache_enabled, s.cpg_cache_enabled),
+    );
+    map.insert(
+        "compaction_precompute_lead_tokens".into(),
+        kv(
+            c.compaction_precompute_lead_tokens,
+            s.compaction_precompute_lead_tokens,
+        ),
+    );
+    map.insert(
+        "compaction_tail_share".into(),
+        kv(c.compaction_tail_share, s.compaction_tail_share),
+    );
+    map.insert(
+        "web_search_timeout_secs".into(),
+        kv(c.web_search_timeout_secs, s.web_search_timeout_secs),
+    );
+    map.insert(
+        "session_archive_after_days".into(),
+        kv(c.session_archive_after_days, s.session_archive_after_days),
+    );
+    map.insert(
+        "session_compression_level".into(),
+        kv(c.session_compression_level, s.session_compression_level),
+    );
+    map.insert(
+        "sandbox_level".into(),
+        kv(c.sandbox_level.to_string(), s.sandbox_level),
+    );
+    map.insert(
+        "sandbox_allow_network".into(),
+        kv(c.sandbox_allow_network, s.sandbox_allow_network),
+    );
+    map.insert(
+        "sandbox_allow_ssh".into(),
+        kv(c.sandbox_allow_ssh, s.sandbox_allow_ssh),
+    );
+    map.insert(
+        "sandbox_extra_read_paths".into(),
+        kv(
+            c.sandbox_extra_read_paths.clone(),
+            s.sandbox_extra_read_paths,
+        ),
+    );
+    map.insert(
+        "sandbox_extra_write_paths".into(),
+        kv(
+            c.sandbox_extra_write_paths.clone(),
+            s.sandbox_extra_write_paths,
+        ),
+    );
+    map.insert(
+        "sandbox_env_passthrough".into(),
+        kv(c.sandbox_env_passthrough.clone(), s.sandbox_env_passthrough),
+    );
+    map.insert(
+        "sandbox_fail_closed".into(),
+        kv(c.sandbox_fail_closed, s.sandbox_fail_closed),
+    );
     map.insert("extra_body".into(), kv(c.extra_body.clone(), s.extra_body));
-    map.insert("state_dir".into(), kv(c.state_dir.display().to_string(), s.state_dir));
+    map.insert(
+        "state_dir".into(),
+        kv(c.state_dir.display().to_string(), s.state_dir),
+    );
     serde_json::Value::Object(map)
 }
 
@@ -1304,20 +1754,30 @@ fn file_field_for(key: &str) -> Option<&'static str> {
         "web_search_timeout_secs",
         "session_archive_after_days",
         "session_compression_level",
+        "sandbox_level",
+        "sandbox_allow_network",
+        "sandbox_allow_ssh",
+        "sandbox_extra_read_paths",
+        "sandbox_extra_write_paths",
+        "sandbox_env_passthrough",
+        "sandbox_fail_closed",
     ];
     KNOWN.iter().copied().find(|k| *k == key)
 }
 
-fn read_json_file(path: &std::path::Path) -> Result<serde_json::Map<String, serde_json::Value>, ConfigError> {
+fn read_json_file(
+    path: &std::path::Path,
+) -> Result<serde_json::Map<String, serde_json::Value>, ConfigError> {
     let raw = std::fs::read_to_string(path).map_err(|e| ConfigError::Read {
         path: path.to_path_buf(),
         source: e,
     })?;
     let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-    let parsed: serde_json::Value = serde_json::from_str(clean).map_err(|e| ConfigError::Parse {
-        path: path.to_path_buf(),
-        source: e,
-    })?;
+    let parsed: serde_json::Value =
+        serde_json::from_str(clean).map_err(|e| ConfigError::Parse {
+            path: path.to_path_buf(),
+            source: e,
+        })?;
     parsed
         .as_object()
         .cloned()
@@ -1337,8 +1797,7 @@ fn write_json_atomic(path: &std::path::Path, doc: &serde_json::Value) -> std::io
     let mut content =
         serde_json::to_string_pretty(doc).map_err(|e| std::io::Error::other(e.to_string()))?;
     content.push('\n');
-    crate::tools::fs::atomic_write(path, &content)
-        .map_err(|e| std::io::Error::other(e.to_string()))
+    crate::tools::fs::atomic_write(path, &content).map_err(|e| std::io::Error::other(e.to_string()))
 }
 
 /// Validate one `key`/`value` pair against the config schema. Returns the
@@ -1429,6 +1888,25 @@ pub fn parse_config_value(key: &str, value: &str) -> Result<serde_json::Value, C
             let m = parse_ast_gate_mode(value).map_err(|e| invalid(&e))?;
             Ok(serde_json::to_value(m).map_err(|e| invalid(&e.to_string()))?)
         }
+        "sandbox_level" => {
+            let l = value.parse::<SandboxLevel>().map_err(|e| invalid(&e))?;
+            Ok(serde_json::Value::String(l.as_str().to_string()))
+        }
+        "sandbox_allow_network" | "sandbox_allow_ssh" | "sandbox_fail_closed" => {
+            let b = parse_bool(value).map_err(|e| invalid(&e))?;
+            Ok(serde_json::Value::Bool(b))
+        }
+        "sandbox_extra_read_paths" | "sandbox_extra_write_paths" | "sandbox_env_passthrough" => {
+            let items: Vec<String> = value
+                .split(',')
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_string)
+                .collect();
+            Ok(serde_json::Value::Array(
+                items.into_iter().map(serde_json::Value::String).collect(),
+            ))
+        }
         "ports.engine" | "ports.status" => {
             let n: u16 = value.parse().map_err(|_| invalid("not a valid u16"))?;
             Ok(serde_json::json!(n))
@@ -1497,15 +1975,12 @@ pub fn config_set(key: &str, value: &str) -> Result<serde_json::Value, ConfigErr
     };
     match key {
         "ports.engine" | "ports.status" => {
-            let leaf = ports_leaf(key)
-                .ok_or_else(|| ConfigError::InvalidValue {
-                    key: key.to_string(),
-                    value: parsed.to_string(),
-                    reason: "dotted ports key has no leaf segment".to_string(),
-                })?;
-            let ports = doc
-                .entry("ports")
-                .or_insert_with(|| serde_json::json!({}));
+            let leaf = ports_leaf(key).ok_or_else(|| ConfigError::InvalidValue {
+                key: key.to_string(),
+                value: parsed.to_string(),
+                reason: "dotted ports key has no leaf segment".to_string(),
+            })?;
+            let ports = doc.entry("ports").or_insert_with(|| serde_json::json!({}));
             let ports = ports.as_object_mut().ok_or(ConfigError::InvalidValue {
                 key: "ports".to_string(),
                 value: parsed.to_string(),
@@ -1623,11 +2098,32 @@ fn pick_opt_layers<T>(layers: Vec<(Option<T>, Source)>) -> (Option<T>, Source) {
     (None, Source::Default)
 }
 
-fn pick_extra_body(file: Option<ExtraBody>, auto: Option<ExtraBody>) -> (Option<ExtraBody>, Source) {
-    pick_opt_layers(vec![
-        (file, Source::File),
-        (auto, Source::Auto),
-    ])
+fn pick_extra_body(
+    file: Option<ExtraBody>,
+    auto: Option<ExtraBody>,
+) -> (Option<ExtraBody>, Source) {
+    pick_opt_layers(vec![(file, Source::File), (auto, Source::Auto)])
+}
+
+/// Comma-separated list knob: the winning layer's string is split on commas
+/// (entries trimmed, empties dropped). The source names the winning layer;
+/// the value is `Default`-empty when no layer carries one.
+fn pick_list(
+    env: Option<String>,
+    file: Option<Vec<String>>,
+    auto: Option<Vec<String>>,
+    parse: &dyn Fn(String) -> Vec<String>,
+) -> (Vec<String>, Source) {
+    if let Some(v) = env {
+        return (parse(v), Source::Env);
+    }
+    if let Some(v) = file {
+        return (v, Source::File);
+    }
+    if let Some(v) = auto {
+        return (v, Source::Auto);
+    }
+    (Vec::new(), Source::Default)
 }
 
 type ExtraBody = serde_json::Map<String, serde_json::Value>;
@@ -1648,48 +2144,48 @@ fn home_dir() -> Option<PathBuf> {
     }
 }
 
-    /// Hermetic builtin-default config for tests: resolves to the built-in
-    /// defaults with the state dir pinned to an empty temp dir, so a live user
-    /// `~/.castor/config.json` is never read (and its keys never leak in).
-    /// Every other `CASTOR_*` env override the loader reads is masked out for
-    /// the load, so a developer shell (or a test that set one) can never bend
-    /// the "defaults" — an inherited `CASTOR_BASE_URL` leaking in once
-    /// produced a 1-in-8 `DgiProbeError: connection to
-    /// http://127.0.0.1:18020/...` flake when the masked value still resolved
-    /// to the default engine port. `pub` so integration tests and other
-    /// modules' test suites share one seam.
-    pub fn load_isolated_defaults() -> Result<LoadedConfig, ConfigError> {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir =
-            std::env::temp_dir().join(format!("castor-isolated-cfg-{}-{}", std::process::id(), n));
-        std::fs::create_dir_all(&dir).map_err(|e| ConfigError::Read {
-            path: dir.clone(),
-            source: e,
-        })?;
-        #[cfg(test)]
-        {
-            if let Ok(mut dirs) = ISOLATED_CFG_TMP_DIRS.lock() {
-                dirs.push(dir.clone());
-            }
+/// Hermetic builtin-default config for tests: resolves to the built-in
+/// defaults with the state dir pinned to an empty temp dir, so a live user
+/// `~/.castor/config.json` is never read (and its keys never leak in).
+/// Every other `CASTOR_*` env override the loader reads is masked out for
+/// the load, so a developer shell (or a test that set one) can never bend
+/// the "defaults" — an inherited `CASTOR_BASE_URL` leaking in once
+/// produced a 1-in-8 `DgiProbeError: connection to
+/// http://127.0.0.1:18020/...` flake when the masked value still resolved
+/// to the default engine port. `pub` so integration tests and other
+/// modules' test suites share one seam.
+pub fn load_isolated_defaults() -> Result<LoadedConfig, ConfigError> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir =
+        std::env::temp_dir().join(format!("castor-isolated-cfg-{}-{}", std::process::id(), n));
+    std::fs::create_dir_all(&dir).map_err(|e| ConfigError::Read {
+        path: dir.clone(),
+        source: e,
+    })?;
+    #[cfg(test)]
+    {
+        if let Ok(mut dirs) = ISOLATED_CFG_TMP_DIRS.lock() {
+            dirs.push(dir.clone());
         }
-        // Mask EVERY `CASTOR_*` override except the pinned state dir: an
-        // inherited `CASTOR_BASE_URL` / `CASTOR_MODEL` / `CASTOR_PORT_ENGINE`
-        // would otherwise leak into the "isolated" config and point tests at
-        // a live endpoint. A masked key resolves to `None`, which the loader
-        // reads as "unset": the file layer wins, else the built-in default.
-        let pinned = dir.to_string_lossy().into_owned();
-        load_with(|key| {
-            if key == "CASTOR_STATE_DIR" {
-                Some(pinned.clone())
-            } else if key.starts_with("CASTOR_") {
-                None
-            } else {
-                std::env::var(key).ok()
-            }
-        })
     }
+    // Mask EVERY `CASTOR_*` override except the pinned state dir: an
+    // inherited `CASTOR_BASE_URL` / `CASTOR_MODEL` / `CASTOR_PORT_ENGINE`
+    // would otherwise leak into the "isolated" config and point tests at
+    // a live endpoint. A masked key resolves to `None`, which the loader
+    // reads as "unset": the file layer wins, else the built-in default.
+    let pinned = dir.to_string_lossy().into_owned();
+    load_with(|key| {
+        if key == "CASTOR_STATE_DIR" {
+            Some(pinned.clone())
+        } else if key.starts_with("CASTOR_") {
+            None
+        } else {
+            std::env::var(key).ok()
+        }
+    })
+}
 
 /// Test-only: remove one `castor-isolated-cfg-*` temp dir recorded by
 /// [`load_isolated_defaults`]. Called from the test's own scope exit (or a
@@ -1757,7 +2253,7 @@ pub(crate) fn set_key_in_dir(
                         key: key.to_string(),
                         value: parsed.to_string(),
                         reason: "dotted ports key has no leaf segment".to_string(),
-                    })
+                    });
                 }
             };
             let entry = doc
@@ -1782,10 +2278,7 @@ pub(crate) fn set_key_in_dir(
 /// Test-only helper: remove one key from `config.json` in an explicit state
 /// dir (the `config_unset` mutation path).
 #[cfg(test)]
-pub(crate) fn unset_key_in_dir(
-    dir: &std::path::Path,
-    key: &str,
-) -> Result<bool, ConfigError> {
+pub(crate) fn unset_key_in_dir(dir: &std::path::Path, key: &str) -> Result<bool, ConfigError> {
     let path = dir.join("config.json");
     if !path.is_file() {
         return Ok(false);
@@ -2616,16 +3109,21 @@ mod tests {
     fn per_os_commands_load_from_file_and_resolve_by_platform() {
         let l = load_case(
             &[],
-            Some(r#"{
+            Some(
+                r#"{
                 "launch_command": "generic",
                 "stop_command": "generic-stop",
                 "launch_command_windows": "cmd /c win.bat",
                 "launch_command_linux": "bash start.sh",
                 "stop_command_linux": "bash stop.sh"
-            }"#),
+            }"#,
+            ),
         );
         assert_eq!(l.config.launch_command.as_deref(), Some("generic"));
-        assert_eq!(l.config.launch_command_linux.as_deref(), Some("bash start.sh"));
+        assert_eq!(
+            l.config.launch_command_linux.as_deref(),
+            Some("bash start.sh")
+        );
         assert_eq!(l.config.stop_command_linux.as_deref(), Some("bash stop.sh"));
         #[cfg(target_os = "linux")]
         assert_eq!(l.config.effective_launch_command(), Some("bash start.sh"));
@@ -2808,13 +3306,20 @@ mod tests {
     #[test]
     fn format_json_carries_provenance_and_redacts_secrets() {
         let (dir, _guard) = tmp_dir();
-        std::fs::write(dir.join("config.json"), "{\"model\": \"m-file\", \"api_key\": \"sk-secret\"}").unwrap();
-        let loaded = load_with(|k| (k == "CASTOR_STATE_DIR").then(|| dir.display().to_string()))
-            .unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            "{\"model\": \"m-file\", \"api_key\": \"sk-secret\"}",
+        )
+        .unwrap();
+        let loaded =
+            load_with(|k| (k == "CASTOR_STATE_DIR").then(|| dir.display().to_string())).unwrap();
         let json = format_json(&loaded);
         assert_eq!(json["model"]["value"], serde_json::json!("m-file"));
         assert_eq!(json["model"]["source"], serde_json::json!("file"));
-        assert_eq!(json["bash_timeout_ms"]["source"], serde_json::json!("default"));
+        assert_eq!(
+            json["bash_timeout_ms"]["source"],
+            serde_json::json!("default")
+        );
         assert_eq!(json["api_key"]["value"], serde_json::json!("***"));
         assert!(config_get("no_such_key").is_err());
     }
@@ -2822,8 +3327,14 @@ mod tests {
     /// `parse_config_value` validates and normalizes every key family.
     #[test]
     fn parse_config_value_validates_per_key() {
-        assert_eq!(parse_config_value("bash_timeout_ms", "45000").unwrap(), serde_json::json!(45000));
-        assert_eq!(parse_config_value("dgi_enabled", "yes").unwrap(), serde_json::json!(true));
+        assert_eq!(
+            parse_config_value("bash_timeout_ms", "45000").unwrap(),
+            serde_json::json!(45000)
+        );
+        assert_eq!(
+            parse_config_value("dgi_enabled", "yes").unwrap(),
+            serde_json::json!(true)
+        );
         assert_eq!(
             parse_config_value("ast_gate_mode", "off").unwrap(),
             serde_json::json!("off")
@@ -2885,15 +3396,15 @@ mod tests {
         // crate's test suites, so no concurrent test observes the pin.
         let prev = std::env::var("CASTOR_STATE_DIR").ok();
         unsafe { std::env::set_var("CASTOR_STATE_DIR", &dir) };
-    let (engine, src) = config_get("ports.engine").unwrap();
-    assert_eq!(engine, serde_json::json!(19091));
-    assert_eq!(src, Source::File);
-    // `ports.status` keeps the default when not overridden.
-    let (status, _) = config_get("ports.status").unwrap();
-    assert!(
-        status.is_u64(),
-        "status must resolve to the default port number"
-    );
+        let (engine, src) = config_get("ports.engine").unwrap();
+        assert_eq!(engine, serde_json::json!(19091));
+        assert_eq!(src, Source::File);
+        // `ports.status` keeps the default when not overridden.
+        let (status, _) = config_get("ports.status").unwrap();
+        assert!(
+            status.is_u64(),
+            "status must resolve to the default port number"
+        );
         match prev {
             Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
             None => unsafe { std::env::remove_var("CASTOR_STATE_DIR") },
@@ -2921,8 +3432,8 @@ mod tests {
     #[test]
     fn config_get_state_dir_is_a_readable_leaf() {
         let (dir, _guard) = tmp_dir();
-        let loaded = load_with(|k| (k == "CASTOR_STATE_DIR").then(|| dir.display().to_string()))
-            .unwrap();
+        let loaded =
+            load_with(|k| (k == "CASTOR_STATE_DIR").then(|| dir.display().to_string())).unwrap();
         let json = format_json(&loaded);
         assert_eq!(
             json["state_dir"]["value"],
@@ -2937,12 +3448,208 @@ mod tests {
     #[test]
     fn ports_envelope_has_no_outer_source() {
         let (dir, _guard) = tmp_dir();
-        let loaded = load_with(|k| (k == "CASTOR_STATE_DIR").then(|| dir.display().to_string()))
-            .unwrap();
+        let loaded =
+            load_with(|k| (k == "CASTOR_STATE_DIR").then(|| dir.display().to_string())).unwrap();
         let json = format_json(&loaded);
         assert!(json["ports"].get("source").is_none());
-        assert_eq!(json["ports"]["value"]["engine"]["source"], serde_json::json!("default"));
-        assert_eq!(json["ports"]["value"]["status"]["source"], serde_json::json!("default"));
+        assert_eq!(
+            json["ports"]["value"]["engine"]["source"],
+            serde_json::json!("default")
+        );
+        assert_eq!(
+            json["ports"]["value"]["status"]["source"],
+            serde_json::json!("default")
+        );
+    }
+
+    /// The seven sandbox knobs resolve through all four tiers, render in
+    /// both config surfaces, validate at the boundary, and round-trip
+    /// through set/unset.
+    #[test]
+    fn sandbox_knobs_precedence_and_defaults() {
+        // Defaults: Standard level, unset overrides, empty lists.
+        let l = load_case3(&[], None, None);
+        assert_eq!(l.config.sandbox_level, SandboxLevel::Standard);
+        assert_eq!(l.sources.sandbox_level, Source::Default);
+        assert_eq!(l.config.sandbox_allow_network, None);
+        assert_eq!(l.sources.sandbox_allow_network, Source::Default);
+        assert_eq!(l.config.sandbox_allow_ssh, None);
+        assert_eq!(l.config.sandbox_fail_closed, None);
+        assert!(l.config.sandbox_extra_read_paths.is_empty());
+        assert!(l.config.sandbox_extra_write_paths.is_empty());
+        assert!(l.config.sandbox_env_passthrough.is_empty());
+
+        // File layer.
+        let file_json = r#"{
+            "sandbox_level": "strict",
+            "sandbox_allow_network": true,
+            "sandbox_allow_ssh": false,
+            "sandbox_extra_read_paths": ["/data/shared"],
+            "sandbox_extra_write_paths": ["/var/tmp/out"],
+            "sandbox_env_passthrough": ["GH_TOKEN", "http_proxy"],
+            "sandbox_fail_closed": true
+        }"#;
+        let l = load_case3(&[], Some(file_json), None);
+        assert_eq!(l.config.sandbox_level, SandboxLevel::Strict);
+        assert_eq!(l.sources.sandbox_level, Source::File);
+        assert_eq!(l.config.sandbox_allow_network, Some(true));
+        assert_eq!(l.config.sandbox_allow_ssh, Some(false));
+        assert_eq!(l.config.sandbox_extra_read_paths, vec!["/data/shared"]);
+        assert_eq!(l.config.sandbox_extra_write_paths, vec!["/var/tmp/out"]);
+        assert_eq!(
+            l.config.sandbox_env_passthrough,
+            vec!["GH_TOKEN", "http_proxy"]
+        );
+        assert_eq!(l.config.sandbox_fail_closed, Some(true));
+
+        // Env layer beats file, comma-separated lists split and trim.
+        let l = load_case3(
+            &[
+                ("CASTOR_SANDBOX_LEVEL", "permissive"),
+                ("CASTOR_SANDBOX_ALLOW_NETWORK", "false"),
+                ("CASTOR_SANDBOX_ALLOW_SSH", "true"),
+                ("CASTOR_SANDBOX_EXTRA_READ_PATHS", " /a , /b,,/c "),
+                ("CASTOR_SANDBOX_EXTRA_WRITE_PATHS", "/w"),
+                ("CASTOR_SANDBOX_ENV_PASSTHROUGH", "FOO,BAR"),
+                ("CASTOR_SANDBOX_FAIL_CLOSED", "false"),
+            ],
+            Some(file_json),
+            None,
+        );
+        assert_eq!(l.config.sandbox_level, SandboxLevel::Permissive);
+        assert_eq!(l.sources.sandbox_level, Source::Env);
+        assert_eq!(l.config.sandbox_allow_network, Some(false));
+        assert_eq!(l.config.sandbox_allow_ssh, Some(true));
+        assert_eq!(l.config.sandbox_extra_read_paths, vec!["/a", "/b", "/c"]);
+        assert_eq!(l.sources.sandbox_extra_read_paths, Source::Env);
+        assert_eq!(l.config.sandbox_extra_write_paths, vec!["/w"]);
+        assert_eq!(l.config.sandbox_env_passthrough, vec!["FOO", "BAR"]);
+        assert_eq!(l.config.sandbox_fail_closed, Some(false));
+
+        // Auto layer sits between file and default.
+        let l = load_case3(&[], None, Some("{\"sandbox_level\":\"strict\"}"));
+        assert_eq!(l.config.sandbox_level, SandboxLevel::Strict);
+        assert_eq!(l.sources.sandbox_level, Source::Auto);
+
+        // Invalid values fail fast at both the env and file boundaries.
+        let err = load_with_env(&[("CASTOR_SANDBOX_LEVEL", "paranoid")]).unwrap_err();
+        assert!(matches!(err, ConfigError::InvalidValue { .. }), "{err:?}");
+        let (dir, _guard) = tmp_dir();
+        std::fs::write(dir.join("config.json"), "{\"sandbox_level\":\"loud\"}").unwrap();
+        let err = load_with(|k| (k == "CASTOR_STATE_DIR").then(|| dir.display().to_string()))
+            .unwrap_err();
+        assert!(matches!(err, ConfigError::Parse { .. }), "{err:?}");
+    }
+
+    /// `SandboxConfig` resolves the effective booleans from the level and
+    /// its explicit overrides, both from a live `Config` and from `Default`.
+    #[test]
+    fn sandbox_config_effective_resolution() {
+        let cfg = crate::config::SandboxConfig::default();
+        assert_eq!(cfg.level, SandboxLevel::Standard);
+        assert!(cfg.effective_allow_network());
+        assert!(!cfg.effective_allow_ssh());
+        assert!(!cfg.effective_fail_closed());
+
+        let loaded = load_case(&[], None);
+        let sc = crate::config::SandboxConfig::from_config(&loaded.config);
+        assert!(sc.effective_allow_network());
+        assert!(!sc.effective_fail_closed());
+
+        let loaded = load_case(&[("CASTOR_SANDBOX_LEVEL", "strict")], None);
+        let sc = crate::config::SandboxConfig::from_config(&loaded.config);
+        assert!(!sc.effective_allow_network());
+        assert!(!sc.effective_allow_ssh());
+        assert!(sc.effective_fail_closed());
+
+        // Explicit overrides beat the level default in both directions.
+        let loaded = load_case(
+            &[
+                ("CASTOR_SANDBOX_LEVEL", "strict"),
+                ("CASTOR_SANDBOX_ALLOW_NETWORK", "true"),
+                ("CASTOR_SANDBOX_ALLOW_SSH", "true"),
+                ("CASTOR_SANDBOX_FAIL_CLOSED", "false"),
+            ],
+            None,
+        );
+        let sc = crate::config::SandboxConfig::from_config(&loaded.config);
+        assert!(sc.effective_allow_network());
+        assert!(sc.effective_allow_ssh());
+        assert!(!sc.effective_fail_closed());
+    }
+
+    /// The sandbox fields render in `format_loaded` and `format_json` with
+    /// per-key provenance, and validate through `parse_config_value`.
+    #[test]
+    fn sandbox_knobs_render_and_parse() {
+        let loaded = load_case3(&[], None, None);
+        let text = format_loaded(&loaded);
+        assert!(text.contains("sandbox_level"), "{text}");
+        // The row renders `name = value [source]` with column padding.
+        assert!(
+            text.lines().any(|l| l.starts_with("sandbox_level")
+                && l.contains("standard")
+                && l.contains("[default]")),
+            "{text}"
+        );
+        let json = format_json(&loaded);
+        assert_eq!(
+            json["sandbox_level"]["value"],
+            serde_json::json!("standard")
+        );
+        assert_eq!(
+            json["sandbox_level"]["source"],
+            serde_json::json!("default")
+        );
+        assert!(json["sandbox_allow_network"]["value"].is_null());
+        assert_eq!(
+            json["sandbox_extra_read_paths"]["value"],
+            serde_json::json!([])
+        );
+
+        assert_eq!(
+            parse_config_value("sandbox_level", "strict").unwrap(),
+            serde_json::json!("strict")
+        );
+        assert!(parse_config_value("sandbox_level", "loud").is_err());
+        assert_eq!(
+            parse_config_value("sandbox_allow_network", "yes").unwrap(),
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            parse_config_value("sandbox_extra_read_paths", " /a , /b ").unwrap(),
+            serde_json::json!(["/a", "/b"])
+        );
+
+        // Round-trip through the set/unset mutation seam.
+        let (dir, _guard) = tmp_dir();
+        set_key_in_dir(&dir, "sandbox_level", "permissive").unwrap();
+        set_key_in_dir(&dir, "sandbox_env_passthrough", "A,B").unwrap();
+        let loaded =
+            load_with(|k| (k == "CASTOR_STATE_DIR").then(|| dir.display().to_string())).unwrap();
+        assert_eq!(loaded.config.sandbox_level, SandboxLevel::Permissive);
+        assert_eq!(loaded.sources.sandbox_level, Source::File);
+        assert_eq!(loaded.config.sandbox_env_passthrough, vec!["A", "B"]);
+        assert!(unset_key_in_dir(&dir, "sandbox_level").unwrap());
+        assert!(!unset_key_in_dir(&dir, "sandbox_level").unwrap());
+    }
+
+    /// The isolated-defaults loader masks every `CASTOR_*` override, so the
+    /// sandbox knobs land on their built-in defaults even when the dev shell
+    /// exports them.
+    #[test]
+    fn isolated_defaults_carry_sandbox_defaults() {
+        let loaded = crate::config::load_isolated_defaults().unwrap();
+        let dir = loaded.config.state_dir.clone();
+        assert_eq!(loaded.config.sandbox_level, SandboxLevel::Standard);
+        assert_eq!(loaded.sources.sandbox_level, Source::Default);
+        assert_eq!(loaded.config.sandbox_allow_network, None);
+        assert_eq!(loaded.config.sandbox_allow_ssh, None);
+        assert_eq!(loaded.config.sandbox_fail_closed, None);
+        assert!(loaded.config.sandbox_extra_read_paths.is_empty());
+        assert!(loaded.config.sandbox_extra_write_paths.is_empty());
+        assert!(loaded.config.sandbox_env_passthrough.is_empty());
+        crate::config::remove_isolated_cfg_dir(&dir);
     }
 
     /// The mutation commands write and remove keys atomically: set validates
@@ -2982,8 +3689,8 @@ mod tests {
         assert_eq!(raw["ports"]["engine"], serde_json::json!(19091));
 
         // The written layer reloads through the injectable seam.
-        let loaded = load_with(|k| (k == "CASTOR_STATE_DIR").then(|| dir.display().to_string()))
-            .unwrap();
+        let loaded =
+            load_with(|k| (k == "CASTOR_STATE_DIR").then(|| dir.display().to_string())).unwrap();
         assert_eq!(loaded.config.bash_timeout_ms, 45_000);
         assert_eq!(loaded.sources.bash_timeout_ms, Source::File);
         assert_eq!(loaded.config.ports.engine, 19091);

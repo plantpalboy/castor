@@ -2961,6 +2961,13 @@ data: [DONE]
             session_archive_after_days: 7,
             session_compression_level: 19,
             extra_body: None,
+            sandbox_level: crate::config::SandboxLevel::default(),
+            sandbox_allow_network: None,
+            sandbox_allow_ssh: None,
+            sandbox_extra_read_paths: Vec::new(),
+            sandbox_extra_write_paths: Vec::new(),
+            sandbox_env_passthrough: Vec::new(),
+            sandbox_fail_closed: None,
             state_dir: std::env::temp_dir(),
         };
         let client = EngineClient::from_config(&cfg).unwrap();
@@ -3024,6 +3031,13 @@ data: [DONE]
             session_archive_after_days: 7,
             session_compression_level: 19,
             extra_body: None,
+            sandbox_level: crate::config::SandboxLevel::default(),
+            sandbox_allow_network: None,
+            sandbox_allow_ssh: None,
+            sandbox_extra_read_paths: Vec::new(),
+            sandbox_extra_write_paths: Vec::new(),
+            sandbox_env_passthrough: Vec::new(),
+            sandbox_fail_closed: None,
             state_dir: std::env::temp_dir(),
         };
         let missing_client = EngineClient::from_config(&cfg_missing).unwrap();
@@ -3093,6 +3107,13 @@ data: [DONE]
             session_archive_after_days: 7,
             session_compression_level: 19,
             extra_body: None,
+            sandbox_level: crate::config::SandboxLevel::default(),
+            sandbox_allow_network: None,
+            sandbox_allow_ssh: None,
+            sandbox_extra_read_paths: Vec::new(),
+            sandbox_extra_write_paths: Vec::new(),
+            sandbox_env_passthrough: Vec::new(),
+            sandbox_fail_closed: None,
             state_dir: std::env::temp_dir(),
         };
         let client = EngineClient::from_config(&cfg).unwrap();
@@ -3184,6 +3205,13 @@ data: [DONE]
             session_archive_after_days: 7,
             session_compression_level: 19,
             extra_body: None,
+            sandbox_level: crate::config::SandboxLevel::default(),
+            sandbox_allow_network: None,
+            sandbox_allow_ssh: None,
+            sandbox_extra_read_paths: Vec::new(),
+            sandbox_extra_write_paths: Vec::new(),
+            sandbox_env_passthrough: Vec::new(),
+            sandbox_fail_closed: None,
             state_dir: std::env::temp_dir(),
         };
         let client = EngineClient::from_config(&cfg).unwrap();
