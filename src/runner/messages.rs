@@ -26,7 +26,17 @@ pub(crate) fn msg(role: &str, content: impl Into<String>) -> Message {
         content: content.into(),
         tool_calls: Vec::new(),
         tool_call_id: None,
+        reasoning_content: None,
     }
+}
+
+/// Normalize the assistant turn's interleaved reasoning trace for history:
+/// `None` for a blank/whitespace-only trace so the echoed message never
+/// carries an empty `reasoning_content`. The caller strips raw thinking tags
+/// from `content` before persisting, so the trace is never duplicated into
+/// `content`.
+pub(crate) fn normalize_reasoning_trace(rc: Option<String>) -> Option<String> {
+    rc.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 /// Strip reasoning traces from an assistant message before persisting it in
@@ -197,6 +207,47 @@ pub(crate) fn metrics_json(m: &Metrics) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_reasoning_trace_drops_blank_and_trims() {
+        assert_eq!(normalize_reasoning_trace(None), None);
+        assert_eq!(normalize_reasoning_trace(Some(String::new())), None);
+        assert_eq!(normalize_reasoning_trace(Some("  \n ".into())), None);
+        assert_eq!(
+            normalize_reasoning_trace(Some("  weighing the options  ".into())),
+            Some("weighing the options".to_string())
+        );
+    }
+
+    #[test]
+    fn assistant_history_never_duplicates_reasoning_into_content() {
+        // The session strips raw thinking tags from `content` and carries the
+        // trace separately in `reasoning_content`; the stripped content must
+        // not contain the trace text, and the trace survives normalization.
+        let open = concat!("<", "think>");
+        let close = concat!("</", "think>");
+        let raw = format!("{open}the answer is 42{close}Done.");
+        let stripped = strip_reasoning_tags(&raw, open, close);
+        assert_eq!(stripped, "Done.");
+        assert!(!stripped.contains("the answer is 42"));
+        let m = msg("assistant", stripped);
+        assert_eq!(
+            normalize_reasoning_trace(Some("the answer is 42".into())),
+            Some("the answer is 42".to_string())
+        );
+        // The echoed message keeps content and trace disjoint.
+        let mut echoed = m;
+        echoed.reasoning_content = normalize_reasoning_trace(Some("the answer is 42".into()));
+        assert!(
+            !echoed
+                .content
+                .contains(echoed.reasoning_content.as_deref().unwrap())
+        );
+        assert_eq!(
+            echoed.reasoning_content.as_deref(),
+            Some("the answer is 42")
+        );
+    }
 
     #[test]
     fn strip_reasoning_tags_removes_open_and_close_span() {

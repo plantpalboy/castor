@@ -70,6 +70,9 @@ pub struct ConfigOverrides {
     pub api_key: Option<String>,
     pub dgi_enabled: Option<bool>,
     pub sandbox_level: Option<crate::config::SandboxLevel>,
+    /// Per-dispatch `reasoning_effort` tier; `None` keeps the configured
+    /// session tier (default `high`).
+    pub reasoning_effort: Option<String>,
 }
 
 impl ConfigOverrides {
@@ -89,6 +92,9 @@ impl ConfigOverrides {
         }
         if let Some(s) = self.sandbox_level {
             config.sandbox_level = s;
+        }
+        if let Some(e) = &self.reasoning_effort {
+            config.reasoning_effort = e.clone();
         }
     }
 }
@@ -928,6 +934,13 @@ pub async fn run_job_with_engine(
     // 5. Record session start (with git provenance) on the EventLogger
     //    created before the DGI gate (step 1), so the ledger order is
     //    session_start → dgi → dispatch/tool_result → final.
+    // The effective tier: the dispatch-supplied override when present, else
+    // the configured session tier (default `high`).
+    let effective_effort = spec
+        .reasoning_effort
+        .clone()
+        .or_else(|| Some(config.reasoning_effort.clone()))
+        .filter(|e| !e.trim().is_empty());
     let (base_commit, git_dirty) = probe_git_provenance(&workspace_root).await;
     let mut session_start = json!({
         "type": "session_start",
@@ -935,7 +948,7 @@ pub async fn run_job_with_engine(
         "taskId": spec.task_id,
         "cwd": spec.cwd,
         "prompt": spec.prompt,
-        "reasoning_effort": spec.reasoning_effort,
+        "reasoning_effort": effective_effort,
         "base_commit": base_commit,
         "git_dirty": git_dirty,
     });
@@ -1044,7 +1057,9 @@ pub async fn run_job_with_engine(
         )
         .with_turn_watchdog(config.turn_timeout_secs, config.max_turn_reasoning_tokens);
     options.workspace = Some(workspace_root.clone());
-    options.reasoning_effort = spec.reasoning_effort.clone();
+    // Effective tier: dispatch override > configured session tier (default
+    // `high`); an explicit `none` (or empty) tier disables the override.
+    options.reasoning_effort = effective_effort;
     // 0 when unset → the session-history watermark is disabled (zero behavior
     // change for callers that don't configure a context budget).
     options.max_context = max_ctx as usize;
@@ -1467,13 +1482,13 @@ mod tests {
             .iter()
             .find(|e| e["type"] == "session_start")
             .expect("session_start event present");
-        // Unset effort: the field is present and null (honest "server default
-        // applied" — not missing, which would be indistinguishable from a
-        // pre-override session).
+        // Unset dispatch effort: the ledger records the *effective* tier —
+        // the configured session default (`high`) — so an operator reading
+        // the ledger sees exactly what the engine received.
         assert_eq!(
             session_start["reasoning_effort"],
-            serde_json::Value::Null,
-            "session_start must carry reasoning_effort=null when unset: {session_start}"
+            serde_json::Value::String("high".to_string()),
+            "session_start must carry the effective default tier when unset: {session_start}"
         );
         assert!(events.iter().any(|e| e["type"] == "final"));
 

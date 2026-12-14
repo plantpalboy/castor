@@ -38,6 +38,7 @@ fn live_config() -> Option<Config> {
         stop_command_linux: None,
         stop_command_macos: None,
         max_context: None,
+        reasoning_effort: "high".to_string(),
         ports: castor::config::Ports::default(),
         max_concurrent_tasks: 1,
         tool_prefix: "castor".into(),
@@ -124,12 +125,14 @@ fn live_messages() -> Vec<Message> {
                 .into(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            reasoning_content: None,
         },
         Message {
             role: "user".into(),
             content: "Inspect provider.rs and report the count_tokens probe order.".into(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            reasoning_content: None,
         },
         Message {
             role: "assistant".into(),
@@ -141,6 +144,7 @@ fn live_messages() -> Vec<Message> {
                 arguments: r#"{"path": "src/engine/provider.rs", "start_line": 395}"#.into(),
             }],
             tool_call_id: None,
+            reasoning_content: None,
         },
         Message {
             role: "tool".into(),
@@ -149,12 +153,14 @@ fn live_messages() -> Vec<Message> {
                 .into(),
             tool_calls: Vec::new(),
             tool_call_id: Some("call_live_1".into()),
+            reasoning_content: None,
         },
         Message {
             role: "user".into(),
             content: "Now summarize the exact-count endpoint contract in one sentence.".into(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            reasoning_content: None,
         },
     ]
 }

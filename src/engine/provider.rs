@@ -66,6 +66,13 @@ pub struct Message {
     pub tool_calls: Vec<ToolCall>,
     /// Present on tool-role messages; the id of the tool call being answered.
     pub tool_call_id: Option<String>,
+    /// The assistant turn's interleaved reasoning trace (`reasoning_content`),
+    /// echoed back on assistant messages so thinking models keep reasoning
+    /// continuity across turns. `None` (or blank) serializes to no key at all,
+    /// leaving the wire message byte-identical to a non-thinking shape. The
+    /// persisted-history mirror ([`crate::runner::context::PersistedMessage`])
+    /// carries the matching `skip_serializing_if = "Option::is_none"`.
+    pub reasoning_content: Option<String>,
 }
 
 impl Message {
@@ -120,6 +127,18 @@ impl Message {
         }
         if let Some(id) = &self.tool_call_id {
             obj.insert("tool_call_id".into(), json!(id));
+        }
+        // Interleaved-reasoning passback: echo the assistant turn's
+        // `reasoning_content` back so the model keeps its thinking continuity.
+        // Blank/whitespace-only traces are dropped so the wire shape stays
+        // byte-identical to a non-thinking completion.
+        if let Some(rc) = self
+            .reasoning_content
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("reasoning_content".into(), json!(rc));
         }
         Value::Object(obj)
     }
@@ -1940,6 +1959,7 @@ mod tests {
             content: "hi".into(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            reasoning_content: None,
         }
     }
 
@@ -2635,6 +2655,7 @@ data: [DONE]
             content: "[Visual Inspection Attachment: data:image/png;base64,iVBORw0KGgo=]".into(),
             tool_calls: vec![],
             tool_call_id: None,
+            reasoning_content: None,
         };
         let json = m.to_json();
         assert_eq!(json["role"], "user");
@@ -2656,6 +2677,7 @@ data: [DONE]
                 .into(),
             tool_calls: vec![],
             tool_call_id: None,
+            reasoning_content: None,
         };
         let json = m.to_json();
         let parts = json["content"].as_array().expect("must be content array");
@@ -2673,9 +2695,53 @@ data: [DONE]
             content: "[Visual Inspection Attachment: not-an-image]".into(),
             tool_calls: vec![],
             tool_call_id: None,
+            reasoning_content: None,
         };
         let json = m.to_json();
         assert!(json["content"].is_string());
+    }
+
+    #[test]
+    fn reasoning_content_omitted_when_none_blank_or_whitespace() {
+        // None: no `reasoning_content` key at all — the wire shape stays
+        // byte-identical to a non-thinking assistant message.
+        let m = Message {
+            role: "assistant".into(),
+            content: "done".into(),
+            tool_calls: vec![],
+            tool_call_id: None,
+            reasoning_content: None,
+        };
+        let json = m.to_json();
+        assert!(json.get("reasoning_content").is_none());
+
+        // Blank / whitespace-only traces are dropped too.
+        for blank in [Some(String::new()), Some("   \n ".to_string())] {
+            let m = Message {
+                role: "assistant".into(),
+                content: "done".into(),
+                tool_calls: vec![],
+                tool_call_id: None,
+                reasoning_content: blank,
+            };
+            assert!(
+                m.to_json().get("reasoning_content").is_none(),
+                "blank trace must not serialize a key"
+            );
+        }
+    }
+
+    #[test]
+    fn reasoning_content_present_serializes_trimmed() {
+        let m = Message {
+            role: "assistant".into(),
+            content: "done".into(),
+            tool_calls: vec![],
+            tool_call_id: None,
+            reasoning_content: Some("  weighing the options  ".to_string()),
+        };
+        let json = m.to_json();
+        assert_eq!(json["reasoning_content"], json!("weighing the options"));
     }
 
     #[test]
@@ -2927,6 +2993,7 @@ data: [DONE]
             stop_command_linux: None,
             stop_command_macos: None,
             max_context: None,
+            reasoning_effort: "high".to_string(),
             ports: crate::config::Ports::default(),
             max_concurrent_tasks: 1,
             tool_prefix: "castor".into(),
@@ -2972,6 +3039,7 @@ data: [DONE]
             content: "hello".into(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            reasoning_content: None,
         }];
         let tools = vec![ToolSchema {
             name: "bash".into(),
@@ -2997,6 +3065,7 @@ data: [DONE]
             stop_command_linux: None,
             stop_command_macos: None,
             max_context: None,
+            reasoning_effort: "high".to_string(),
             ports: crate::config::Ports::default(),
             max_concurrent_tasks: 1,
             tool_prefix: "castor".into(),
@@ -3073,6 +3142,7 @@ data: [DONE]
             stop_command_linux: None,
             stop_command_macos: None,
             max_context: None,
+            reasoning_effort: "high".to_string(),
             ports: crate::config::Ports::default(),
             max_concurrent_tasks: 1,
             tool_prefix: "castor".into(),
@@ -3119,12 +3189,14 @@ data: [DONE]
                 content: "be helpful".into(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                reasoning_content: None,
             },
             Message {
                 role: "user".into(),
                 content: "hello".into(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                reasoning_content: None,
             },
         ];
         let tools = vec![ToolSchema {
@@ -3171,6 +3243,7 @@ data: [DONE]
             stop_command_linux: None,
             stop_command_macos: None,
             max_context: None,
+            reasoning_effort: "high".to_string(),
             ports: crate::config::Ports::default(),
             max_concurrent_tasks: 1,
             tool_prefix: "castor".into(),
@@ -3216,6 +3289,7 @@ data: [DONE]
             content: "hello".into(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            reasoning_content: None,
         }];
         // First call pays the 404 probe; the rest are memoized away.
         assert_eq!(client.count_tokens(&msgs, &[]).await, None);
@@ -3245,18 +3319,21 @@ data: [DONE]
                 content: "sys one".into(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                reasoning_content: None,
             },
             Message {
                 role: "system".into(),
                 content: "sys two".into(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                reasoning_content: None,
             },
             Message {
                 role: "user".into(),
                 content: "run the tool".into(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                reasoning_content: None,
             },
             Message {
                 role: "assistant".into(),
@@ -3268,24 +3345,28 @@ data: [DONE]
                     arguments: r#"{"command": "ls"}"#.into(),
                 }],
                 tool_call_id: None,
+                reasoning_content: None,
             },
             Message {
                 role: "tool".into(),
                 content: "file_a".into(),
                 tool_calls: Vec::new(),
                 tool_call_id: Some("call_1".into()),
+                reasoning_content: None,
             },
             Message {
                 role: "tool".into(),
                 content: "file_b".into(),
                 tool_calls: Vec::new(),
                 tool_call_id: Some("call_2".into()),
+                reasoning_content: None,
             },
             Message {
                 role: "user".into(),
                 content: "and now?".into(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                reasoning_content: None,
             },
         ];
         let tools = vec![ToolSchema {
@@ -3634,6 +3715,7 @@ data: [DONE]
                     arguments: "null".into(),
                 }],
                 tool_call_id: None,
+                reasoning_content: None,
             },
             Message {
                 role: "assistant".into(),
@@ -3645,6 +3727,7 @@ data: [DONE]
                     arguments: r#"{"path": "Cargo.tom""#.into(),
                 }],
                 tool_call_id: None,
+                reasoning_content: None,
             },
         ];
         let wire: Vec<Value> = poisoned.iter().map(Message::to_json).collect();

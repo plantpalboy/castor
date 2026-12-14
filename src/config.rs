@@ -198,6 +198,11 @@ pub struct Config {
     pub stop_command_macos: Option<String>,
     pub max_context: Option<u32>,
     pub ports: Ports,
+    /// Session-wide `reasoning_effort` tier sent on every engine call
+    /// (`low` | `medium` | `high` | `xhigh`; `none` sends no override).
+    /// Default `"high"` — the official agentic tier for thinking models.
+    /// Env: `CASTOR_REASONING_EFFORT`.
+    pub reasoning_effort: String,
     pub max_concurrent_tasks: u32,
     pub tool_prefix: String,
     pub searxng_url: Option<String>,
@@ -409,6 +414,7 @@ pub struct Sources {
     pub dgi_reject_margin: Source,
     pub dgi_bypass_warm_session: Source,
     pub dgi_reasoning_effort: Source,
+    pub reasoning_effort: Source,
     pub dgi_timeout_secs: Source,
     pub dgi_fail_open: Source,
     pub reasoning_open_tag: Source,
@@ -458,6 +464,7 @@ impl Sources {
             "dgi_reject_margin" => self.dgi_reject_margin,
             "dgi_bypass_warm_session" => self.dgi_bypass_warm_session,
             "dgi_reasoning_effort" => self.dgi_reasoning_effort,
+            "reasoning_effort" => self.reasoning_effort,
             "dgi_timeout_secs" => self.dgi_timeout_secs,
             "dgi_fail_open" => self.dgi_fail_open,
             "dgi_admit_cache_size" => self.dgi_admit_cache_size,
@@ -542,6 +549,7 @@ struct FileConfig {
     dgi_reject_margin: Option<f64>,
     dgi_bypass_warm_session: Option<bool>,
     dgi_reasoning_effort: Option<String>,
+    reasoning_effort: Option<String>,
     dgi_timeout_secs: Option<u64>,
     dgi_fail_open: Option<bool>,
     reasoning_open_tag: Option<String>,
@@ -919,6 +927,15 @@ fn load_with_rest(get_env: &dyn Fn(&str) -> Option<String>) -> Result<LoadedConf
         auto.and_then(|f| f.dgi_reasoning_effort.clone()),
         "none".to_string(),
     );
+    // Session-wide engine `reasoning_effort`: explicit Castor default `high`
+    // (the official agentic tier for thinking models). The DGI probe tier
+    // (`dgi_reasoning_effort`, default `none`) stays separate.
+    let (reasoning_effort, src_reasoning_effort) = pick4(
+        env_str("CASTOR_REASONING_EFFORT"),
+        file.and_then(|f| f.reasoning_effort.clone()),
+        auto.and_then(|f| f.reasoning_effort.clone()),
+        "high".to_string(),
+    );
     let (dgi_timeout_secs, src_dgi_timeout_secs) = pick4(
         env_u64("CASTOR_DGI_TIMEOUT_SECS")?,
         file.and_then(|f| f.dgi_timeout_secs),
@@ -1142,6 +1159,7 @@ fn load_with_rest(get_env: &dyn Fn(&str) -> Option<String>) -> Result<LoadedConf
             dgi_reject_margin,
             dgi_bypass_warm_session,
             dgi_reasoning_effort,
+            reasoning_effort,
             dgi_timeout_secs,
             dgi_fail_open,
             reasoning_open_tag,
@@ -1189,6 +1207,7 @@ fn load_with_rest(get_env: &dyn Fn(&str) -> Option<String>) -> Result<LoadedConf
             dgi_reject_margin: src_dgi_reject_margin,
             dgi_bypass_warm_session: src_dgi_bypass_warm_session,
             dgi_reasoning_effort: src_dgi_reasoning_effort,
+            reasoning_effort: src_reasoning_effort,
             dgi_timeout_secs: src_dgi_timeout_secs,
             dgi_fail_open: src_dgi_fail_open,
             reasoning_open_tag: src_reasoning_open_tag,
@@ -1241,7 +1260,7 @@ pub fn format_loaded(loaded: &LoadedConfig) -> String {
             None => "<unset>".to_string(),
         }
     }
-    let rows: [(&str, std::borrow::Cow<'_, str>, Source); 47] = [
+    let rows: [(&str, std::borrow::Cow<'_, str>, Source); 48] = [
         ("model", opt(c.model.as_deref()).into(), s.model),
         ("base_url", opt(c.base_url.as_deref()).into(), s.base_url),
         ("api_key", secret(c.api_key.as_deref()).into(), s.api_key),
@@ -1323,6 +1342,11 @@ pub fn format_loaded(loaded: &LoadedConfig) -> String {
             "dgi_reasoning_effort",
             c.dgi_reasoning_effort.as_str().into(),
             s.dgi_reasoning_effort,
+        ),
+        (
+            "reasoning_effort",
+            c.reasoning_effort.as_str().into(),
+            s.reasoning_effort,
         ),
         (
             "dgi_timeout_secs",
@@ -1589,6 +1613,10 @@ pub fn format_json(loaded: &LoadedConfig) -> serde_json::Value {
         kv(c.dgi_reasoning_effort.clone(), s.dgi_reasoning_effort),
     );
     map.insert(
+        "reasoning_effort".into(),
+        kv(c.reasoning_effort.clone(), s.reasoning_effort),
+    );
+    map.insert(
         "dgi_timeout_secs".into(),
         kv(c.dgi_timeout_secs, s.dgi_timeout_secs),
     );
@@ -1736,6 +1764,7 @@ fn file_field_for(key: &str) -> Option<&'static str> {
         "dgi_reject_margin",
         "dgi_bypass_warm_session",
         "dgi_reasoning_effort",
+        "reasoning_effort",
         "dgi_timeout_secs",
         "dgi_fail_open",
         "dgi_admit_cache_size",
@@ -1824,7 +1853,8 @@ pub fn parse_config_value(key: &str, value: &str) -> Result<serde_json::Value, C
         | "tool_prefix"
         | "searxng_url"
         | "brave_api_key"
-        | "dgi_reasoning_effort" => Ok(serde_json::Value::String(value.to_string())),
+        | "dgi_reasoning_effort"
+        | "reasoning_effort" => Ok(serde_json::Value::String(value.to_string())),
         "max_context" => {
             // `Config::max_context` is `Option<u32>`: a value beyond `u32`
             // must be rejected at the boundary, not silently clamp later.
@@ -2919,6 +2949,41 @@ mod tests {
             ),
             ("none", Source::Default)
         );
+    }
+
+    #[test]
+    fn reasoning_effort_defaults_high_with_env_and_file_override() {
+        // Default: the explicit agentic tier `high`, sourced as Default.
+        let l = load_case(&[], None);
+        assert_eq!(
+            (
+                l.config.reasoning_effort.as_str(),
+                l.sources.reasoning_effort
+            ),
+            ("high", Source::Default)
+        );
+        // Env wins over file and default.
+        let l = load_case(
+            &[("CASTOR_REASONING_EFFORT", "xhigh")],
+            Some(r#"{"reasoning_effort": "medium"}"#),
+        );
+        assert_eq!(
+            (
+                l.config.reasoning_effort.as_str(),
+                l.sources.reasoning_effort
+            ),
+            ("xhigh", Source::Env)
+        );
+        // File wins over default; the DGI probe tier stays separate at `none`.
+        let l = load_case(&[], Some(r#"{"reasoning_effort": "low"}"#));
+        assert_eq!(
+            (
+                l.config.reasoning_effort.as_str(),
+                l.sources.reasoning_effort
+            ),
+            ("low", Source::File)
+        );
+        assert_eq!(l.config.dgi_reasoning_effort, "none");
     }
 
     #[test]

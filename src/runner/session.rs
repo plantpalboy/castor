@@ -19,8 +19,8 @@ use crate::runner::events::EventLogger;
 use crate::runner::loop_detector::{LOOP_THRESHOLD, LOOP_WINDOW, TOOL_ERROR_STREAK, extract_path};
 use crate::runner::loop_detector::{LoopDetector, LoopState};
 use crate::runner::messages::{
-    completion_text, invalid_tool_arguments_message, metrics_json, msg, resolve_final_report,
-    sanitize_tool_delimiters, strip_reasoning_tags,
+    completion_text, invalid_tool_arguments_message, metrics_json, msg, normalize_reasoning_trace,
+    resolve_final_report, sanitize_tool_delimiters, strip_reasoning_tags,
 };
 use crate::runner::salvage::{
     extract_finish_summary, is_reasoning_ceiling, run_degenerate_final_salvage,
@@ -151,6 +151,7 @@ fn push_image_attachments(messages: &mut Vec<Message>, attachments: Vec<String>)
             content: format!("[Visual Inspection Attachment: {data_url}]"),
             tool_call_id: None,
             tool_calls: Vec::new(),
+            reasoning_content: None,
         });
     }
 }
@@ -254,6 +255,7 @@ fn append_finish_results(
             content: result.to_string(),
             tool_calls: Vec::new(),
             tool_call_id: Some(tc.id.clone()),
+            reasoning_content: None,
         });
         let _ = logger.append(serde_json::json!({
             "type": "tool_result",
@@ -1363,6 +1365,10 @@ pub async fn run_session(
             content: sanitized_content,
             tool_calls: completion.tool_calls.clone(),
             tool_call_id: None,
+            // Interleaved-reasoning continuity: echo the turn's thinking back
+            // on the assistant message (`content` above already has the raw
+            // tags stripped, so thinking is never duplicated).
+            reasoning_content: normalize_reasoning_trace(completion.reasoning_content.clone()),
         });
 
         // Answer every invalid tool call with an explicit error result so the
@@ -1391,6 +1397,7 @@ pub async fn run_session(
                     content: error_text,
                     tool_calls: Vec::new(),
                     tool_call_id: Some(tc.id.clone()),
+                    reasoning_content: None,
                 });
             }
         }
@@ -1444,6 +1451,9 @@ pub async fn run_session(
                     content: sanitized_retry,
                     tool_calls: completion.tool_calls.clone(),
                     tool_call_id: None,
+                    reasoning_content: normalize_reasoning_trace(
+                        completion.reasoning_content.clone(),
+                    ),
                 });
             }
 
@@ -1465,6 +1475,7 @@ pub async fn run_session(
                         content: response.clone(),
                         tool_calls: Vec::new(),
                         tool_call_id: Some(tc.id.clone()),
+                        reasoning_content: None,
                     });
                     let _ = logger.append(serde_json::json!({
                         "type": "tool_result",
@@ -1755,6 +1766,7 @@ pub async fn run_session(
                 content: tool_message_content,
                 tool_call_id: Some(tc.id.clone()),
                 tool_calls: Vec::new(),
+                reasoning_content: None,
             });
             turn_last_tool_idx = Some(tool_msg_idx);
 
@@ -4001,12 +4013,14 @@ mod tests {
                 content: String::new(),
                 tool_calls: vec![tc("f1", FINISH_TOOL_NAME, r#"{"summary":"Prior done."}"#)],
                 tool_call_id: None,
+                reasoning_content: None,
             },
             Message {
                 role: "tool".into(),
                 content: "Task completed.".into(),
                 tool_calls: Vec::new(),
                 tool_call_id: Some("f1".into()),
+                reasoning_content: None,
             },
         ];
         crate::runner::context::write_persisted(

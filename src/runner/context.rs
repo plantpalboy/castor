@@ -33,6 +33,11 @@ pub(crate) struct PersistedMessage {
     pub(crate) tool_calls: Vec<PersistedToolCall>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) tool_call_id: Option<String>,
+    /// The assistant turn's interleaved reasoning trace, persisted so a
+    /// resumed session replays the same `reasoning_content` history. Absent
+    /// (or `None`) serializes to no key at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reasoning_content: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,6 +63,7 @@ impl From<&PersistedMessage> for Message {
                 })
                 .collect(),
             tool_call_id: p.tool_call_id.clone(),
+            reasoning_content: p.reasoning_content.clone(),
         }
     }
 }
@@ -82,6 +88,7 @@ pub(crate) fn to_persisted(m: &Message) -> PersistedMessage {
             })
             .collect(),
         tool_call_id: m.tool_call_id.clone(),
+        reasoning_content: m.reasoning_content.clone(),
     }
 }
 
@@ -418,6 +425,10 @@ pub(crate) fn mask_old_observations(
 
     let mut outcome = MaskOutcome::default();
     for m in &mut messages[2..cutoff_idx] {
+        // Summarized-away turns no longer need their reasoning trace: drop
+        // it so long-horizon context stays lean (the trace only carries
+        // continuity value inside the recent keep window).
+        m.reasoning_content = None;
         // Tier-1b: superseded assistant `tool_calls` outside the recent
         // keep-window can accumulate 200K unmasked tokens across long
         // sessions (a 100KB `write_file` body replayed verbatim every turn).
@@ -520,6 +531,7 @@ pub(crate) fn apply_in_flight_compaction(
             content: compacted_user,
             tool_calls: Vec::new(),
             tool_call_id: None,
+            reasoning_content: None,
         },
     ];
 }
@@ -566,6 +578,7 @@ pub(crate) fn apply_checkpoint_compaction(
             ),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            reasoning_content: None,
         },
     ];
     next.extend(tail);
@@ -649,12 +662,14 @@ mod tests {
                 content: "<think> reasoning 42 </think> the answer is 42".into(),
                 tool_calls: vec![tc("c1", "bash", r#"{"cmd":"ls"}"#)],
                 tool_call_id: None,
+                reasoning_content: None,
             },
             Message {
                 role: "tool".into(),
                 content: "file1".into(),
                 tool_calls: Vec::new(),
                 tool_call_id: Some("c1".into()),
+                reasoning_content: None,
             },
         ];
         write_persisted(&state, "roundtrip", &prepare_persisted(&messages));
@@ -681,6 +696,115 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_content_round_trips_and_omits_when_absent() {
+        let (state, _guard) = tmp_state();
+        let messages = vec![
+            msg("user", "weigh it up"),
+            Message {
+                role: "assistant".into(),
+                content: "the answer is 42".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                reasoning_content: Some("weighing the options".into()),
+            },
+            Message {
+                role: "assistant".into(),
+                content: "done".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                reasoning_content: None,
+            },
+        ];
+        write_persisted(&state, "rc_roundtrip", &prepare_persisted(&messages));
+
+        // The trace persists for assistant turns that carry one; a turn
+        // without a trace writes no `reasoning_content` key at all.
+        let raw: Vec<serde_json::Value> = serde_json::from_str(
+            &std::fs::read_to_string(state.sessions().join("rc_roundtrip").join("messages.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(raw[0].get("reasoning_content").is_none());
+        assert_eq!(raw[1]["reasoning_content"], "weighing the options");
+        assert!(raw[2].get("reasoning_content").is_none());
+
+        let loaded = load_messages(&state, "rc_roundtrip").expect("history must load");
+        assert_eq!(loaded[0].reasoning_content, None);
+        assert_eq!(
+            loaded[1].reasoning_content.as_deref(),
+            Some("weighing the options")
+        );
+        assert_eq!(loaded[2].reasoning_content, None);
+
+        let _ = std::fs::remove_dir_all(state.root());
+    }
+
+    #[test]
+    fn mask_old_observations_clears_reasoning_content_of_older_assistant_turns() {
+        // system, user, assistant(reasoning, no tool_calls), tool, user,
+        // assistant(reasoning, tool_calls), tool, user, assistant(reasoning),
+        // tool — with `keep_recent_turns = 1` only the newest assistant turn
+        // is verbatim; every older assistant turn loses its trace.
+        let mut messages = vec![
+            msg("system", "SYS"),
+            msg("user", "u1"),
+            Message {
+                role: "assistant".into(),
+                content: "a1".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                reasoning_content: Some("old thought".into()),
+            },
+            Message {
+                role: "tool".into(),
+                content: "x".repeat(300),
+                tool_calls: Vec::new(),
+                tool_call_id: Some("c1".into()),
+                reasoning_content: None,
+            },
+            msg("user", "u2"),
+            Message {
+                role: "assistant".into(),
+                content: "a2".into(),
+                tool_calls: vec![tc("c2", "bash", "{}")],
+                tool_call_id: None,
+                reasoning_content: Some("middle thought".into()),
+            },
+            Message {
+                role: "tool".into(),
+                content: "ok".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: Some("c2".into()),
+                reasoning_content: None,
+            },
+            msg("user", "u3"),
+            Message {
+                role: "assistant".into(),
+                content: "a3".into(),
+                tool_calls: vec![tc("c3", "bash", "{}")],
+                tool_call_id: None,
+                reasoning_content: Some("recent thought".into()),
+            },
+            Message {
+                role: "tool".into(),
+                content: "fine".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: Some("c3".into()),
+                reasoning_content: None,
+            },
+        ];
+        mask_old_observations(&mut messages, 1);
+        // Older assistant turns (outside the keep window) lost their traces.
+        assert_eq!(messages[2].reasoning_content, None);
+        assert_eq!(messages[5].reasoning_content, None);
+        // The recent assistant turn (inside the keep window) keeps its trace.
+        assert_eq!(
+            messages[8].reasoning_content.as_deref(),
+            Some("recent thought")
+        );
+    }
+
+    #[test]
     fn load_messages_absent_file_is_none() {
         let (state, _guard) = tmp_state();
         let loaded = load_messages(&state, "never_saved");
@@ -702,6 +826,7 @@ mod tests {
                 tc("c2", "bash", "null"),
             ],
             tool_call_id: None,
+            reasoning_content: None,
         }];
         write_persisted(&state, "poisoned", &prepare_persisted(&poisoned));
         let loaded = load_messages(&state, "poisoned").expect("history loads");
@@ -770,6 +895,7 @@ mod tests {
                 content: "b".repeat(300),
                 tool_calls: vec![tc("c1", "write_file", &"x".repeat(900))],
                 tool_call_id: None,
+                reasoning_content: None,
             },
         ];
         let measured = history_tokens(&with_tool_calls);
@@ -812,12 +938,14 @@ mod tests {
                 content: String::new(),
                 tool_calls: vec![tc("old_1", "write_file", &big)],
                 tool_call_id: None,
+                reasoning_content: None,
             },
             Message {
                 role: "tool".into(),
                 content: "ok".into(),
                 tool_calls: Vec::new(),
                 tool_call_id: Some("old_1".into()),
+                reasoning_content: None,
             },
             // Superseded assistant turn with a large finish summary.
             Message {
@@ -825,12 +953,14 @@ mod tests {
                 content: String::new(),
                 tool_calls: vec![tc("old_2", "finish", &big)],
                 tool_call_id: None,
+                reasoning_content: None,
             },
             Message {
                 role: "tool".into(),
                 content: "Task completed.".into(),
                 tool_calls: Vec::new(),
                 tool_call_id: Some("old_2".into()),
+                reasoning_content: None,
             },
             // Recent assistant turns (the 2-turn keep-window): one with a
             // small argument and one with an oversized argument that must
@@ -840,24 +970,28 @@ mod tests {
                 content: String::new(),
                 tool_calls: vec![tc("new_1", "read_file", &small)],
                 tool_call_id: None,
+                reasoning_content: None,
             },
             Message {
                 role: "tool".into(),
                 content: "file".into(),
                 tool_calls: Vec::new(),
                 tool_call_id: Some("new_1".into()),
+                reasoning_content: None,
             },
             Message {
                 role: "assistant".into(),
                 content: String::new(),
                 tool_calls: vec![tc("new_2", "write_file", &big)],
                 tool_call_id: None,
+                reasoning_content: None,
             },
             Message {
                 role: "tool".into(),
                 content: "ok".into(),
                 tool_calls: Vec::new(),
                 tool_call_id: Some("new_2".into()),
+                reasoning_content: None,
             },
         ];
 
@@ -921,6 +1055,7 @@ mod tests {
                 content: "first attempt".into(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                reasoning_content: None,
             },
             msg("user", "again"),
             Message {
@@ -928,6 +1063,7 @@ mod tests {
                 content: "second answer".into(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                reasoning_content: None,
             },
             msg("tool", "x"),
         ];
@@ -950,6 +1086,7 @@ mod tests {
                 content: format!("{open} deliberation {close} the conclusion"),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                reasoning_content: None,
             },
             msg("user", "v"),
             Message {
@@ -957,6 +1094,7 @@ mod tests {
                 content: "   ".into(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                reasoning_content: None,
             },
         ];
         let block = prior_session_summary_block(&history).expect("summary block");
@@ -970,6 +1108,7 @@ mod tests {
                 content: "  ".into(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                reasoning_content: None,
             },
         ];
         assert!(prior_session_summary_block(&only_empty).is_none());
@@ -1019,6 +1158,7 @@ mod tests {
                     tc("e2", "edit_file", r#"{"path":"src/b.rs","content":"y"}"#),
                 ],
                 tool_call_id: None,
+                reasoning_content: None,
             },
             // The matching tool results: `e1` succeeded, `e2` failed.
             Message {
@@ -1026,12 +1166,14 @@ mod tests {
                 content: "Applied edit to src/a.rs".into(),
                 tool_calls: Vec::new(),
                 tool_call_id: Some("e1".into()),
+                reasoning_content: None,
             },
             Message {
                 role: "tool".into(),
                 content: "Error: Target content not found".into(),
                 tool_calls: Vec::new(),
                 tool_call_id: Some("e2".into()),
+                reasoning_content: None,
             },
             // Final assistant synthesis (becomes the last non-empty assistant).
             Message {
@@ -1039,6 +1181,7 @@ mod tests {
                 content: "Applied the a.rs fix; b.rs edit failed and was left as-is.".into(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                reasoning_content: None,
             },
         ];
 
@@ -1072,12 +1215,14 @@ mod tests {
                     r#"{"path":"src/c.rs","content":"z"}"#,
                 )],
                 tool_call_id: None,
+                reasoning_content: None,
             },
             Message {
                 role: "tool".into(),
                 content: "Error: Access denied".into(),
                 tool_calls: Vec::new(),
                 tool_call_id: Some("f1".into()),
+                reasoning_content: None,
             },
             msg("assistant", "Could not write c.rs."),
         ];
@@ -1139,12 +1284,14 @@ mod tests {
                 content: String::new(),
                 tool_calls: vec![tc("c1", "read_file", "{}")],
                 tool_call_id: None,
+                reasoning_content: None,
             },
             Message {
                 role: "tool".into(),
                 content: long_ok.clone(),
                 tool_calls: Vec::new(),
                 tool_call_id: Some("c1".into()),
+                reasoning_content: None,
             },
             msg("assistant", "t2"),
             msg("assistant", "t3"),
@@ -1163,12 +1310,14 @@ mod tests {
                 content: String::new(),
                 tool_calls: vec![tc("c1", "read_file", "{}")],
                 tool_call_id: None,
+                reasoning_content: None,
             },
             Message {
                 role: "tool".into(),
                 content: long_ok.clone(),
                 tool_calls: Vec::new(),
                 tool_call_id: Some("c1".into()),
+                reasoning_content: None,
             },
             // Turn 2: error (>256 bytes) + short (<=256 bytes) -> both preserved
             Message {
@@ -1176,18 +1325,21 @@ mod tests {
                 content: String::new(),
                 tool_calls: vec![tc("c2", "edit_file", "{}"), tc("c3", "bash", "{}")],
                 tool_call_id: None,
+                reasoning_content: None,
             },
             Message {
                 role: "tool".into(),
                 content: long_err.clone(),
                 tool_calls: Vec::new(),
                 tool_call_id: Some("c2".into()),
+                reasoning_content: None,
             },
             Message {
                 role: "tool".into(),
                 content: short_ok.clone(),
                 tool_calls: Vec::new(),
                 tool_call_id: Some("c3".into()),
+                reasoning_content: None,
             },
             // Turn 3: long first line (>120 chars) + >256 bytes -> masked with truncated anchor
             Message {
@@ -1195,12 +1347,14 @@ mod tests {
                 content: String::new(),
                 tool_calls: vec![tc("c4", "bash", "{}")],
                 tool_call_id: None,
+                reasoning_content: None,
             },
             Message {
                 role: "tool".into(),
                 content: format!("{long_first_line}\n{}", "w".repeat(200)),
                 tool_calls: Vec::new(),
                 tool_call_id: Some("c4".into()),
+                reasoning_content: None,
             },
             // Last 4 assistant turns (turns 4..=7) -> all preserved verbatim
             Message {
@@ -1208,12 +1362,14 @@ mod tests {
                 content: String::new(),
                 tool_calls: vec![tc("c5", "read_file", "{}")],
                 tool_call_id: None,
+                reasoning_content: None,
             },
             Message {
                 role: "tool".into(),
                 content: long_ok.clone(),
                 tool_calls: Vec::new(),
                 tool_call_id: Some("c5".into()),
+                reasoning_content: None,
             },
             msg("assistant", "t5"),
             msg("assistant", "t6"),
@@ -1257,18 +1413,21 @@ mod tests {
                     tc("e2", "edit_file", r#"{"path":"src/b.rs"}"#),
                 ],
                 tool_call_id: None,
+                reasoning_content: None,
             },
             Message {
                 role: "tool".into(),
                 content: "Edited src/a.rs".into(),
                 tool_calls: Vec::new(),
                 tool_call_id: Some("e1".into()),
+                reasoning_content: None,
             },
             Message {
                 role: "tool".into(),
                 content: "Error: target not found".into(),
                 tool_calls: Vec::new(),
                 tool_call_id: Some("e2".into()),
+                reasoning_content: None,
             },
         ];
 
@@ -1286,12 +1445,14 @@ mod tests {
             content: String::new(),
             tool_calls: vec![tc("w1", "write_file", r#"{"path":"src/c.rs"}"#)],
             tool_call_id: None,
+            reasoning_content: None,
         });
         messages.push(Message {
             role: "tool".into(),
             content: "Wrote src/c.rs".into(),
             tool_calls: Vec::new(),
             tool_call_id: Some("w1".into()),
+            reasoning_content: None,
         });
         apply_in_flight_compaction(&mut messages, "Added test in src/c.rs:1.", 2);
         assert_eq!(messages.len(), 2);

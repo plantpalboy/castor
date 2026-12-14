@@ -1393,12 +1393,14 @@ fn save_and_load_round_trips_sanitized_non_system_history() {
             content: "\u{3c}think\u{3e} reasoning 42 \u{3c}/think\u{3e} the answer is 42".into(),
             tool_calls: vec![tc("c1", "bash", r#"{"cmd":"ls"}"#)],
             tool_call_id: None,
+            reasoning_content: None,
         },
         Message {
             role: "tool".into(),
             content: "file1".into(),
             tool_calls: Vec::new(),
             tool_call_id: Some("c1".into()),
+            reasoning_content: None,
         },
     ];
     write_persisted(&state, "roundtrip", &prepare_persisted(&messages));

@@ -169,8 +169,9 @@ pub struct RunArgs {
     /// Disable the DGI decomposition gate for this run (in-memory only)
     #[arg(long)]
     pub no_dgi: bool,
-    /// Reasoning effort tier for the run
-    #[arg(long, value_parser = ["none", "low", "medium", "high"])]
+    /// Reasoning effort tier for the run (default: the configured session
+    /// tier, `high`; `none` sends no override)
+    #[arg(long, value_parser = ["none", "low", "medium", "high", "xhigh"])]
     pub reasoning_effort: Option<String>,
     /// Wall-clock timeout for the whole run, in seconds
     #[arg(long)]
@@ -410,6 +411,7 @@ async fn build_run_spec(args: &RunArgs) -> Result<(state::StateDir, mcp::worker:
         api_key: args.api_key.clone(),
         dgi_enabled: args.no_dgi.then_some(false),
         sandbox_level,
+        reasoning_effort: args.reasoning_effort.clone(),
     };
     let spec = mcp::worker::JobSpec {
         task_id: task_id.clone(),
@@ -1403,12 +1405,30 @@ mod tests {
         };
         assert!(!args.ephemeral);
 
+        // No `--reasoning-effort` flag: the run inherits the configured
+        // session tier (default `high`) instead of pinning a CLI value.
+        assert_eq!(args.reasoning_effort, None);
+
         let cli = Cli::parse_from(["castor", "run", "--ephemeral", "x"]);
         let Some(Command::Run(args)) = cli.command else {
             panic!("run subcommand must parse");
         };
         assert!(args.ephemeral);
         assert_eq!(args.prompt.as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn run_reasoning_effort_accepts_xhigh_and_rejects_unknown() {
+        let cli = Cli::parse_from(["castor", "run", "--reasoning-effort", "xhigh", "x"]);
+        let Some(Command::Run(args)) = cli.command else {
+            panic!("run subcommand must parse");
+        };
+        assert_eq!(args.reasoning_effort.as_deref(), Some("xhigh"));
+
+        assert!(
+            Cli::try_parse_from(["castor", "run", "--reasoning-effort", "bogus", "x"]).is_err(),
+            "an unknown effort tier must be rejected by the value_parser"
+        );
     }
 
     #[tokio::test]
@@ -1530,6 +1550,7 @@ mod tests {
             api_key: None,
             dgi_enabled: Some(false),
             sandbox_level: None,
+            reasoning_effort: Some("xhigh".to_string()),
         };
         let mut config = config::Config {
             dgi_enabled: true,
@@ -1540,6 +1561,8 @@ mod tests {
         crate::config::remove_isolated_cfg_dir(&config.state_dir);
         overrides.apply(&mut config);
         assert!(!config.dgi_enabled);
+        // The effort override lands on the config tier too.
+        assert_eq!(config.reasoning_effort, "xhigh");
         // Without the override nothing changes.
         let mut config2 = config::Config {
             dgi_enabled: true,
@@ -1550,6 +1573,8 @@ mod tests {
         crate::config::remove_isolated_cfg_dir(&config2.state_dir);
         mcp::worker::ConfigOverrides::default().apply(&mut config2);
         assert!(config2.dgi_enabled);
+        // Default overrides keep the configured session tier (`high`).
+        assert_eq!(config2.reasoning_effort, "high");
     }
 
     #[test]
@@ -1687,6 +1712,7 @@ mod tests {
             stop_command_linux: None,
             stop_command_macos: None,
             max_context: None,
+            reasoning_effort: "high".to_string(),
             ports: config::Ports {
                 engine: port,
                 status: 0,

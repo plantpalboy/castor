@@ -206,6 +206,9 @@ pub(crate) async fn run_reasoning_ceiling_salvage(
                     content: strip_reasoning_tags(&sc.content, &open_tag, &close_tag),
                     tool_calls: sc.tool_calls.clone(),
                     tool_call_id: None,
+                    reasoning_content: crate::runner::messages::normalize_reasoning_trace(
+                        sc.reasoning_content.clone(),
+                    ),
                 });
                 // If the peer engineer called `finish` during salvage, that is
                 // the explicit terminal signal: a control-flow tool we never
@@ -237,6 +240,7 @@ pub(crate) async fn run_reasoning_ceiling_salvage(
                             content: error_text,
                             tool_calls: Vec::new(),
                             tool_call_id: Some(tc.id.clone()),
+                            reasoning_content: None,
                         });
                         continue;
                     }
@@ -257,6 +261,7 @@ pub(crate) async fn run_reasoning_ceiling_salvage(
                             content: "Task completed.".into(),
                             tool_calls: vec![],
                             tool_call_id: Some(tc.id.clone()),
+                            reasoning_content: None,
                         });
                         continue;
                     }
@@ -296,6 +301,7 @@ pub(crate) async fn run_reasoning_ceiling_salvage(
                         content: tool_content,
                         tool_calls: vec![],
                         tool_call_id: Some(tc.id.clone()),
+                        reasoning_content: None,
                     });
                 }
                 if let Some(finish) = finish_summary {

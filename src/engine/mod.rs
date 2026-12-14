@@ -32,6 +32,7 @@ pub(crate) fn test_config() -> crate::config::Config {
         stop_command_linux: None,
         stop_command_macos: None,
         max_context: None,
+        reasoning_effort: "high".to_string(),
         ports: crate::config::Ports::default(),
         max_concurrent_tasks: 1,
         tool_prefix: String::new(),

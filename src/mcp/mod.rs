@@ -45,7 +45,9 @@ pub struct CoworkerParams {
     /// Named persistent session ID (maintains KV-cache and conversation context across turns).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
-    /// Per-dispatch reasoning-effort tier (xhigh | high | medium | low); default "high" for full deliberation budget.
+    /// Per-dispatch reasoning-effort tier (`none` | low | medium | high |
+    /// `xhigh`). When absent, the dispatch inherits the configured session
+    /// tier (`CASTOR_REASONING_EFFORT`, default `high`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
     /// Optional stdio extensions (e.g. `["uvx free-search-mcp"]`).

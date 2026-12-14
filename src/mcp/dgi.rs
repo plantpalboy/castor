@@ -723,6 +723,7 @@ pub async fn warm_session_bypass(
                     .to_string(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                reasoning_content: None,
             })
             .collect();
         let history_tokens = crate::runner::context::history_tokens(&messages);
