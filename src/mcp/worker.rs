@@ -586,78 +586,97 @@ pub async fn run_job_with_engine(
                     .map(|p| p.model_id)
             }
         };
-        let Some(model) = effective_model else {
+        let dgi = match effective_model {
             // The serving engine exposes no model id, so there is no probe
-            // target and no verdict cache identity: fail the dispatch rather
-            // than run ungated.
-            let err_msg = "DgiProbeError: no serving model available for the DGI gate".to_string();
-            let _ = logger.append(json!({
-                "type": "dgi",
-                "verdict": "PROBE_ERROR",
-                "margin": serde_json::Value::Null,
-                "reject_margin": config.dgi_reject_margin,
-                "source": "probe_error",
-                "error": err_msg,
-            }));
-            let _ = registry
-                .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
-                .await;
-            terminal_guard.write();
-            return Err(err_msg);
-        };
-            let dgi = if crate::mcp::dgi::warm_session_bypass(config, state, &spec.session_id, &model)
-                .await
-            {
-                tracing::info!(
+            // target and no verdict cache identity. Honor `dgi_fail_open`:
+            // a failed-open gate admits the dispatch (logging the same
+            // `PROBE_ERROR` event a failed probe would, and leaving the
+            // task in the ledger as ungated), while a fail-closed gate
+            // fails the dispatch rather than run ungated.
+            None => {
+                let err_msg =
+                    "DgiProbeError: no serving model available for the DGI gate".to_string();
+                let _ = logger.append(json!({
+                    "type": "dgi",
+                    "verdict": "PROBE_ERROR",
+                    "margin": serde_json::Value::Null,
+                    "reject_margin": config.dgi_reject_margin,
+                    "source": "probe_error",
+                    "error": err_msg,
+                }));
+                if !config.dgi_fail_open {
+                    let _ = registry
+                        .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
+                        .await;
+                    terminal_guard.write();
+                    return Err(err_msg);
+                }
+                tracing::warn!(
                     session_id = %spec.session_id,
-                    "[dgi] warm-session bypass: admitting without probe"
+                    "[dgi] no serving model available; admitting dispatch (dgi_fail_open=true)"
                 );
                 crate::mcp::dgi::DgiEvaluation {
                     verdict: crate::mcp::dgi::DgiVerdict::Admit,
                     margin: None,
-                    source: "warm_session_bypass",
+                    source: "missing_model_fail_open",
                 }
-            } else {
-                let http = dgi_http_client(config.dgi_timeout_secs).await?;
-                match crate::mcp::dgi::evaluate_configured_model_probe_with_metrics(
-                    config,
-                    &model,
-                    &spec.prompt,
-                    &http,
-                )
-                .await
+            }
+            Some(model) => {
+                if crate::mcp::dgi::warm_session_bypass(config, state, &spec.session_id, &model)
+                    .await
                 {
-                    Ok(eval) => {
-                        tracing::info!(
-                            session_id = %spec.session_id,
-                            verdict = if eval.verdict.is_reject() { "REJECT" } else { "ADMIT" },
-                            margin = ?eval.margin,
-                            reject_margin = config.dgi_reject_margin,
-                            "[dgi] probe completed"
-                        );
-                        eval
+                    tracing::info!(
+                        session_id = %spec.session_id,
+                        "[dgi] warm-session bypass: admitting without probe"
+                    );
+                    crate::mcp::dgi::DgiEvaluation {
+                        verdict: crate::mcp::dgi::DgiVerdict::Admit,
+                        margin: None,
+                        source: "warm_session_bypass",
                     }
-                    Err(err) => {
-                        let err_msg = format!("DgiProbeError: {err}");
-                        // Terminal-event guarantee: the gate failed the dispatch,
-                        // so the ledger must record why before the task flips to
-                        // Failed.
-                        let _ = logger.append(json!({
-                            "type": "dgi",
-                            "verdict": "PROBE_ERROR",
-                            "margin": serde_json::Value::Null,
-                            "reject_margin": config.dgi_reject_margin,
-                            "source": "probe_error",
-                            "error": err,
-                        }));
-                        let _ = registry
-                            .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
-                            .await;
-                        terminal_guard.write();
-                        return Err(err_msg);
+                } else {
+                    let http = dgi_http_client(config.dgi_timeout_secs).await?;
+                    match crate::mcp::dgi::evaluate_configured_model_probe_with_metrics(
+                        config,
+                        &model,
+                        &spec.prompt,
+                        &http,
+                    )
+                    .await
+                    {
+                        Ok(eval) => {
+                            tracing::info!(
+                                session_id = %spec.session_id,
+                                verdict = if eval.verdict.is_reject() { "REJECT" } else { "ADMIT" },
+                                margin = ?eval.margin,
+                                reject_margin = config.dgi_reject_margin,
+                                "[dgi] probe completed"
+                            );
+                            eval
+                        }
+                        Err(err) => {
+                            let err_msg = format!("DgiProbeError: {err}");
+                            // Terminal-event guarantee: the gate failed the dispatch,
+                            // so the ledger must record why before the task flips to
+                            // Failed.
+                            let _ = logger.append(json!({
+                                "type": "dgi",
+                                "verdict": "PROBE_ERROR",
+                                "margin": serde_json::Value::Null,
+                                "reject_margin": config.dgi_reject_margin,
+                                "source": "probe_error",
+                                "error": err,
+                            }));
+                            let _ = registry
+                                .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
+                                .await;
+                            terminal_guard.write();
+                            return Err(err_msg);
+                        }
                     }
                 }
-            };
+            }
+        };
 
         if let crate::mcp::dgi::DgiVerdict::Reject(sigs) = &dgi.verdict {
             let body = sigs
@@ -1157,6 +1176,19 @@ mod tests {
         loaded.config.with_state_dir(dir.to_path_buf())
     }
 
+    /// A non-DGI mock-engine config: the DGI gate off AND the engine port
+    /// pinned to a dead port (`0`), so even a misconfigured gate can never
+    /// probe a live engine on `127.0.0.1:18020`. Every test that exercises
+    /// the worker pipeline with a mock engine (not the DGI gate itself)
+    /// builds on this so it stays hermetic on dev machines with a live
+    /// serving engine.
+    fn hermetic_non_dgi_config(dir: &std::path::Path) -> crate::config::Config {
+        let mut config = default_test_config(dir);
+        config.dgi_enabled = false;
+        config.ports.engine = 0;
+        config
+    }
+
     /// A scripted completion that ends the session via the explicit `finish`
     /// control-flow tool: the `summary` argument becomes the final report and
     /// the session lands in a single turn (no plain-text turn, which would
@@ -1315,7 +1347,7 @@ mod tests {
             )])),
         };
 
-        let config = default_test_config(&dir);
+        let config = hermetic_non_dgi_config(&dir);
 
         let res = run_job_with_engine(
             &spec,
@@ -1397,7 +1429,7 @@ mod tests {
             )])),
         };
 
-        let config = default_test_config(&dir);
+        let config = hermetic_non_dgi_config(&dir);
 
         let err = run_job_with_engine(
             &spec,
@@ -1453,7 +1485,7 @@ mod tests {
             )])),
         };
 
-        let config = default_test_config(&dir);
+        let config = hermetic_non_dgi_config(&dir);
 
         let res = run_job_with_engine(
             &spec,
@@ -1511,7 +1543,7 @@ mod tests {
             )])),
         };
 
-        let config = default_test_config(&dir);
+        let config = hermetic_non_dgi_config(&dir);
 
         let res = run_job_with_engine(
             &spec,
@@ -1563,7 +1595,7 @@ mod tests {
         let engine = ScriptedEngine {
             responses: tokio::sync::Mutex::new(VecDeque::from(vec![finish_completion("ok")])),
         };
-        let config = default_test_config(&dir);
+        let config = hermetic_non_dgi_config(&dir);
 
         run_job_with_engine(
             &spec,
@@ -2068,10 +2100,9 @@ mod tests {
             ])),
         };
 
-        let mut config = default_test_config(&dir);
-        // This test exercises the salvage path, not the gate: keep DGI off so
-        // the dispatch never probes a live engine endpoint.
-        config.dgi_enabled = false;
+        let config = hermetic_non_dgi_config(&dir);
+        // This test exercises the salvage path, not the gate: the helper
+        // already keeps DGI off so the dispatch never probes a live engine.
 
         let res = run_job_with_engine(
             &spec,
@@ -2115,9 +2146,10 @@ mod tests {
         let closed_port = listener.local_addr().unwrap().port();
         drop(listener);
 
-        let mut config = default_test_config(&dir);
+        let mut config = hermetic_non_dgi_config(&dir);
         config.base_url = Some(format!("http://127.0.0.1:{closed_port}/v1"));
         config.model = Some("test-model".to_string());
+        config.dgi_enabled = true;
 
         let engine = ScriptedEngine {
             responses: tokio::sync::Mutex::new(VecDeque::new()),
@@ -2196,9 +2228,10 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
-        let mut config = default_test_config(&dir);
+        let mut config = hermetic_non_dgi_config(&dir);
         config.base_url = Some(format!("http://{addr}/v1"));
         config.model = Some("test-model".to_string());
+        config.dgi_enabled = true;
 
         let engine = ScriptedEngine {
             responses: tokio::sync::Mutex::new(VecDeque::from(vec![finish_completion(
@@ -2273,9 +2306,10 @@ mod tests {
         let closed_port = listener.local_addr().unwrap().port();
         drop(listener);
 
-        let mut config = default_test_config(&dir);
+        let mut config = hermetic_non_dgi_config(&dir);
         config.base_url = Some(format!("http://127.0.0.1:{closed_port}/v1"));
         config.model = Some("test-model".to_string());
+        config.dgi_enabled = true;
 
         let engine = ScriptedEngine {
             responses: tokio::sync::Mutex::new(VecDeque::new()),
@@ -2331,7 +2365,7 @@ mod tests {
         let closed_port = listener.local_addr().unwrap().port();
         drop(listener);
 
-        let mut config = default_test_config(&dir);
+        let mut config = hermetic_non_dgi_config(&dir);
         config.base_url = Some(format!("http://127.0.0.1:{closed_port}/v1"));
         config.model = Some("test-model".to_string());
         config.dgi_enabled = false;
@@ -2357,6 +2391,134 @@ mod tests {
         assert!(
             !raw.contains("\"type\":\"dgi\""),
             "disabled gate must not emit dgi events, ledger was: {raw}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With no serving model resolvable (`model = None` and the engine
+    /// profile unreachable) and `dgi_fail_open = true`, the gate logs the
+    /// `PROBE_ERROR` event but ADMITS the dispatch: the mock engine runs and
+    /// the task completes. Hermetic even with a live engine on port 18020:
+    /// `ports.engine = 0` points the profile probe at a dead port.
+    #[tokio::test]
+    async fn dgi_missing_model_fails_open_when_configured() {
+        let (state, dir, _guard) = tmp_state();
+        let registry = TaskRegistry::new(&state);
+        let task_id = registry
+            .create("dgi fail open", dir.to_str().unwrap(), "sess_dgi_fo")
+            .await
+            .unwrap();
+
+        let spec = JobSpec {
+            task_id: task_id.clone(),
+            prompt: "fix something".to_string(),
+            cwd: dir.to_str().unwrap().to_string(),
+            session_id: "sess_dgi_fo".to_string(),
+            reasoning_effort: None,
+            extensions: None,
+            skills: None,
+            test_command: None,
+            timeout_ms: None,
+        };
+
+        let mut config = default_test_config(&dir);
+        config.model = None;
+        config.base_url = Some("http://127.0.0.1:1/v1".to_string());
+        config.ports.engine = 0;
+        config.dgi_enabled = true;
+        config.dgi_fail_open = true;
+
+        let engine = ScriptedEngine {
+            responses: tokio::sync::Mutex::new(VecDeque::from(vec![finish_completion(
+                "admitted without a serving model",
+            )])),
+        };
+
+        let res = run_job_with_engine(
+            &spec,
+            &state,
+            &config,
+            &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+        )
+        .await
+        .expect("dgi_fail_open=true must admit when no serving model resolves");
+        assert_eq!(res, "admitted without a serving model");
+
+        let rec = registry.get(&task_id).await.unwrap();
+        assert_eq!(rec.status, TaskStatus::Completed);
+
+        // The fail-open admission still leaves a `dgi` PROBE_ERROR trace in
+        // the ledger: the ungated dispatch must be explainable.
+        let ledger = state.sessions().join("sess_dgi_fo").join("events.jsonl");
+        let raw = std::fs::read_to_string(&ledger).unwrap_or_default();
+        assert!(
+            raw.contains("\"type\":\"dgi\"") && raw.contains("PROBE_ERROR"),
+            "fail-open admission must log a dgi PROBE_ERROR event, ledger was: {raw}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With no serving model resolvable and `dgi_fail_open = false`, the gate
+    /// fails the dispatch fast with the unadulterated DGI error and flips the
+    /// task to Failed — the engine never runs. Hermetic via `ports.engine = 0`.
+    #[tokio::test]
+    async fn dgi_missing_model_fails_closed_when_fail_open_disabled() {
+        let (state, dir, _guard) = tmp_state();
+        let registry = TaskRegistry::new(&state);
+        let task_id = registry
+            .create("dgi fail closed", dir.to_str().unwrap(), "sess_dgi_fc")
+            .await
+            .unwrap();
+
+        let spec = JobSpec {
+            task_id: task_id.clone(),
+            prompt: "fix something".to_string(),
+            cwd: dir.to_str().unwrap().to_string(),
+            session_id: "sess_dgi_fc".to_string(),
+            reasoning_effort: None,
+            extensions: None,
+            skills: None,
+            test_command: None,
+            timeout_ms: None,
+        };
+
+        let mut config = default_test_config(&dir);
+        config.model = None;
+        config.base_url = Some("http://127.0.0.1:1/v1".to_string());
+        config.ports.engine = 0;
+        config.dgi_enabled = true;
+        config.dgi_fail_open = false;
+
+        // Empty script: if the gate ever let the dispatch through, the engine
+        // would exhaust its responses — the fail-fast assertion must fire first.
+        let engine = ScriptedEngine {
+            responses: tokio::sync::Mutex::new(VecDeque::new()),
+        };
+
+        let err = run_job_with_engine(
+            &spec,
+            &state,
+            &config,
+            &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+        )
+        .await
+        .expect_err("dgi_fail_open=false must fail the dispatch");
+        assert_eq!(
+            err,
+            "DgiProbeError: no serving model available for the DGI gate"
+        );
+
+        let rec = registry.get(&task_id).await.unwrap();
+        assert_eq!(rec.status, TaskStatus::Failed);
+        assert!(rec.reason.unwrap().starts_with("DgiProbeError:"));
+
+        let ledger = state.sessions().join("sess_dgi_fc").join("events.jsonl");
+        let raw = std::fs::read_to_string(&ledger).unwrap_or_default();
+        assert!(
+            raw.contains("\"type\":\"dgi\"") && raw.contains("PROBE_ERROR"),
+            "fail-closed rejection must log a dgi PROBE_ERROR event, ledger was: {raw}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2594,8 +2756,7 @@ mod tests {
             }
         }
 
-        let mut config = default_test_config(&dir);
-        config.dgi_enabled = false;
+        let config = hermetic_non_dgi_config(&dir);
 
         let err = tokio::time::timeout(
             std::time::Duration::from_secs(120),
