@@ -6,6 +6,7 @@ use crate::config;
 use crate::engine;
 #[cfg(feature = "mcp")]
 use crate::mcp;
+#[cfg(feature = "mcp")]
 use crate::runner;
 use crate::state;
 use crate::task;
@@ -212,6 +213,7 @@ fn now_epoch_ms() -> u64 {
 
 /// Resolve the headless-run prompt: the positional argument, `--prompt-file`,
 /// or stdin when the prompt is `-`/omitted and stdin is piped.
+#[cfg(feature = "mcp")]
 fn resolve_run_prompt(args: &RunArgs) -> Result<String, String> {
     if let Some(path) = &args.prompt_file {
         return std::fs::read_to_string(path).map_err(|e| format!("--prompt-file {path}: {e}"));
@@ -241,11 +243,13 @@ fn resolve_run_prompt(args: &RunArgs) -> Result<String, String> {
 /// guard, so every state-derived path in the process (task registry, session
 /// ledger, `TaskGate` slot files, telemetry) lands inside it: the run never
 /// contends with a host daemon's gate and leaves nothing behind on exit.
+#[cfg(feature = "mcp")]
 pub(crate) struct EphemeralState {
     dir: tempfile::TempDir,
     previous: Option<std::ffi::OsString>,
 }
 
+#[cfg(feature = "mcp")]
 impl EphemeralState {
     /// Create the temp state dir and point `CASTOR_STATE_DIR` at it.
     ///
@@ -266,6 +270,7 @@ impl EphemeralState {
     }
 }
 
+#[cfg(feature = "mcp")]
 impl Drop for EphemeralState {
     fn drop(&mut self) {
         // SAFETY: the guard outlives every state consumer in the process.
@@ -282,11 +287,13 @@ impl Drop for EphemeralState {
 /// terminal state (a killed CLI, a panic, or an early return). A record left
 /// `queued`/`executing` after its owner died is a ghost in the Trace UI, so
 /// the reaper must find it terminal, not pending.
+#[cfg(feature = "mcp")]
 struct CancelOnExit {
     state: state::StateDir,
     task_id: String,
 }
 
+#[cfg(feature = "mcp")]
 impl CancelOnExit {
     /// Arm the guard, then run `f`. On any path that leaves the task record
     /// non-terminal, cancel it with `reason`.
@@ -324,6 +331,7 @@ impl CancelOnExit {
     }
 }
 
+#[cfg(feature = "mcp")]
 impl Drop for CancelOnExit {
     fn drop(&mut self) {
         // Best-effort synchronous cancel for the paths `settle` cannot cover
@@ -362,6 +370,7 @@ impl Drop for CancelOnExit {
 
 /// Build the job spec for a headless run: config overrides from the CLI
 /// flags, prompt resolution, and task registration.
+#[cfg(feature = "mcp")]
 async fn build_run_spec(args: &RunArgs) -> Result<(state::StateDir, mcp::worker::JobSpec), String> {
     let prompt = resolve_run_prompt(args)?;
     if prompt.trim().is_empty() {
@@ -421,6 +430,7 @@ async fn build_run_spec(args: &RunArgs) -> Result<(state::StateDir, mcp::worker:
 /// task record. Token counts are exact engine-reported sums over the
 /// session's `dispatch` events; absent engine metrics are reported as `null`
 /// (never estimated).
+#[cfg(feature = "mcp")]
 fn ledger_summary(
     logger: &runner::events::EventLogger,
     rec: &task::registry::TaskRecord,
@@ -535,6 +545,18 @@ fn ledger_summary(
 /// the process exit code: non-zero when the task failed, errored, was
 /// cancelled, or was rejected.
 async fn run_headless(args: &RunArgs) -> Result<i32, Box<dyn std::error::Error>> {
+    #[cfg(not(feature = "mcp"))]
+    {
+        let _ = args;
+        eprintln!("castor run requires the 'mcp' feature");
+        return Ok(2);
+    }
+    #[cfg(feature = "mcp")]
+    run_headless_mcp(args).await
+}
+
+#[cfg(feature = "mcp")]
+async fn run_headless_mcp(args: &RunArgs) -> Result<i32, Box<dyn std::error::Error>> {
     // `--ephemeral`: pin `CASTOR_STATE_DIR` to a throwaway temp dir for the
     // whole dispatch. Every state-derived path (task registry, session ledger,
     // `TaskGate` slot files) then lands inside it, so the run never contends
@@ -1390,6 +1412,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "mcp")]
     async fn ephemeral_state_pins_and_restores_the_state_dir_env() {
         use crate::config::ENV_LOCK as SHARED_ENV_LOCK;
         let _lock = SHARED_ENV_LOCK.lock().await;
@@ -1432,6 +1455,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "mcp")]
     async fn cancel_on_exit_cancels_a_non_terminal_task_record() {
         let (dir, _guard) = clean_tmp_dir();
         let state = state::StateDir::new(&dir);
@@ -1457,6 +1481,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "mcp")]
     async fn cancel_on_exit_leaves_a_terminal_record_untouched() {
         let (dir, _guard) = clean_tmp_dir();
         let state = state::StateDir::new(&dir);
@@ -1528,6 +1553,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "mcp")]
     fn ledger_summary_extracts_token_counts_and_exit_code() {
         let (state_dir, _guard) = clean_tmp_dir();
         let state = state::StateDir::new(&state_dir);
