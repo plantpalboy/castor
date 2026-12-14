@@ -9,6 +9,8 @@ use std::sync::OnceLock;
 use regex::Regex;
 use thiserror::Error;
 
+use crate::config::SandboxLevel;
+
 #[derive(Debug, Error)]
 pub enum ShellPolicyError {
     #[error("InvalidCommandError: Shell command must be a non-empty string")]
@@ -51,6 +53,13 @@ pub enum ShellPolicyError {
          executor terminates the entire process tree on exit and timeout."
     )]
     DetachedProcess(String),
+    #[error(
+        "CommandSecurityError: Execution blocked. Command references '{0}', which the {1} sandbox policy protects from writes. \
+         The command was not run. This is a binding security decision, not a transient failure. \
+         Do NOT bypass it with privilege escalation, backgrounding, or shell wrappers. \
+         If the task genuinely cannot proceed without this operation, stop and report the constraint in your final report to the cloud peer / operator."
+    )]
+    ProtectedSandboxTarget(String, String),
     #[error(
         "FatalDeadManFuseError: Execution halted by dead-man fuse (synthetic canary tripped). The command was not run. Do not retry this command — report the trigger to the cloud peer / operator."
     )]
@@ -707,6 +716,70 @@ pub(crate) fn is_env_assignment(token: &str) -> bool {
     false
 }
 
+/// Is this operand the `.git/config` file of the workspace (a direct child or
+/// one level deep, e.g. `sub/.git/config`)?
+fn is_git_config_operand(p: &str) -> bool {
+    let Some(idx) = p.rfind("/.git/config") else {
+        return false;
+    };
+    idx + "/.git/config".len() == p.len() && p[..idx].matches('/').count() <= 1
+}
+
+/// Does this operand point inside a `.git/hooks` directory of the workspace
+/// (the directory itself, or anything beneath it)?
+fn is_git_hooks_operand(p: &str) -> bool {
+    let mut start = 0;
+    while let Some(rel) = p[start..].find("/.git/hooks") {
+        let abs = start + rel;
+        let end = abs + "/.git/hooks".len();
+        if end == p.len() || p.as_bytes().get(end) == Some(&b'/') {
+            return true;
+        }
+        start = end;
+    }
+    false
+}
+
+/// Does this operand name a `.env` secret file (`.env` itself, or `.env.*`
+/// outside the safe-template allowlist)?
+fn is_env_secret_operand(p: &str) -> bool {
+    let Some(name) = p.rsplit('/').next() else {
+        return false;
+    };
+    if name == ".env" {
+        return true;
+    }
+    let Some(stem) = name.strip_prefix(".env.") else {
+        return false;
+    };
+    !matches!(stem, "example" | "sample" | "template")
+}
+
+/// The sandbox-level operand guards, applied to every normalized operand of a
+/// segment: `.git/hooks` / `.git/config` writes are refused under `strict`
+/// and `standard`, and `.env` secret references are refused under `strict`.
+fn check_protected_sandbox_target(
+    operand: &str,
+    normalized: &str,
+    level: SandboxLevel,
+) -> Result<(), ShellPolicyError> {
+    if matches!(level, SandboxLevel::Strict | SandboxLevel::Standard)
+        && (is_git_hooks_operand(normalized) || is_git_config_operand(normalized))
+    {
+        return Err(ShellPolicyError::ProtectedSandboxTarget(
+            operand.to_string(),
+            level.as_str().to_string(),
+        ));
+    }
+    if level == SandboxLevel::Strict && is_env_secret_operand(normalized) {
+        return Err(ShellPolicyError::ProtectedSandboxTarget(
+            operand.to_string(),
+            level.as_str().to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn expand_tilde(operand: &str, home: &str, is_win: bool) -> String {
     if operand == "~" {
         return home.to_string();
@@ -1139,7 +1212,13 @@ fn unwrap_shell(tokens: &[String], start: usize, name: &str) -> WrapperUnwrap {
 // Group traversal
 // ---------------------------------------------------------------------------
 
-fn analyze_group(cmd: &str, cwd: &str, home: &str, depth: usize) -> Result<(), ShellPolicyError> {
+fn analyze_group(
+    cmd: &str,
+    cwd: &str,
+    home: &str,
+    depth: usize,
+    level: SandboxLevel,
+) -> Result<(), ShellPolicyError> {
     if depth >= MAX_GROUP_DEPTH {
         return Err(ShellPolicyError::ProhibitedPattern(
             "group nesting exceeds the analysis depth limit".to_string(),
@@ -1200,19 +1279,25 @@ fn analyze_group(cmd: &str, cwd: &str, home: &str, depth: usize) -> Result<(), S
     let suffix = &cmd[c + 1..];
 
     if !prefix.trim().is_empty() {
-        analyze_command(prefix, cwd, home, depth + 1)?;
+        analyze_command(prefix, cwd, home, depth + 1, level)?;
     }
     let inner = body.trim().trim_matches(';').trim();
     if !inner.is_empty() {
-        analyze_command(inner, cwd, home, depth + 1)?;
+        analyze_command(inner, cwd, home, depth + 1, level)?;
     }
     if !suffix.trim().is_empty() {
-        analyze_command(suffix, cwd, home, depth + 1)?;
+        analyze_command(suffix, cwd, home, depth + 1, level)?;
     }
     Ok(())
 }
 
-fn analyze_case(cmd: &str, cwd: &str, home: &str, depth: usize) -> Result<(), ShellPolicyError> {
+fn analyze_case(
+    cmd: &str,
+    cwd: &str,
+    home: &str,
+    depth: usize,
+    level: SandboxLevel,
+) -> Result<(), ShellPolicyError> {
     if depth >= MAX_GROUP_DEPTH {
         return Err(ShellPolicyError::ProhibitedPattern(
             "group nesting exceeds the analysis depth limit".to_string(),
@@ -1261,7 +1346,7 @@ fn analyze_case(cmd: &str, cwd: &str, home: &str, depth: usize) -> Result<(), Sh
     let flush_body = |s: usize, e: usize| -> Result<(), ShellPolicyError> {
         let body = &region[s..e];
         if !body.trim().is_empty() {
-            analyze_command(body, cwd, home, depth + 1)
+            analyze_command(body, cwd, home, depth + 1, level)
         } else {
             Ok(())
         }
@@ -1303,7 +1388,7 @@ fn analyze_case(cmd: &str, cwd: &str, home: &str, depth: usize) -> Result<(), Sh
     if let Some(s) = body_start {
         let body = &region[s..];
         if !body.trim().is_empty() {
-            analyze_command(body, cwd, home, depth + 1)?;
+            analyze_command(body, cwd, home, depth + 1, level)?;
         }
     }
     Ok(())
@@ -1314,6 +1399,7 @@ fn analyze_substitutions(
     cwd: &str,
     home: &str,
     depth: usize,
+    level: SandboxLevel,
 ) -> Result<(), ShellPolicyError> {
     if depth >= MAX_GROUP_DEPTH {
         return Err(ShellPolicyError::ProhibitedPattern(
@@ -1347,7 +1433,7 @@ fn analyze_substitutions(
                 if paren == 0 && j <= span.len() {
                     let body = &span[i + 2..j - 1];
                     if !body.trim().is_empty() {
-                        analyze_command(body, cwd, home, depth + 1)?;
+                        analyze_command(body, cwd, home, depth + 1, level)?;
                     }
                     i = j;
                     continue;
@@ -1366,7 +1452,7 @@ fn analyze_substitutions(
                 if j < span.len() {
                     let body = &span[i + 1..j];
                     if !body.trim().is_empty() {
-                        analyze_command(body, cwd, home, depth + 1)?;
+                        analyze_command(body, cwd, home, depth + 1, level)?;
                     }
                     i = j + 1;
                     continue;
@@ -1391,15 +1477,21 @@ fn is_windows_context(name: &str, cwd: &str, home: &str) -> bool {
         || is_windows_path(home)
 }
 
-fn analyze_segment(cmd: &str, cwd: &str, home: &str, depth: usize) -> Result<(), ShellPolicyError> {
+fn analyze_segment(
+    cmd: &str,
+    cwd: &str,
+    home: &str,
+    depth: usize,
+    level: SandboxLevel,
+) -> Result<(), ShellPolicyError> {
     let tokens = tokenize(cmd);
     if tokens.is_empty() {
         return Ok(());
     }
 
-    analyze_group(cmd, cwd, home, depth)?;
-    analyze_case(cmd, cwd, home, depth)?;
-    analyze_substitutions(cmd, cwd, home, depth)?;
+    analyze_group(cmd, cwd, home, depth, level)?;
+    analyze_case(cmd, cwd, home, depth, level)?;
+    analyze_substitutions(cmd, cwd, home, depth, level)?;
 
     let mut i = 0;
     while i < tokens.len() {
@@ -1495,7 +1587,7 @@ fn analyze_segment(cmd: &str, cwd: &str, home: &str, depth: usize) -> Result<(),
         match unwrap_shell(&tokens, i, &name) {
             WrapperUnwrap::Inner(start, end) => {
                 let inner_cmd = tokens[start..end].join(" ");
-                analyze_command(&inner_cmd, cwd, home, depth + 1)?;
+                analyze_command(&inner_cmd, cwd, home, depth + 1, level)?;
             }
             WrapperUnwrap::FailClosed => {
                 // Re-scan every token as a command position: quoting and
@@ -1563,7 +1655,7 @@ fn analyze_segment(cmd: &str, cwd: &str, home: &str, depth: usize) -> Result<(),
                     .unwrap_or(tokens.len());
                 let payload = tokens[k + 1..payload_end].join(" ");
                 if !payload.trim().is_empty() {
-                    analyze_command(&payload, cwd, home, depth + 1)?;
+                    analyze_command(&payload, cwd, home, depth + 1, level)?;
                 }
             }
         }
@@ -1583,6 +1675,25 @@ fn analyze_segment(cmd: &str, cwd: &str, home: &str, depth: usize) -> Result<(),
         ));
     }
 
+    // Sandbox-target guards: every operand of the segment (flags excluded)
+    // is checked against the `.git/hooks` / `.git/config` and `.env`
+    // protections for the active sandbox level, so writes, reads, and
+    // redirections into protected targets are all refused at any verb.
+    let operands: Vec<&str> = tokens
+        .iter()
+        .skip(i + 1)
+        .map(|t| t.as_str())
+        .filter(|t| !is_flag(t))
+        .collect();
+    for operand in &operands {
+        if has_unexpanded_ref(operand) {
+            continue;
+        }
+        let is_win = is_windows_context(&name, cwd, home);
+        let normalized = normalize_operand(operand, cwd, home, is_win);
+        check_protected_sandbox_target(operand, &normalized, level)?;
+    }
+
     // Shell redirections (`>` / `>>`) whose target is a protected system path
     // or a protected root outside the workspace: in-place overwrite of
     // protected files. Redirection into ordinary workspace paths is allowed.
@@ -1600,7 +1711,13 @@ fn analyze_segment(cmd: &str, cwd: &str, home: &str, depth: usize) -> Result<(),
     Ok(())
 }
 
-fn analyze_command(cmd: &str, cwd: &str, home: &str, depth: usize) -> Result<(), ShellPolicyError> {
+fn analyze_command(
+    cmd: &str,
+    cwd: &str,
+    home: &str,
+    depth: usize,
+    level: SandboxLevel,
+) -> Result<(), ShellPolicyError> {
     // Pattern-level blocks fire on scanner-visible text only: a quoted
     // literal or quoted-heredoc body is data, never a command.
     for (span, kind) in split_scannable(cmd) {
@@ -1611,7 +1728,7 @@ fn analyze_command(cmd: &str, cwd: &str, home: &str, depth: usize) -> Result<(),
         }
     }
     for seg in split_segments(cmd) {
-        analyze_segment(&seg, cwd, home, depth)?;
+        analyze_segment(&seg, cwd, home, depth, level)?;
     }
     Ok(())
 }
@@ -1643,8 +1760,13 @@ pub fn resolve_home() -> Option<String> {
 }
 
 /// Validates a command against the shell security policy using the actual
-/// working directory and user home.
-pub fn validate_with_context(cmd: &str, cwd: &Path, home: &Path) -> Result<(), ShellPolicyError> {
+/// working directory, user home, and sandbox level.
+pub fn validate_with_context(
+    cmd: &str,
+    cwd: &Path,
+    home: &Path,
+    level: SandboxLevel,
+) -> Result<(), ShellPolicyError> {
     if cmd.trim().is_empty() {
         return Err(ShellPolicyError::InvalidCommand);
     }
@@ -1659,7 +1781,7 @@ pub fn validate_with_context(cmd: &str, cwd: &Path, home: &Path) -> Result<(), S
         Some(home.to_string_lossy().into_owned())
     };
     match &home_owned {
-        None => analyze_command(cmd, cwd_str, DEFAULT_HOME, 0),
-        Some(h) => analyze_command(cmd, cwd_str, h.as_str(), 0),
+        None => analyze_command(cmd, cwd_str, DEFAULT_HOME, 0, level),
+        Some(h) => analyze_command(cmd, cwd_str, h.as_str(), 0, level),
     }
 }

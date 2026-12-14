@@ -334,7 +334,11 @@ impl BackgroundJobRegistry {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.clone(), command.to_string());
-        self.inner.order.lock().unwrap_or_else(|e| e.into_inner()).push(id);
+        self.inner
+            .order
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(id);
         evict_excess_exited(&self.inner);
         job_handle
     }
@@ -394,7 +398,11 @@ impl BackgroundJobRegistry {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.clone(), command.to_string());
-        self.inner.order.lock().unwrap_or_else(|e| e.into_inner()).push(id);
+        self.inner
+            .order
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(id);
         evict_excess_exited(&self.inner);
         job_handle
     }
@@ -402,7 +410,11 @@ impl BackgroundJobRegistry {
     /// `(job_id, command)` for every live (not yet exited) job, insertion order.
     pub fn active_jobs(&self) -> Vec<(String, String)> {
         let jobs = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        let commands = self.inner.commands.lock().unwrap_or_else(|e| e.into_inner());
+        let commands = self
+            .inner
+            .commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         jobs.iter()
             .filter(|(_, state)| {
                 state
@@ -518,8 +530,7 @@ fn evict_excess_exited(inner: &RegistryInner) {
     if excess == 0 {
         return;
     }
-    let evicted: std::collections::HashSet<String> =
-        exited[..excess].iter().cloned().collect();
+    let evicted: std::collections::HashSet<String> = exited[..excess].iter().cloned().collect();
     {
         let mut jobs = inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for id in &evicted {
@@ -612,23 +623,80 @@ pub async fn spawn_background(
     registry: &BackgroundJobRegistry,
     cmd: &str,
     cwd: &std::path::Path,
+    sandbox_cfg: &crate::config::SandboxConfig,
 ) -> io::Result<BackgroundJob> {
     let resolved = crate::tools::sandbox::resolve_workspace_root(cwd)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     let home_str =
         super::scanner::resolve_home().unwrap_or_else(|| super::scanner::DEFAULT_HOME.to_string());
     let home = std::path::Path::new(&home_str);
-    super::scanner::validate_with_context(cmd, &resolved, home)
+    super::scanner::validate_with_context(cmd, &resolved, home, sandbox_cfg.level)
         .map_err(|e| io::Error::other(e.to_string()))?;
 
+    let scratch_tmp = resolved.join(".scratch").join("tmp");
+    let _ = std::fs::create_dir_all(&scratch_tmp);
+    let mut child_env = crate::tools::sandbox::env::scrubbed_child_env(
+        sandbox_cfg,
+        &scratch_tmp,
+        std::env::vars_os(),
+    );
+    let cargo_bin = home.join(".cargo").join("bin");
+    if cargo_bin.is_dir()
+        && let Some((_, path)) = child_env.iter_mut().find(|(k, _)| k == "PATH")
+    {
+        // Keep freshly installed toolchains reachable to background children.
+        let mut new_path = cargo_bin.to_string_lossy().into_owned();
+        new_path.push(':');
+        new_path.push_str(&path.to_string_lossy());
+        *path = std::ffi::OsString::from(new_path);
+    }
+
     let mut command = tokio::process::Command::new(crate::platform::bash_path());
-    command.arg("-c").arg(cmd).current_dir(&resolved);
+    command
+        .arg("-c")
+        .arg(cmd)
+        .current_dir(&resolved)
+        .env_clear()
+        .envs(child_env);
     command.stdout(std::process::Stdio::piped());
     command.stderr(std::process::Stdio::piped());
     command.kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
 
+    #[cfg(target_os = "linux")]
+    {
+        // Kernel-grade confinement (Landlock + seccomp) prepared before the
+        // fork; a kernel offering neither layer leaves the job under the
+        // in-process sandbox policy only, which is reported, never silent.
+        let prepared = crate::tools::sandbox::linux::prepare(&resolved, sandbox_cfg)
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        match prepared {
+            Some(p) => crate::tools::sandbox::linux::attach_pre_exec(&mut command, Some(p)),
+            None => tracing::warn!(
+                "no kernel confinement layer available (Landlock/seccomp); the background job runs under the in-process sandbox policy only"
+            ),
+        }
+    }
+
+    #[cfg(windows)]
+    let child = {
+        // Windows confinement: the hardened Job Object plus, at
+        // strict/standard, the sandbox's restricted-token layer. A prepare
+        // failure degrades to the plain spawn (the confinement layer
+        // reports the degradation), never a silent loss.
+        match crate::tools::sandbox::windows::spawn_confined_command(
+            &mut command,
+            &resolved,
+            sandbox_cfg,
+        )
+        .await
+        {
+            Some(c) => c,
+            None => command.spawn()?,
+        }
+    };
+    #[cfg(not(windows))]
     let child = command.spawn()?;
     #[cfg(windows)]
     let job = child
@@ -656,9 +724,14 @@ mod tests {
     async fn registry_tracks_active_jobs_and_exit_codes() {
         let (dir, _guard) = temp_dir("castor_jobs_active");
         let registry = BackgroundJobRegistry::new();
-        let job = spawn_background(&registry, "echo tracked-out", &dir)
-            .await
-            .unwrap();
+        let job = spawn_background(
+            &registry,
+            "echo tracked-out",
+            &dir,
+            &crate::config::SandboxConfig::default(),
+        )
+        .await
+        .unwrap();
         let active = registry.active_jobs();
         assert!(
             active
@@ -682,6 +755,7 @@ mod tests {
             &registry,
             "echo first-line; echo second-line; echo third-line",
             &dir,
+            &crate::config::SandboxConfig::default(),
         )
         .await
         .unwrap();
@@ -698,9 +772,14 @@ mod tests {
     async fn registry_kill_terminates_a_sleeper_tree() {
         let (dir, _guard) = temp_dir("castor_jobs_kill");
         let registry = BackgroundJobRegistry::new();
-        let job = spawn_background(&registry, "sleep 300", &dir)
-            .await
-            .unwrap();
+        let job = spawn_background(
+            &registry,
+            "sleep 300",
+            &dir,
+            &crate::config::SandboxConfig::default(),
+        )
+        .await
+        .unwrap();
         assert!(job.is_running());
         job.kill();
         job.wait_exit(Duration::from_secs(10)).await;
@@ -734,9 +813,14 @@ mod tests {
         let pid;
         {
             let registry = BackgroundJobRegistry::new();
-            let job = spawn_background(&registry, "sleep 300", &dir)
-                .await
-                .unwrap();
+            let job = spawn_background(
+                &registry,
+                "sleep 300",
+                &dir,
+                &crate::config::SandboxConfig::default(),
+            )
+            .await
+            .unwrap();
             pid = job.pid();
             assert!(crate::platform::pid_alive(pid));
             // Let the exit-waiter task take the `Child` handle: shutdown must
@@ -763,7 +847,14 @@ mod tests {
         let registry = BackgroundJobRegistry::new();
         let mut jobs = Vec::new();
         for _ in 0..(MAX_RETAINED_EXITED_JOBS + 5) {
-            let job = spawn_background(&registry, "true", &dir).await.unwrap();
+            let job = spawn_background(
+                &registry,
+                "true",
+                &dir,
+                &crate::config::SandboxConfig::default(),
+            )
+            .await
+            .unwrap();
             job.wait_exit(Duration::from_secs(10)).await;
             jobs.push(job);
         }

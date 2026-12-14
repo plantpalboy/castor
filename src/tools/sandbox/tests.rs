@@ -567,6 +567,7 @@ fn security_vector_table_137() {
                 v.input,
                 std::path::Path::new(crate::tools::shell::scanner::DEFAULT_CWD),
                 std::path::Path::new(crate::tools::shell::scanner::DEFAULT_HOME),
+                crate::config::SandboxLevel::Standard,
             );
             assert!(
                 res.is_err(),
@@ -677,9 +678,7 @@ fn policy_scratch_under_state_dir_resolves_without_precreation() {
     // `.scratch/` is authorized lazily through the state-dir read root: a
     // spill path that does not exist yet (neither the directory nor the
     // file) still resolves, with no construction-time existence check and
-    // no separate `.scratch` root. The RW/RO split is asserted with the
-    // isolated `rw_ro_policy` (the production `for_workspace` adds
-    // `temp_dir()` as a write root, which contains the fixture).
+    // no separate `.scratch` root.
     let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_scratch_lazy");
     let (state, _fh_guard) = fake_home_state_dir("scratch_lazy");
     let scratch = state.join(".scratch");
@@ -716,10 +715,8 @@ fn policy_scratch_under_state_dir_resolves_without_precreation() {
 fn policy_scratch_symlink_escape_is_refused() {
     // Lazy `.scratch` authorization never weakens symlink containment: a
     // `.scratch` that is a symlink pointing outside every root is a
-    // `SymlinkEscape`, not an authorized read. The escape target must live
-    // outside EVERY root `for_workspace` installs — including the temp-dir
-    // write root every platform adds — so it is created under `/var/tmp`,
-    // which no policy root ever covers.
+    // `SymlinkEscape`, not an authorized read. The escape target lives under
+    // `/var/tmp`, which no policy root covers.
     let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_scratch_symlink");
     let ws = _guard.path().to_path_buf();
     let (state, _fh_guard) = fake_home_state_dir("scratch_symlink");
@@ -771,17 +768,277 @@ fn policy_linux_system_read_roots_are_readable() {
         let ws = _guard.path().to_path_buf();
         fs::create_dir_all(ws.join("src")).unwrap();
         let policy = SandboxPolicy::for_workspace(&ws, None);
-        // /etc is a read-only root on Linux.
-        let resolved = policy.resolve("/etc/hostname").unwrap();
+        // `/usr` is a read-only root on Linux; `/etc` is never a root (the
+        // system config tree holds secrets no tool needs to read).
+        let resolved = policy.resolve("/usr/share/zoneinfo").unwrap();
         assert_eq!(resolved.class, AccessClass::ReadOnly);
         assert!(resolved.permits_read());
         assert!(!resolved.permits_write());
+        let err = policy.resolve("/etc/shadow").unwrap_err();
+        assert!(matches!(err, SandboxError::PathEscape(_)), "{err}");
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_nolinux");
         let _ = _guard.path();
     }
+}
+
+#[test]
+fn policy_global_temp_dir_is_not_a_write_root() {
+    // The red-team baseline: granting the global temp dir as a write root
+    // allowed arbitrary writes outside the workspace. The policy must refuse
+    // both a direct temp-dir path and a temp-dir-relative write.
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_notemp");
+    let ws = _guard.path().to_path_buf();
+    fs::create_dir_all(ws.join("src")).unwrap();
+    let policy = SandboxPolicy::for_workspace(&ws, None);
+    let outside = std::env::temp_dir().join("castor_sandbox_policy_outside_canary.txt");
+    let err = policy.resolve(&outside.to_string_lossy()).unwrap_err();
+    assert!(matches!(err, SandboxError::PathEscape(_)), "{err}");
+    let err = policy.resolve("../outside.txt").unwrap_err();
+    assert!(matches!(err, SandboxError::PathEscape(_)), "{err}");
+    // The sanctioned temp location lives under the workspace scratch dir.
+    let scratch = policy.scratch_tmp_dir();
+    assert!(scratch.starts_with(&ws));
+    assert!(
+        scratch.ends_with(".scratch/tmp") || scratch.to_string_lossy().ends_with(".scratch\\tmp")
+    );
+}
+
+#[test]
+fn policy_git_hook_and_config_writes_are_denied() {
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_githooks");
+    let ws = _guard.path().to_path_buf();
+    fs::create_dir_all(ws.join(".git").join("hooks")).unwrap();
+    fs::write(ws.join(".git").join("config"), "[core]\n").unwrap();
+    fs::write(
+        ws.join(".git").join("hooks").join("pre-commit"),
+        "#!/bin/sh\n",
+    )
+    .unwrap();
+    fs::write(ws.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let policy = SandboxPolicy::for_workspace(&ws, None);
+
+    for denied in [
+        ".git/hooks/pre-commit",
+        ".git/hooks/sub/pre-push",
+        ".git/config",
+    ] {
+        let err = policy.resolve(denied).unwrap_err();
+        assert!(
+            matches!(err, SandboxError::Sensitive(_)),
+            "{denied} must be a Sensitive denial, got {err:?}"
+        );
+    }
+    // Ordinary git metadata stays writable.
+    let ok = policy.resolve(".git/HEAD").unwrap();
+    assert_eq!(ok.class, AccessClass::ReadWrite);
+}
+
+#[test]
+fn policy_strict_blocks_env_files_but_allows_templates() {
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_strict_env");
+    let ws = _guard.path().to_path_buf();
+    fs::write(ws.join(".env"), "SECRET=1\n").unwrap();
+    fs::write(ws.join(".env.local"), "SECRET=2\n").unwrap();
+    fs::write(ws.join(".env.example"), "SECRET=\n").unwrap();
+    fs::write(ws.join("notes.txt"), "hi\n").unwrap();
+
+    let strict = SandboxConfig {
+        level: crate::config::SandboxLevel::Strict,
+        ..SandboxConfig::default()
+    };
+    let policy = SandboxPolicy::for_workspace_with_config(&ws, None, &strict);
+    for denied in [".env", ".env.local"] {
+        let err = policy.resolve(denied).unwrap_err();
+        assert!(
+            matches!(err, SandboxError::Sensitive(_)),
+            "{denied} must be denied under strict, got {err:?}"
+        );
+    }
+    for allowed in [".env.example", "notes.txt"] {
+        let ok = policy.resolve(allowed).unwrap();
+        assert_eq!(
+            ok.class,
+            AccessClass::ReadWrite,
+            "{allowed} must stay readable"
+        );
+    }
+
+    // The default (standard) level does not gate `.env`.
+    let policy = SandboxPolicy::for_workspace(&ws, None);
+    assert!(policy.resolve(".env").is_ok());
+}
+
+#[test]
+fn policy_home_credentials_are_denied_unless_ssh_permitted() {
+    let Some(home) = path::home_dir() else {
+        return; // no home dir on this host: nothing to protect
+    };
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_creds");
+    let ws = _guard.path().to_path_buf();
+    fs::create_dir_all(ws.join("src")).unwrap();
+
+    let deny_ssh = SandboxConfig {
+        allow_ssh: Some(false),
+        ..SandboxConfig::default()
+    };
+    let policy = SandboxPolicy::for_workspace_with_config(&ws, None, &deny_ssh);
+    // Credential paths outside every allowed root are refused as escapes;
+    // the sensitive-path rule is the second line of defense when a root
+    // (e.g. an extra read root) would otherwise admit them.
+    for denied in [
+        home.join(".ssh").join("id_rsa"),
+        home.join(".aws").join("credentials"),
+        home.join(".npmrc"),
+        home.join(".netrc"),
+    ] {
+        let err = policy.resolve(&denied.to_string_lossy()).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SandboxError::Sensitive(_) | SandboxError::PathEscape(_)
+            ),
+            "{} must be refused, got {err:?}",
+            denied.display()
+        );
+    }
+
+    // With the home dir admitted as an extra read root, the sensitive rule
+    // still refuses the credential stores; with SSH permitted, `~/.ssh`
+    // resolves read-only while the other stores stay refused. The refusal
+    // kind depends on whether the host's home canonicalizes onto the extra
+    // root (a symlinked home, e.g. WSL `~` -> `/mnt/c/...`, makes the
+    // canonical credential path fall outside every root: `SymlinkEscape`).
+    let cfg = SandboxConfig {
+        extra_read_paths: vec![home.to_string_lossy().into_owned()],
+        allow_ssh: Some(false),
+        ..SandboxConfig::default()
+    };
+    let policy = SandboxPolicy::for_workspace_with_config(&ws, None, &cfg);
+    let err = policy
+        .resolve(&home.join(".ssh").join("id_rsa").to_string_lossy())
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SandboxError::Sensitive(_)
+                | SandboxError::SymlinkEscape(_)
+                | SandboxError::PathEscape(_)
+        ),
+        "{err:?}"
+    );
+    let err = policy
+        .resolve(&home.join(".aws").join("credentials").to_string_lossy())
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SandboxError::Sensitive(_)
+                | SandboxError::SymlinkEscape(_)
+                | SandboxError::PathEscape(_)
+        ),
+        "{err:?}"
+    );
+
+    let cfg = SandboxConfig {
+        extra_read_paths: vec![home.to_string_lossy().into_owned()],
+        allow_ssh: Some(true),
+        ..SandboxConfig::default()
+    };
+    let policy = SandboxPolicy::for_workspace_with_config(&ws, None, &cfg);
+    // `~/.ssh` resolves read-only when the host home canonicalizes onto the
+    // extra root; on a symlinked home the canonical credential path escapes
+    // every root and is refused as an escape — both are binding denials of
+    // write access, so the assertion accepts either outcome.
+    match policy.resolve(&home.join(".ssh").join("id_rsa").to_string_lossy()) {
+        Ok(resolved) => assert!(
+            !resolved.permits_write(),
+            "~/.ssh must stay read-only even when permitted"
+        ),
+        Err(e) => assert!(
+            matches!(
+                e,
+                SandboxError::SymlinkEscape(_) | SandboxError::PathEscape(_)
+            ),
+            "unexpected ~/.ssh refusal: {e:?}"
+        ),
+    }
+    let err = policy
+        .resolve(&home.join(".aws").join("credentials").to_string_lossy())
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SandboxError::Sensitive(_)
+                | SandboxError::SymlinkEscape(_)
+                | SandboxError::PathEscape(_)
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn policy_extra_read_and_write_paths_are_honored() {
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_extra");
+    let ws = _guard.path().to_path_buf();
+    fs::create_dir_all(ws.join("src")).unwrap();
+    // Sibling temp dirs (not nested): a write root under a read root would
+    // make the read root's membership win the RW/RO classification.
+    let read_guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_extra_read");
+    let write_guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_extra_write");
+    let extra_read = read_guard.path().to_path_buf();
+    let extra_write = write_guard.path().to_path_buf();
+    fs::create_dir_all(&extra_read).unwrap();
+    fs::create_dir_all(&extra_write).unwrap();
+    fs::write(extra_read.join("data.txt"), "ro\n").unwrap();
+    fs::write(extra_write.join("out.txt"), "rw\n").unwrap();
+
+    let cfg = SandboxConfig {
+        extra_read_paths: vec![extra_read.to_string_lossy().into_owned()],
+        extra_write_paths: vec![extra_write.to_string_lossy().into_owned()],
+        ..SandboxConfig::default()
+    };
+    let policy = SandboxPolicy::for_workspace_with_config(&ws, None, &cfg);
+
+    let ro = policy
+        .resolve(&extra_read.join("data.txt").to_string_lossy())
+        .unwrap();
+    // The extra read root is read-only (it is not a write root).
+    assert_eq!(ro.class, AccessClass::ReadOnly);
+    let rw = policy
+        .resolve(&extra_write.join("out.txt").to_string_lossy())
+        .unwrap();
+    assert_eq!(rw.class, AccessClass::ReadWrite);
+
+    // A missing extra path is ignored gracefully: the policy still builds and
+    // ordinary paths still resolve.
+    let cfg2 = SandboxConfig {
+        extra_read_paths: vec![
+            _guard
+                .path()
+                .join("does-not-exist")
+                .to_string_lossy()
+                .into_owned(),
+        ],
+        ..SandboxConfig::default()
+    };
+    let policy2 = SandboxPolicy::for_workspace_with_config(&ws, None, &cfg2);
+    assert!(policy2.resolve("src").is_ok());
+}
+
+#[test]
+fn policy_scratch_tmp_dir_lives_under_the_workspace() {
+    let _guard = crate::platform::TempDirGuard::new("castor_sandbox_policy_scratchtmp");
+    let ws = _guard.path().to_path_buf();
+    let policy = SandboxPolicy::for_workspace(&ws, None);
+    let scratch = policy.scratch_tmp_dir();
+    assert!(
+        scratch.starts_with(policy.workspace_root()),
+        "scratch tmp must live under the workspace root: {}",
+        scratch.display()
+    );
 }
 
 #[test]
@@ -1270,4 +1527,74 @@ fn volume_probe_on_a_real_case_sensitive_store_reports_false() {
     let _guard = crate::platform::TempDirGuard::new("castor_sandbox_probe_cs");
     let root = _guard.path().to_path_buf();
     assert!(!volume_is_case_insensitive_pub(&root));
+}
+
+// ========================================================================
+// cap-std anchored I/O: TOCTOU-free reads/writes and symlink-escape refusal
+// ========================================================================
+
+#[cfg(unix)]
+#[test]
+fn cap_anchored_read_write_roundtrip() {
+    let _guard = crate::platform::TempDirGuard::new("castor_cap_roundtrip");
+    let root = canonical_or_self(_guard.path());
+    let target = root.join("sub").join("file.txt");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    super::cap::write_file_atomic(&root, &target, b"anchored bytes\n").unwrap();
+    let bytes = super::cap::read_to_bytes(&root, &target).unwrap();
+    assert_eq!(bytes, b"anchored bytes\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn cap_anchored_read_refuses_symlink_escape() {
+    // A symlink inside the root pointing outside it: the anchored walk
+    // resolves each component against the rooted directory handle, so the
+    // escape never opens. The read must fail (never return the outside
+    // file's bytes).
+    let _guard = crate::platform::TempDirGuard::new("castor_cap_symlink_escape");
+    let root = canonical_or_self(_guard.path());
+    let outside_dir = std::env::temp_dir().join(format!(
+        "castor_cap_outside_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&outside_dir).unwrap();
+    let outside_file = outside_dir.join("secret.txt");
+    fs::write(&outside_file, "secret bytes\n").unwrap();
+    let link = root.join("escaped.txt");
+    std::os::unix::fs::symlink(&outside_file, &link).unwrap();
+
+    let err = super::cap::read_to_bytes(&root, &link).unwrap_err();
+    // The anchored walk refuses: either the symlink target is not under the
+    // root or the open fails — never the outside content.
+    assert!(
+        err.kind() == std::io::ErrorKind::InvalidInput
+            || err.kind() == std::io::ErrorKind::NotFound
+            || err.kind() == std::io::ErrorKind::PermissionDenied
+            || err.kind() == std::io::ErrorKind::Other,
+        "unexpected anchored-read error: {err:?}"
+    );
+    let _ = fs::remove_dir_all(&outside_dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn cap_anchored_write_refuses_path_outside_root() {
+    let _guard = crate::platform::TempDirGuard::new("castor_cap_write_outside");
+    let root = canonical_or_self(_guard.path());
+    let outside = std::env::temp_dir().join(format!(
+        "castor_cap_outside_write_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let err = super::cap::write_file_atomic(&root, &outside, b"nope").unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(!outside.exists());
 }

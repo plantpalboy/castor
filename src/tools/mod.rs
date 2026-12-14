@@ -33,9 +33,10 @@ use serde_json::{Value, json};
 use self::extensions::ExtensionBridge;
 use self::fs::FsExecutor;
 use self::web::WebClient;
-use codemode::Codemode;
+use crate::config::SandboxConfig;
 use crate::engine::ToolSchema;
 use crate::runner::{ToolError, ToolExecutor, ToolOutcome};
+use codemode::Codemode;
 
 /// Safe wall-clock bounds for a single `bash` tool call (1 s ..= 5 min).
 /// A `timeout_ms` above the cap would let one hung command pin an execution
@@ -92,6 +93,9 @@ pub struct CompositeExecutor {
     /// the background registry instead of killed (config
     /// `bash_bg_promote_on_timeout`, default true).
     bash_bg_promote_on_timeout: bool,
+    /// The sandbox knobs every child spawn (shell, codemode) scrubs its
+    /// environment with (config `sandbox_*` keys).
+    sandbox_cfg: SandboxConfig,
 }
 
 impl CompositeExecutor {
@@ -113,19 +117,23 @@ impl CompositeExecutor {
         let root = crate::platform::to_host_path(workspace_root.into());
         let loaded = crate::config::load().ok();
         let state_dir = loaded.as_ref().map(|l| l.config.state_dir.clone());
-        let bash_timeout_ms = loaded
-            .as_ref()
-            .map_or(30_000, |l| l.config.bash_timeout_ms);
+        let bash_timeout_ms = loaded.as_ref().map_or(30_000, |l| l.config.bash_timeout_ms);
         let bash_bg_promote_on_timeout = loaded
             .as_ref()
             .is_none_or(|l| l.config.bash_bg_promote_on_timeout);
-        let policy = sandbox::SandboxPolicy::for_workspace(&root, state_dir.as_deref());
+        let sandbox_cfg = loaded
+            .as_ref()
+            .map(|l| SandboxConfig::from_config(&l.config))
+            .unwrap_or_default();
+        let policy = sandbox::SandboxPolicy::for_workspace_with_config(
+            &root,
+            state_dir.as_deref(),
+            &sandbox_cfg,
+        );
         // The span-scoped syntax gate only exists with the `ast` feature; the
         // builder method is cfg-gated in lockstep so slim builds compile.
         #[cfg(feature = "ast")]
-        let ast_gate_mode = loaded
-            .as_ref()
-            .map_or_default(|l| l.config.ast_gate_mode);
+        let ast_gate_mode = loaded.as_ref().map_or_default(|l| l.config.ast_gate_mode);
         #[cfg(feature = "ast")]
         let fs = FsExecutor::with_policy(policy).with_ast_gate_mode(ast_gate_mode);
         #[cfg(not(feature = "ast"))]
@@ -148,10 +156,11 @@ impl CompositeExecutor {
             web,
             brave_api_key,
             extensions,
-            codemode: Codemode::new(root),
+            codemode: Codemode::new(root, sandbox_cfg.clone()),
             jobs: Arc::new(shell::jobs::BackgroundJobRegistry::new()),
             bash_timeout_ms,
             bash_bg_promote_on_timeout,
+            sandbox_cfg,
         })
     }
 
@@ -181,7 +190,9 @@ impl CompositeExecutor {
     /// cfg-gated with them to stay dead-code-free in slim builds.
     #[cfg(feature = "ast")]
     fn resolution_root(&self) -> PathBuf {
-        self.cwd.clone().unwrap_or_else(|| self.workspace_root.clone())
+        self.cwd
+            .clone()
+            .unwrap_or_else(|| self.workspace_root.clone())
     }
 
     /// Set an explicit WebClient (useful for testing with mock base URLs).
@@ -257,7 +268,10 @@ impl CompositeExecutor {
             Some(code) => text.push_str(&format!("job {job_id}: exited with code {code}\n")),
             None => text.push_str(&format!("job {job_id}: running\n")),
         }
-        for (label, stream) in [("stdout", shell::jobs::Stream::Stdout), ("stderr", shell::jobs::Stream::Stderr)] {
+        for (label, stream) in [
+            ("stdout", shell::jobs::Stream::Stdout),
+            ("stderr", shell::jobs::Stream::Stderr),
+        ] {
             let (full, _) = job.read_stream(stream, 0);
             let body = if tail_lines == 0 {
                 String::new()
@@ -596,12 +610,13 @@ impl ToolExecutor for CompositeExecutor {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false)
                 {
-                    let job = shell::jobs::spawn_background(&self.jobs, cmd, cwd)
-                        .await
-                        .map_err(|e| ToolError::Execute {
-                            name: name.to_string(),
-                            message: e.to_string(),
-                        })?;
+                    let job =
+                        shell::jobs::spawn_background(&self.jobs, cmd, cwd, &self.sandbox_cfg)
+                            .await
+                            .map_err(|e| ToolError::Execute {
+                                name: name.to_string(),
+                                message: e.to_string(),
+                            })?;
                     return Ok(ToolOutcome::ok(format!(
                         "Started background job {} (pid {}). Use job_output(job_id={}) to inspect output or job_kill(job_id={}) to stop.",
                         job.id(),
@@ -617,6 +632,7 @@ impl ToolExecutor for CompositeExecutor {
                     timeout,
                     self.bash_bg_promote_on_timeout,
                     &self.jobs,
+                    &self.sandbox_cfg,
                 )
                 .await
                 {
@@ -853,10 +869,7 @@ impl ToolExecutor for CompositeExecutor {
             other => {
                 if let Some(ref ext) = self.extensions {
                     match ext.call(other, args_json).await {
-                        Ok((text, is_error)) => Ok(ToolOutcome {
-                            text,
-                            is_error,
-                        }),
+                        Ok((text, is_error)) => Ok(ToolOutcome { text, is_error }),
                         Err(e) => Err(ToolError::Execute {
                             name: name.to_string(),
                             message: e.to_string(),
@@ -1103,11 +1116,7 @@ mod tests {
         let (ws, _guard) = temp_workspace();
         let sub = ws.join("sub");
         std::fs::create_dir_all(&sub).unwrap();
-        std::fs::write(
-            sub.join("a.rs"),
-            "fn target_fn() {\n    let x = 1;\n}\n",
-        )
-        .unwrap();
+        std::fs::write(sub.join("a.rs"), "fn target_fn() {\n    let x = 1;\n}\n").unwrap();
 
         let executor = CompositeExecutor::new(&ws, None)
             .expect("failed to create executor")
@@ -1163,7 +1172,9 @@ mod tests {
             .await
             .expect("promotion returns Ok, not a tool error");
         assert!(
-            promoted.text.contains("Command moved to background (job_id: "),
+            promoted
+                .text
+                .contains("Command moved to background (job_id: "),
             "expected the promotion notice: {}",
             promoted.text
         );
@@ -1288,7 +1299,9 @@ mod tests {
             .await
             .expect("promotion returns Ok, not a tool error");
         assert!(
-            promoted.text.contains("Command moved to background (job_id: "),
+            promoted
+                .text
+                .contains("Command moved to background (job_id: "),
             "expected the promotion notice: {}",
             promoted.text
         );
@@ -1314,7 +1327,8 @@ mod tests {
             )
             .await
             .expect("job_output on a promoted job succeeds");
-        while !observed.text.contains("exited with code") && tokio::time::Instant::now() < deadline {
+        while !observed.text.contains("exited with code") && tokio::time::Instant::now() < deadline
+        {
             observed = executor
                 .execute(
                     "job_output",
@@ -1383,13 +1397,14 @@ mod tests {
         );
 
         let killed = executor
-            .execute(
-                "job_kill",
-                &format!("{{\"job_id\": \"{job_id}\"}}"),
-            )
+            .execute("job_kill", &format!("{{\"job_id\": \"{job_id}\"}}"))
             .await
             .expect("job_kill on a live job succeeds");
-        assert!(killed.text.contains("Killed background job"), "{}", killed.text);
+        assert!(
+            killed.text.contains("Killed background job"),
+            "{}",
+            killed.text
+        );
 
         // After the kill the job is no longer live.
         let after = executor.execute("job_list", "{}").await.unwrap();

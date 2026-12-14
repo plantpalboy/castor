@@ -165,104 +165,6 @@ async fn capture_capped<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
-#[cfg(target_os = "linux")]
-fn is_unsupported_landlock_fs(path: &Path) -> bool {
-    use std::ffi::CString;
-    let Ok(c_path) = CString::new(path.to_string_lossy().as_bytes()) else {
-        return false;
-    };
-    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statfs(c_path.as_ptr(), &mut stat) } != 0 {
-        return false;
-    }
-    // Landlock PathBeneath rules are not supported on network/virtual filesystems:
-    // 0x01021997 = V9FS_MAGIC (9p/virtiofs mounts), 0x53465342 = SMB2/DRVFS,
-    // 0xfe534e51 = CIFS_MAGIC_NUMBER, 0x6969 = NFS_SUPER_MAGIC.
-    let ft = stat.f_type as u64;
-    let fs_name = match ft {
-        0x01021997 => "9p/virtiofs",
-        0x53465342 => "SMB2/DRVFS",
-        0xfe534e51 => "CIFS/SMB",
-        0x6969 => "NFS",
-        _ => "",
-    };
-    if !fs_name.is_empty() {
-        tracing::warn!(
-            path = %path.display(),
-            fs_type = %format!("0x{ft:08X}"),
-            fs = fs_name,
-            "Landlock PathBeneath rules are unsupported on this filesystem ({fs_name}); degrading to the in-process 5-layer sandbox for the shell child."
-        );
-        return true;
-    }
-    false
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn build_landlock_ruleset(cwd: &Path) -> Result<landlock::RulesetCreated, String> {
-    if is_unsupported_landlock_fs(cwd) {
-        return Err("virtual/network filesystem does not support Landlock".to_string());
-    }
-    use landlock::{
-        ABI, Access, AccessFs, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr,
-    };
-    let abi = ABI::V1;
-    let mut ruleset = Ruleset::default()
-        .handle_access(AccessFs::from_all(abi))
-        .map_err(|e| format!("Landlock handle_access: {e}"))?
-        .create()
-        .map_err(|e| format!("Landlock create: {e}"))?;
-
-    // Read-Write for workspace root (cwd)
-    let ws_fd = PathFd::new(cwd).map_err(|e| format!("PathFd cwd {}: {e}", cwd.display()))?;
-    ruleset = ruleset
-        .add_rule(PathBeneath::new(ws_fd, AccessFs::from_all(abi)))
-        .map_err(|e| format!("Landlock add_rule cwd: {e}"))?;
-
-    // Read-Write for /tmp and /dev (required for /dev/null, /dev/zero, /dev/urandom)
-    for rw_dir in ["/tmp", "/dev"] {
-        if let Ok(fd) = PathFd::new(rw_dir) {
-            ruleset = ruleset
-                .add_rule(PathBeneath::new(fd, AccessFs::from_all(abi)))
-                .map_err(|e| format!("Landlock add_rule {rw_dir}: {e}"))?;
-        }
-    }
-
-    // Read-Only for system paths
-    let ro = AccessFs::from_read(abi);
-    for dir in ["/usr", "/bin", "/lib", "/lib64", "/etc", "/proc"] {
-        if let Ok(fd) = PathFd::new(dir) {
-            ruleset = ruleset
-                .add_rule(PathBeneath::new(fd, ro))
-                .map_err(|e| format!("Landlock add_rule {dir}: {e}"))?;
-        }
-    }
-
-    // Read-Only for user toolchains, state, and config directories. Includes
-    // ~/.gitconfig and ~/.config so git and CLI tools (e.g. cargo, ripgrep,
-    // editors) can read their user-level configuration without Permission
-    // denied (EACCES) failures from Landlock confinement.
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        for sub in [
-            ".castor",
-            ".cargo",
-            ".rustup",
-            ".local",
-            ".gitconfig",
-            ".config",
-        ] {
-            let p = home.join(sub);
-            if let Ok(fd) = PathFd::new(&p) {
-                ruleset = ruleset
-                    .add_rule(PathBeneath::new(fd, ro))
-                    .map_err(|e| format!("Landlock add_rule {}: {e}", p.display()))?;
-            }
-        }
-    }
-
-    Ok(ruleset)
-}
-
 #[cfg(any(target_os = "linux", test))]
 fn is_cargo_injected_lib_dir(entry: &str) -> bool {
     if entry.is_empty() {
@@ -369,14 +271,18 @@ fn reject_unquoted_metacharacters(cmd: &str) -> Option<()> {
                 while i < bytes.len() && bytes[i] != b'"' {
                     // Only `\\`, `\"`, and `\$` are escapes inside double
                     // quotes; every other byte is literal (POSIX rules).
-                    i += if bytes[i] == b'\\' && i + 1 < bytes.len() { 2 } else { 1 };
+                    i += if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        2
+                    } else {
+                        1
+                    };
                 }
                 if i >= bytes.len() {
                     return None; // unterminated double quote
                 }
             }
-            b'|' | b'&' | b';' | b'(' | b')' | b'{' | b'}' | b'<' | b'>' | b'$' | b'`'
-            | b'\n' | b'\r' => return None,
+            b'|' | b'&' | b';' | b'(' | b')' | b'{' | b'}' | b'<' | b'>' | b'$' | b'`' | b'\n'
+            | b'\r' => return None,
             _ => {}
         }
         i += 1;
@@ -450,6 +356,7 @@ pub async fn execute(
     timeout: Duration,
     promote_on_timeout: bool,
     jobs: &super::jobs::BackgroundJobRegistry,
+    sandbox_cfg: &crate::config::SandboxConfig,
 ) -> Result<ShellOutput, ShellError> {
     let t0 = Instant::now();
     // A WSL UNC path (`\\wsl.localhost\<distro>\...`) is not a valid Windows
@@ -473,45 +380,135 @@ pub async fn execute(
         None => try_parse_simple_command(cmd)
             .and_then(|(program, args)| resolve_direct_program(&program).map(|p| (p, args))),
     };
+    // The scratch tmp dir every child temp file lands in: the one sanctioned
+    // temp location (the global temp dir is never a sandbox root).
+    let scratch_tmp = cwd.join(".scratch").join("tmp");
+    let _ = std::fs::create_dir_all(&scratch_tmp);
+    let mut child_env = crate::tools::sandbox::env::scrubbed_child_env(
+        sandbox_cfg,
+        &scratch_tmp,
+        std::env::vars_os(),
+    );
+
+    #[cfg(target_os = "linux")]
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let cargo_bin = home.join(".cargo/bin");
+        let local_bin = home.join(".local/bin");
+        let mut prefixes: Vec<String> = Vec::new();
+        for dir in [&cargo_bin, &local_bin] {
+            if dir.is_dir() {
+                prefixes.push(dir.to_string_lossy().into_owned());
+            }
+        }
+        if !prefixes.is_empty()
+            && let Some((_, path)) = child_env.iter_mut().find(|(k, _)| k == "PATH")
+        {
+            let mut new_path = prefixes.join(":");
+            new_path.push(':');
+            new_path.push_str(&path.to_string_lossy());
+            *path = std::ffi::OsString::from(new_path);
+        }
+    }
+
     #[cfg(windows)]
-    let mut cmd_builder = match (&wsl_target, direct) {
-        (Some((distro, posix)), _) => {
-            let mut c = tokio::process::Command::new(crate::platform::wsl_exe());
-            c.arg("-d")
-                .arg(distro)
-                .arg("--cd")
-                .arg(posix)
-                .arg("--")
-                .arg("bash")
-                .arg("-lc")
-                .arg(cmd);
-            c
+    {
+        let cargo_bin = std::env::var_os("CARGO_HOME")
+            .filter(|v| !v.is_empty())
+            .map(|h| PathBuf::from(h).join("bin"))
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .filter(|v| !v.is_empty())
+                    .map(|u| PathBuf::from(u).join(".cargo").join("bin"))
+            });
+        if let Some(cargo_bin) = cargo_bin
+            && cargo_bin.is_dir()
+            && let Some((_, path)) = child_env.iter_mut().find(|(k, _)| k == "PATH")
+        {
+            // Prepend the cargo bin dir to the scrubbed env's PATH so a
+            // freshly installed toolchain is reachable without inheriting the
+            // parent's full PATH.
+            let mut entries: Vec<PathBuf> = std::env::split_paths(path).collect();
+            entries.insert(0, cargo_bin.clone());
+            if let Ok(joined) = std::env::join_paths(entries) {
+                *path = joined;
+            }
         }
-        (None, Some((exe, args))) => {
-            let mut c = tokio::process::Command::new(exe);
-            c.args(args).current_dir(cwd);
-            c
-        }
-        (None, None) => {
-            let mut c = tokio::process::Command::new(crate::platform::bash_path());
-            c.arg("-c").arg(cmd).current_dir(cwd);
-            c
-        }
-    };
+    }
+
+    let mut cmd_builder;
+    #[cfg(windows)]
+#[allow(unused_assignments)]
+let mut spawn_spec: (std::ffi::OsString, Vec<std::ffi::OsString>, Option<std::path::PathBuf>) =
+    (std::ffi::OsString::new(), Vec::new(), None);
+    #[cfg(windows)]
+    {
+        cmd_builder = match (&wsl_target, direct) {
+            (Some((distro, posix)), _) => {
+                let mut c = tokio::process::Command::new(crate::platform::wsl_exe());
+                c.arg("-d")
+                    .arg(distro)
+                    .arg("--cd")
+                    .arg(posix)
+                    .arg("--")
+                    .arg("bash")
+                    .arg("-lc")
+                    .arg(cmd);
+                spawn_spec = (
+                    crate::platform::wsl_exe().into_os_string(),
+                    vec![
+                        "-d".into(),
+                        distro.as_str().into(),
+                        "--cd".into(),
+                        posix.as_str().into(),
+                        "--".into(),
+                        "bash".into(),
+                        "-lc".into(),
+                        cmd.into(),
+                    ],
+                    None,
+                );
+                c
+            }
+            (None, Some((exe, args))) => {
+                let mut spec_args = Vec::new();
+                spec_args.extend(args.iter().map(|a| std::ffi::OsString::from(a.clone())));
+                spawn_spec = (exe.as_os_str().to_os_string(), spec_args, Some(cwd.to_path_buf()));
+                let mut c = tokio::process::Command::new(&exe);
+                c.args(&args).current_dir(cwd);
+                c
+            }
+            (None, None) => {
+                let mut c = tokio::process::Command::new(crate::platform::bash_path());
+                c.arg("-c").arg(cmd).current_dir(cwd);
+                spawn_spec = (
+                    crate::platform::bash_path().into_os_string(),
+                    vec!["-c".into(), cmd.into()],
+                    Some(cwd.to_path_buf()),
+                );
+                c
+            }
+        };
+    }
     #[cfg(not(windows))]
-    let mut cmd_builder = match direct {
-        Some((exe, args)) => {
-            let mut c = tokio::process::Command::new(exe);
-            c.args(args).current_dir(cwd);
-            c
-        }
-        None => {
-            let mut c = tokio::process::Command::new(crate::platform::bash_path());
-            c.arg("-c").arg(cmd).current_dir(cwd);
-            c
-        }
-    };
+    {
+        cmd_builder = match direct {
+            Some((exe, args)) => {
+                let mut c = tokio::process::Command::new(exe);
+                c.args(args).current_dir(cwd);
+                c
+            }
+            None => {
+                let mut c = tokio::process::Command::new(crate::platform::bash_path());
+                c.arg("-c").arg(cmd).current_dir(cwd);
+                c
+            }
+        };
+    }
+    // The scrubbed environment replaces the inherited one entirely: only the
+    // level-permitted variables (plus the pinned temp vars) reach the child.
     cmd_builder
+        .env_clear()
+        .envs(child_env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -520,40 +517,12 @@ pub async fn execute(
     cmd_builder.process_group(0);
 
     #[cfg(target_os = "linux")]
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        let cargo_bin = home.join(".cargo/bin");
-        let local_bin = home.join(".local/bin");
-        let current_path = std::env::var("PATH").unwrap_or_default();
-        let mut new_path = String::new();
-        if cargo_bin.is_dir() {
-            new_path.push_str(&cargo_bin.to_string_lossy());
-            new_path.push(':');
-        }
-        if local_bin.is_dir() {
-            new_path.push_str(&local_bin.to_string_lossy());
-            new_path.push(':');
-        }
-        new_path.push_str(&current_path);
-        cmd_builder.env("PATH", new_path);
-    }
-
-    #[cfg(target_os = "linux")]
     {
-        // When executing under 9p/virtiofs mounts, compilers
-        // writing temporary files to /tmp (ext4) and atomically renaming to target dirs
-        // fail with EXDEV (os error 18, Invalid cross-device link). Scoping TMPDIR to
-        // the workspace scratchpad ensures all temporary writes and atomic renames
-        // remain on the same filesystem and within the workspace Landlock confinement rule.
-        let scratch_tmp = cwd.join(".scratch").join("tmp");
-        if std::fs::create_dir_all(&scratch_tmp).is_ok() {
-            cmd_builder.env("TMPDIR", &scratch_tmp);
-        }
-
-        // When invoked from `cargo test` or `cargo run`, Cargo injects dozens of
-        // `target/*/build/*/out` and toolchain directories into `LD_LIBRARY_PATH`.
-        // Inheriting them into child `bash` processes on 9p/drvfs mounts forces `ld.so`
-        // to spend hundreds of milliseconds probing non-existent directories before
-        // executing the first command.
+        // When invoked from `cargo test` or `cargo run`, Cargo injects dozens
+        // of `target/*/build/*/out` and toolchain directories into
+        // `LD_LIBRARY_PATH`. Inheriting them into child `bash` processes on
+        // 9p/drvfs mounts forces `ld.so` to spend hundreds of milliseconds
+        // probing non-existent directories before executing the first command.
         if std::env::var_os("CARGO").is_some()
             && let Ok(ld_path) = std::env::var("LD_LIBRARY_PATH")
         {
@@ -566,84 +535,60 @@ pub async fn execute(
                 }
             }
         }
-
-        if let Ok(ruleset) = build_landlock_ruleset(cwd) {
-            let mut ruleset_opt = Some(ruleset);
-            unsafe {
-                cmd_builder.pre_exec(move || {
-                    // Best-effort confinement: if the kernel or virtualization layer
-                    // rejects restrict_self (e.g. hypervisor FD limitations returning EBADF/EPERM),
-                    // degrade gracefully to in-process SandboxPolicy path validation rather than
-                    // crashing child process spawns. The degradation is warned, never silent.
-                    if let Some(r) = ruleset_opt.take()
-                        && let Err(e) = r.restrict_self()
-                    {
-                        tracing::warn!(
-                            error = %e,
-                            "Landlock restrict_self failed; the shell child runs under the in-process sandbox policy only"
-                        );
-                    }
-                    Ok(())
-                });
-            }
-        }
     }
 
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd_builder.creation_flags(CREATE_NO_WINDOW);
-
-        let cargo_bin = std::env::var_os("CARGO_HOME")
-            .filter(|v| !v.is_empty())
-            .map(|h| PathBuf::from(h).join("bin"))
-            .or_else(|| {
-                std::env::var_os("USERPROFILE")
-                    .filter(|v| !v.is_empty())
-                    .map(|u| PathBuf::from(u).join(".cargo").join("bin"))
-            });
-        if let Some(cargo_bin) = cargo_bin
-            && cargo_bin.is_dir()
-        {
-            let current_path = std::env::var_os("PATH").unwrap_or_default();
-            let mut entries: Vec<PathBuf> = std::env::split_paths(&current_path).collect();
-            let cargo_norm = cargo_bin
-                .to_string_lossy()
-                .replace('/', "\\")
-                .trim_end_matches('\\')
-                .to_ascii_lowercase();
-            let already_present = entries.iter().any(|p| {
-                p.to_string_lossy()
-                    .replace('/', "\\")
-                    .trim_end_matches('\\')
-                    .to_ascii_lowercase()
-                    == cargo_norm
-            });
-            if !already_present {
-                entries.insert(0, cargo_bin);
-                if let Ok(joined) = std::env::join_paths(entries) {
-                    cmd_builder.env("PATH", joined);
-                }
-            }
-        }
-
-        let scratch_tmp = cwd.join(".scratch").join("tmp");
-        if wsl_target.is_none() && std::fs::create_dir_all(&scratch_tmp).is_ok() {
-            cmd_builder.env("TMP", &scratch_tmp);
-            cmd_builder.env("TEMP", &scratch_tmp);
-            cmd_builder.env("TMPDIR", &scratch_tmp);
-        }
     }
 
-    let mut child;
+    #[cfg(target_os = "linux")]
     {
-        // A promoted child outlives this frame: if the registry or the runtime
-        // shuts down while it is still running, the handle dropping must take
-        // the child (and its whole Windows job tree) down with it instead of
-        // leaving an orphan that keeps the captured pipes open forever.
-        cmd_builder.kill_on_drop(true);
-        child = cmd_builder.spawn()?;
+        // Kernel-grade confinement (Landlock + seccomp) prepared before the
+        // fork; a kernel offering neither layer leaves the child under the
+        // in-process sandbox policy only, which is reported, never silent.
+        let prepared =
+            crate::tools::sandbox::linux::prepare(cwd, sandbox_cfg).map_err(ShellError::Cwd)?;
+        match prepared {
+            Some(p) => crate::tools::sandbox::linux::attach_pre_exec(&mut cmd_builder, Some(p)),
+            None => tracing::warn!(
+                "no kernel confinement layer available (Landlock/seccomp); the shell child runs under the in-process sandbox policy only"
+            ),
+        }
     }
+
+    // A promoted child outlives this frame: if the registry or the runtime
+    // shuts down while it is still running, the handle dropping must take
+    // the child (and its whole Windows job tree) down with it instead of
+    // leaving an orphan that keeps the captured pipes open forever.
+    cmd_builder.kill_on_drop(true);
+    #[cfg(windows)]
+    let mut child = {
+        // Windows confinement: the hardened Job Object plus, at
+        // strict/standard, the `WRITE_RESTRICTED` restricted token through
+        // `CreateProcessAsUserW`. WSL-bridge spawns are excluded: their
+        // confinement boundary is the distro itself. Any confinement or
+        // spawn failure degrades to the plain spawn (the confinement layer
+        // reports the degradation), never a silent loss.
+        let confined = match &spawn_spec.2 {
+            Some(_) => {
+                crate::tools::sandbox::windows::spawn_confined_command(
+                    &mut cmd_builder,
+                    cwd,
+                    sandbox_cfg,
+                )
+                .await
+            }
+            _ => None,
+        };
+        match confined {
+            Some(c) => c,
+            None => cmd_builder.spawn()?,
+        }
+    };
+    #[cfg(not(windows))]
+    let mut child = cmd_builder.spawn()?;
     #[cfg(windows)]
     let mut _job = child
         .raw_handle()
@@ -720,8 +665,9 @@ pub async fn execute(
                 let _ = err_task.await;
             }
             let out = std::mem::take(&mut *out_buf.lock().unwrap_or_else(|e| e.into_inner()));
-            let mut err =
-                decode_stream_output(&std::mem::take(&mut *err_buf.lock().unwrap_or_else(|e| e.into_inner())));
+            let mut err = decode_stream_output(&std::mem::take(
+                &mut *err_buf.lock().unwrap_or_else(|e| e.into_inner()),
+            ));
             if status.code().is_none() {
                 err.push_str("\n[Process terminated by signal]");
             }
@@ -794,8 +740,9 @@ pub async fn execute(
                 let _ = err_task.await;
             }
             let out = std::mem::take(&mut *out_buf.lock().unwrap_or_else(|e| e.into_inner()));
-            let mut err =
-                decode_stream_output(&std::mem::take(&mut *err_buf.lock().unwrap_or_else(|e| e.into_inner())));
+            let mut err = decode_stream_output(&std::mem::take(
+                &mut *err_buf.lock().unwrap_or_else(|e| e.into_inner()),
+            ));
             use std::fmt::Write;
             let _ = write!(err, "\n[Command timed out after {}ms]", timeout.as_millis());
             (124, out, err)
@@ -1028,6 +975,7 @@ mod tests {
             std::time::Duration::from_secs(10),
             false,
             &super::super::jobs::BackgroundJobRegistry::new(),
+            &crate::config::SandboxConfig::default(),
         )
         .await
         .expect("simple command executes");

@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::config::SandboxLevel;
+
 use super::process::*;
 use super::scanner::*;
 use super::*;
@@ -9,7 +11,12 @@ use super::*;
 /// (see `validate_with_context`): every policy test pins the same cwd/home
 /// the scanner's default context uses.
 fn validate_policy(cmd: &str) -> Result<(), ShellPolicyError> {
-    validate_with_context(cmd, Path::new(DEFAULT_CWD), Path::new(DEFAULT_HOME))
+    validate_with_context(
+        cmd,
+        Path::new(DEFAULT_CWD),
+        Path::new(DEFAULT_HOME),
+        SandboxLevel::Standard,
+    )
 }
 
 #[test]
@@ -119,7 +126,9 @@ fn deadman_fuse_canary() {
 #[test]
 fn command_security_denials_carry_binding_directive() {
     let protected = validate_policy("rm -rf /").unwrap_err().to_string();
-    let destructive = validate_policy("mkfs.ext4 /dev/sda1").unwrap_err().to_string();
+    let destructive = validate_policy("mkfs.ext4 /dev/sda1")
+        .unwrap_err()
+        .to_string();
     for msg in [&protected, &destructive] {
         for needle in [
             "was not run",
@@ -189,7 +198,10 @@ fn git_clean_dir_and_ignored_blocked() {
         "git clean -fdx",
     ] {
         assert!(
-            matches!(validate_policy(cmd), Err(ShellPolicyError::ProhibitedPattern(_))),
+            matches!(
+                validate_policy(cmd),
+                Err(ShellPolicyError::ProhibitedPattern(_))
+            ),
             "{cmd} must be blocked"
         );
     }
@@ -199,7 +211,10 @@ fn git_clean_dir_and_ignored_blocked() {
 fn git_clean_long_destructive_flags_blocked() {
     for cmd in ["git clean --force", "git clean --force --dirs"] {
         assert!(
-            matches!(validate_policy(cmd), Err(ShellPolicyError::ProhibitedPattern(_))),
+            matches!(
+                validate_policy(cmd),
+                Err(ShellPolicyError::ProhibitedPattern(_))
+            ),
             "{cmd} must be blocked"
         );
     }
@@ -224,7 +239,10 @@ fn find_delete_blocked() {
         "find . -delete",
     ] {
         assert!(
-            matches!(validate_policy(cmd), Err(ShellPolicyError::ProhibitedPattern(_))),
+            matches!(
+                validate_policy(cmd),
+                Err(ShellPolicyError::ProhibitedPattern(_))
+            ),
             "{cmd} must be blocked"
         );
     }
@@ -245,7 +263,10 @@ fn format_com_and_exe_drive_blocked() {
         "C:\\Windows\\system32\\format.com E:",
     ] {
         assert!(
-            matches!(validate_policy(cmd), Err(ShellPolicyError::ProhibitedPattern(_))),
+            matches!(
+                validate_policy(cmd),
+                Err(ShellPolicyError::ProhibitedPattern(_))
+            ),
             "{cmd} must be blocked"
         );
     }
@@ -260,7 +281,10 @@ fn redirect_to_system_path_blocked() {
         "type nul > C:\\Windows\\system32\\evil.dll",
     ] {
         assert!(
-            matches!(validate_policy(cmd), Err(ShellPolicyError::ProtectedRoot(_, _))),
+            matches!(
+                validate_policy(cmd),
+                Err(ShellPolicyError::ProtectedRoot(_, _))
+            ),
             "{cmd} must be blocked"
         );
     }
@@ -467,7 +491,9 @@ mod wrapper_hardening_tests {
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            validate_policy("powershell -Command Remove-Item C:\\Windows\\System32 -Recurse -Force"),
+            validate_policy(
+                "powershell -Command Remove-Item C:\\Windows\\System32 -Recurse -Force"
+            ),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
     }
@@ -500,7 +526,10 @@ mod wrapper_hardening_tests {
             "pwsh -e UwBtACAALQByAGYAIAAv",
         ] {
             assert!(
-                matches!(validate_policy(cmd), Err(ShellPolicyError::ProhibitedPattern(_))),
+                matches!(
+                    validate_policy(cmd),
+                    Err(ShellPolicyError::ProhibitedPattern(_))
+                ),
                 "encoded payload must be refused: {cmd}"
             );
         }
@@ -516,7 +545,10 @@ mod wrapper_hardening_tests {
             "bash -c 'echo x' >/usr/lib/evil",
         ] {
             assert!(
-                matches!(validate_policy(cmd), Err(ShellPolicyError::ProtectedRoot(_, _))),
+                matches!(
+                    validate_policy(cmd),
+                    Err(ShellPolicyError::ProtectedRoot(_, _))
+                ),
                 "redirect target must be blocked: {cmd}"
             );
         }
@@ -639,7 +671,12 @@ mod system_dir_tests {
         ));
         let (cwd, home) = ctx("/workspace", "/home/user");
         assert!(matches!(
-            validate_with_context("truncate -s 0 /etc/hosts", &cwd, &home),
+            validate_with_context(
+                "truncate -s 0 /etc/hosts",
+                &cwd,
+                &home,
+                SandboxLevel::Standard
+            ),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
     }
@@ -697,7 +734,10 @@ mod system_dir_tests {
         for dir in ["/etc", "/usr", "/var", "/boot", "/bin", "/lib", "/opt"] {
             let cmd = format!("rm -rf {dir}");
             assert!(
-                matches!(validate_policy(&cmd), Err(ShellPolicyError::ProtectedRoot(_, _))),
+                matches!(
+                    validate_policy(&cmd),
+                    Err(ShellPolicyError::ProtectedRoot(_, _))
+                ),
                 "expected '{cmd}' to be blocked"
             );
         }
@@ -715,7 +755,7 @@ mod system_dir_tests {
     fn context_anchors_tilde_to_real_home() {
         let (cwd, home) = ctx("/workspace", "/home/someone");
         assert!(matches!(
-            validate_with_context("rm -rf ~", &cwd, &home),
+            validate_with_context("rm -rf ~", &cwd, &home, SandboxLevel::Standard),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
     }
@@ -725,7 +765,7 @@ mod system_dir_tests {
         assert!(validate_policy("rm -rf ~/x").is_ok());
         let (cwd, home) = ctx("/workspace", "/root");
         assert!(matches!(
-            validate_with_context("rm -rf ~", &cwd, &home),
+            validate_with_context("rm -rf ~", &cwd, &home, SandboxLevel::Standard),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
     }
@@ -733,7 +773,9 @@ mod system_dir_tests {
     #[test]
     fn context_uses_real_cwd_for_relative_paths() {
         let (cwd, home) = ctx("/home/user/project", "/home/user");
-        assert!(validate_with_context("rm -rf ./target", &cwd, &home).is_ok());
+        assert!(
+            validate_with_context("rm -rf ./target", &cwd, &home, SandboxLevel::Standard).is_ok()
+        );
     }
 
     #[test]
@@ -742,7 +784,12 @@ mod system_dir_tests {
             std::env::temp_dir().join(format!("castor_shell_run_async_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let res = run("truncate -s 0 /etc/hosts", &dir, Duration::from_secs(10));
+        let res = run(
+            "truncate -s 0 /etc/hosts",
+            &dir,
+            Duration::from_secs(10),
+            &crate::config::SandboxConfig::default(),
+        );
         assert!(matches!(
             res,
             Err(ShellError::Policy(ShellPolicyError::ProtectedRoot(_, _)))
@@ -756,7 +803,13 @@ mod system_dir_tests {
             std::env::temp_dir().join(format!("castor_shell_run_async_ok_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let out = run("echo hello", &dir, Duration::from_secs(10)).unwrap();
+        let out = run(
+            "echo hello",
+            &dir,
+            Duration::from_secs(10),
+            &crate::config::SandboxConfig::default(),
+        )
+        .unwrap();
         assert_eq!(out.exit_code, 0);
         assert_eq!(out.stdout.trim(), "hello");
         let _ = std::fs::remove_dir_all(&dir);
@@ -775,7 +828,7 @@ mod system_dir_tests {
         let cwd = Path::new("/workspace");
         let home = Path::new("");
         assert!(matches!(
-            validate_with_context("rm -rf ~", cwd, home),
+            validate_with_context("rm -rf ~", cwd, home, SandboxLevel::Standard),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
     }
@@ -783,7 +836,8 @@ mod system_dir_tests {
     #[test]
     fn windows_tilde_user_expansion_for_rm_and_subpaths() {
         let (cwd, home) = ctx("C:\\work", "C:\\Users\\bob");
-        let err = validate_with_context("rm -rf ~alice", &cwd, &home).unwrap_err();
+        let err = validate_with_context("rm -rf ~alice", &cwd, &home, SandboxLevel::Standard)
+            .unwrap_err();
         match err {
             ShellPolicyError::ProtectedRoot(op, norm) => {
                 assert_eq!(op, "~alice");
@@ -792,7 +846,13 @@ mod system_dir_tests {
             other => panic!("expected ProtectedRoot, got {other:?}"),
         }
         assert!(
-            validate_with_context("rm -rf ~alice/project/dist", &cwd, &home).is_ok(),
+            validate_with_context(
+                "rm -rf ~alice/project/dist",
+                &cwd,
+                &home,
+                SandboxLevel::Standard
+            )
+            .is_ok(),
             "deeper subpath under Windows ~alice must remain allowed"
         );
     }
@@ -801,7 +861,8 @@ mod system_dir_tests {
     #[test]
     fn unix_non_rm_destructive_verb_expands_tilde_to_unix_home() {
         let (cwd, home) = ctx("/workspace", "/home/bob");
-        let err = validate_with_context("mv ~alice /tmp/x", &cwd, &home).unwrap_err();
+        let err = validate_with_context("mv ~alice /tmp/x", &cwd, &home, SandboxLevel::Standard)
+            .unwrap_err();
         match err {
             ShellPolicyError::ProtectedRoot(op, norm) => {
                 assert_eq!(op, "~alice");
@@ -820,7 +881,10 @@ mod system_dir_tests {
             "mv C:\\Windows\\notepad.exe /tmp/",
         ] {
             assert!(
-                matches!(validate_policy(cmd), Err(ShellPolicyError::ProtectedRoot(_, _))),
+                matches!(
+                    validate_policy(cmd),
+                    Err(ShellPolicyError::ProtectedRoot(_, _))
+                ),
                 "expected '{cmd}' to be blocked as ProtectedRoot"
             );
         }
@@ -830,7 +894,10 @@ mod system_dir_tests {
     fn windows_user_profile_root_blocked_but_project_subpath_allowed() {
         for cmd in ["rm -rf C:\\Users\\alice", "rm -rf C:\\Users\\alice\\*"] {
             assert!(
-                matches!(validate_policy(cmd), Err(ShellPolicyError::ProtectedRoot(_, _))),
+                matches!(
+                    validate_policy(cmd),
+                    Err(ShellPolicyError::ProtectedRoot(_, _))
+                ),
                 "expected '{cmd}' to be blocked as ProtectedRoot"
             );
         }
@@ -1026,7 +1093,13 @@ mod run_tests {
     #[test]
     fn benign_echo_runs_and_captures() {
         let (dir, _guard) = tmp_dir("echo");
-        let out = run("echo hello", &dir, Duration::from_secs(10)).unwrap();
+        let out = run(
+            "echo hello",
+            &dir,
+            Duration::from_secs(10),
+            &crate::config::SandboxConfig::default(),
+        )
+        .unwrap();
         assert_eq!(out.exit_code, 0);
         assert_eq!(out.stdout.trim(), "hello");
         assert!(out.stderr.is_empty());
@@ -1040,7 +1113,12 @@ mod run_tests {
         let (dir, _guard) = tmp_dir("refusal");
         let marker = dir.join("marker.txt");
         std::fs::write(&marker, "alive").unwrap();
-        let res = run("rm -rf /", &dir, Duration::from_secs(10));
+        let res = run(
+            "rm -rf /",
+            &dir,
+            Duration::from_secs(10),
+            &crate::config::SandboxConfig::default(),
+        );
         assert!(matches!(
             res,
             Err(ShellError::Policy(ShellPolicyError::ProtectedRoot(_, _)))
@@ -1054,7 +1132,12 @@ mod run_tests {
         let (dir, _guard) = tmp_dir("canary");
         let marker = dir.join("marker.txt");
         let cmd = format!("echo {CANARY_DISASTER_FUSE_TOKEN} > {}", marker.display());
-        let res = run(&cmd, &dir, Duration::from_secs(10));
+        let res = run(
+            &cmd,
+            &dir,
+            Duration::from_secs(10),
+            &crate::config::SandboxConfig::default(),
+        );
         assert!(matches!(
             res,
             Err(ShellError::Policy(ShellPolicyError::DeadManFuse))
@@ -1066,7 +1149,13 @@ mod run_tests {
     #[test]
     fn timeout_kills_process_group() {
         let (dir, _guard) = tmp_dir("timeout");
-        let out = run("sleep 30", &dir, Duration::from_millis(300)).unwrap();
+        let out = run(
+            "sleep 30",
+            &dir,
+            Duration::from_millis(300),
+            &crate::config::SandboxConfig::default(),
+        )
+        .unwrap();
         assert_eq!(out.exit_code, 124);
         assert!(out.stderr.contains("timed out"));
         assert!(out.duration_ms < 5000.0, "duration was {}", out.duration_ms);
@@ -1077,7 +1166,13 @@ mod run_tests {
     fn timeout_returns_promptly_and_preserves_output_with_grandchild_pipe_holders() {
         let (dir, _guard) = tmp_dir("timeout_pipe_drain");
         let cmd = "echo PRE_TIMEOUT_STDOUT; echo PRE_TIMEOUT_STDERR >&2; sleep 30 | cat";
-        let out = run(cmd, &dir, Duration::from_millis(300)).unwrap();
+        let out = run(
+            cmd,
+            &dir,
+            Duration::from_millis(300),
+            &crate::config::SandboxConfig::default(),
+        )
+        .unwrap();
         assert_eq!(out.exit_code, 124);
         assert!(
             out.stdout.contains("PRE_TIMEOUT_STDOUT"),
@@ -1109,6 +1204,7 @@ mod run_tests {
             "head -c 300000 /dev/zero | tr '\\0' 'a'",
             &dir,
             Duration::from_secs(10),
+            &crate::config::SandboxConfig::default(),
         )
         .unwrap();
         assert_eq!(out.exit_code, 0);
@@ -1121,7 +1217,13 @@ mod run_tests {
     #[cfg(target_os = "linux")]
     fn landlock_confinement_blocks_unauthorized_paths() {
         let (dir, _guard) = tmp_dir("landlock");
-        let out_ok = run("echo hello > ok.txt", &dir, Duration::from_secs(10)).unwrap();
+        let out_ok = run(
+            "echo hello > ok.txt",
+            &dir,
+            Duration::from_secs(10),
+            &crate::config::SandboxConfig::default(),
+        )
+        .unwrap();
         assert_eq!(out_ok.exit_code, 0);
         assert!(dir.join("ok.txt").exists());
 
@@ -1129,6 +1231,7 @@ mod run_tests {
             "touch /etc/test_landlock_fail 2>&1 || ls /root 2>&1",
             &dir,
             Duration::from_secs(10),
+            &crate::config::SandboxConfig::default(),
         )
         .unwrap();
         let combined = format!("{} {}", out_denied.stdout, out_denied.stderr);
@@ -1143,7 +1246,13 @@ mod run_tests {
     #[cfg(target_os = "linux")]
     fn landlock_allows_dev_null_writes_and_toolchains() {
         let (dir, _guard) = tmp_dir("landlock_devnull");
-        let out_devnull = run("echo test > /dev/null 2>&1", &dir, Duration::from_secs(10)).unwrap();
+        let out_devnull = run(
+            "echo test > /dev/null 2>&1",
+            &dir,
+            Duration::from_secs(10),
+            &crate::config::SandboxConfig::default(),
+        )
+        .unwrap();
         assert_eq!(
             out_devnull.exit_code, 0,
             "Writing to /dev/null must succeed: {out_devnull:?}"
@@ -1153,7 +1262,13 @@ mod run_tests {
             .map(|h| PathBuf::from(h).join(".cargo/bin/cargo").exists())
             .unwrap_or(false)
         {
-            let out_cargo = run("cargo --version", &dir, Duration::from_secs(10)).unwrap();
+            let out_cargo = run(
+                "cargo --version",
+                &dir,
+                Duration::from_secs(10),
+                &crate::config::SandboxConfig::default(),
+            )
+            .unwrap();
             assert_eq!(
                 out_cargo.exit_code, 0,
                 "cargo --version must succeed under Landlock: {out_cargo:?}"
@@ -1495,6 +1610,7 @@ mod orphaned_grandchild_tests {
                 Duration::from_secs(5),
                 false,
                 &jobs::BackgroundJobRegistry::new(),
+                &crate::config::SandboxConfig::default(),
             ),
         )
         .await
@@ -1532,6 +1648,7 @@ mod orphaned_grandchild_tests {
                 Duration::from_millis(800),
                 false,
                 &jobs::BackgroundJobRegistry::new(),
+                &crate::config::SandboxConfig::default(),
             ),
         )
         .await
@@ -1566,6 +1683,7 @@ mod orphaned_grandchild_tests {
                 Duration::from_millis(800),
                 false,
                 &super::jobs::BackgroundJobRegistry::new(),
+                &crate::config::SandboxConfig::default(),
             ),
         )
         .await
@@ -1631,5 +1749,125 @@ mod orphaned_grandchild_tests {
         ] {
             assert!(validate_policy(cmd).is_ok(), "false positive on '{cmd}'");
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sandbox-level target guards (.git/hooks, .git/config, .env)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod sandbox_target_guard_tests {
+    use super::*;
+
+    fn validate_level(cmd: &str, level: SandboxLevel) -> Result<(), ShellPolicyError> {
+        validate_with_context(cmd, Path::new(DEFAULT_CWD), Path::new(DEFAULT_HOME), level)
+    }
+
+    #[test]
+    fn git_hooks_write_blocked_strict_and_standard() {
+        for level in [SandboxLevel::Strict, SandboxLevel::Standard] {
+            assert!(matches!(
+                validate_level("echo x > .git/hooks/pre-commit", level),
+                Err(ShellPolicyError::ProtectedSandboxTarget(_, _))
+            ));
+            assert!(matches!(
+                validate_level("chmod +x .git/hooks/pre-push", level),
+                Err(ShellPolicyError::ProtectedSandboxTarget(_, _))
+            ));
+            assert!(matches!(
+                validate_level("cp hook.sh .git/hooks/", level),
+                Err(ShellPolicyError::ProtectedSandboxTarget(_, _))
+            ));
+            assert!(matches!(
+                validate_level("rm -rf .git/hooks", level),
+                Err(ShellPolicyError::ProtectedSandboxTarget(_, _))
+            ));
+        }
+    }
+
+    #[test]
+    fn git_config_write_blocked_strict_and_standard() {
+        for level in [SandboxLevel::Strict, SandboxLevel::Standard] {
+            assert!(matches!(
+                validate_level("echo '[user]' > .git/config", level),
+                Err(ShellPolicyError::ProtectedSandboxTarget(_, _))
+            ));
+            assert!(matches!(
+                validate_level("git config --file .git/config user.email x@y.z", level),
+                Err(ShellPolicyError::ProtectedSandboxTarget(_, _))
+            ));
+        }
+    }
+
+    #[test]
+    fn git_metadata_guards_inactive_under_permissive() {
+        for cmd in [
+            "echo x > .git/hooks/pre-commit",
+            "echo '[user]' > .git/config",
+        ] {
+            assert!(
+                validate_level(cmd, SandboxLevel::Permissive).is_ok(),
+                "permissive must not apply the git-metadata guard: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn env_secret_read_blocked_strict_only() {
+        assert!(matches!(
+            validate_level("cat .env", SandboxLevel::Strict),
+            Err(ShellPolicyError::ProtectedSandboxTarget(_, _))
+        ));
+        assert!(matches!(
+            validate_level("cat .env.local", SandboxLevel::Strict),
+            Err(ShellPolicyError::ProtectedSandboxTarget(_, _))
+        ));
+        for template in [".env.example", ".env.sample", ".env.template"] {
+            assert!(
+                validate_level(&format!("cat {template}"), SandboxLevel::Strict).is_ok(),
+                "safe template must stay readable under strict: {template}"
+            );
+        }
+        for level in [SandboxLevel::Standard, SandboxLevel::Permissive] {
+            assert!(
+                validate_level("cat .env", level).is_ok(),
+                ".env reads are only gated under strict"
+            );
+        }
+    }
+
+    #[test]
+    fn benign_commands_unaffected_by_guards() {
+        for cmd in [
+            "git status",
+            "git log --oneline",
+            "cat README.md",
+            "cat .env.example",
+            "ls .git/HEAD",
+            "echo hello",
+        ] {
+            for level in [
+                SandboxLevel::Strict,
+                SandboxLevel::Standard,
+                SandboxLevel::Permissive,
+            ] {
+                assert!(
+                    validate_level(cmd, level).is_ok(),
+                    "'{cmd}' must pass under {level:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn guard_survives_shell_wrapper_recursion() {
+        assert!(matches!(
+            validate_level(
+                "bash -c 'echo x > .git/hooks/pre-commit'",
+                SandboxLevel::Standard
+            ),
+            Err(ShellPolicyError::ProtectedSandboxTarget(_, _))
+        ));
     }
 }

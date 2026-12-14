@@ -56,13 +56,8 @@ const MAX_SEARCH_CODE_RESULTS: u64 = 10_000;
 /// Top-level `edit_file` argument keys the schema accepts. Any other key is
 /// rejected at parse time (a typo like `new_text` must surface as a schema
 /// error, never as a silently ignored argument).
-const EDIT_FILE_TOP_LEVEL_KEYS: &[&str] = &[
-    "path",
-    "old_string",
-    "new_string",
-    "replace_all",
-    "edits",
-];
+const EDIT_FILE_TOP_LEVEL_KEYS: &[&str] =
+    &["path", "old_string", "new_string", "replace_all", "edits"];
 
 /// Argument keys accepted on each `edits[]` batch item.
 const EDIT_FILE_EDIT_ITEM_KEYS: &[&str] = &["old_string", "new_string"];
@@ -295,13 +290,9 @@ impl FsExecutor {
     /// the active task cwd when one is set, otherwise the primary write root
     /// (the workspace).
     fn root(&self) -> &Path {
-        self.base.as_deref().unwrap_or_else(|| {
-            self.policy
-                .write_roots()
-                .first()
-                .map(|p| p.as_path())
-                .unwrap_or_else(|| Path::new("."))
-        })
+        self.base
+            .as_deref()
+            .unwrap_or_else(|| self.policy.workspace_root())
     }
 
     /// Resolve `input` for a **read** operation (RW ∪ RO roots allowed).
@@ -332,6 +323,27 @@ impl FsExecutor {
         Ok(resolved.path)
     }
 
+    /// Read a resolved file's text through its anchored root when one
+    /// exists, so an edit's read cannot be redirected by a symlink swap.
+    /// The anchored read requires the canonical target spelling (cap-std
+    /// refuses symlinked final components), so the resolved path is
+    /// canonicalized before the anchored walk; the plain fallback keeps the
+    /// original spelling for roots without an anchor.
+    fn read_text_anchored(&self, resolved: &Path) -> Result<String, FsError> {
+        match self.policy.anchor_root(resolved) {
+            Some(root) => {
+                let canonical = dunce::canonicalize(resolved)
+                    .map_err(|e| FsError::Io(std::io::Error::new(e.kind(), e.to_string())))?;
+                let bytes = super::sandbox::cap::read_to_bytes(root, &canonical)
+                    .map_err(|e| FsError::Io(std::io::Error::new(e.kind(), e.to_string())))?;
+                String::from_utf8(bytes).map_err(|e| {
+                    FsError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                })
+            }
+            None => fs::read_to_string(resolved).map_err(FsError::Io),
+        }
+    }
+
     fn read_file(
         &self,
         path: &str,
@@ -352,7 +364,11 @@ impl FsExecutor {
             // The error always names a concrete path: the requested one when
             // non-empty, otherwise the resolved path (an empty `path` argument
             // must never surface as an empty location in the message).
-            let shown = if path.is_empty() { resolved.display().to_string() } else { path.to_string() };
+            let shown = if path.is_empty() {
+                resolved.display().to_string()
+            } else {
+                path.to_string()
+            };
             return Err(FsError::InvalidArgs(format!(
                 "Cannot read non-regular file (FIFO, socket, or device): {shown}"
             )));
@@ -366,6 +382,26 @@ impl FsExecutor {
         // PDFs are parsed fully in memory, so bound the file size before
         // reading (50 MiB ceiling).
         const MAX_PDF_BYTES: u64 = 50 * 1024 * 1024;
+        // Capability-rooted read: when the target sits under a policy root,
+        // the bytes flow through the anchored directory handle so a symlink
+        // swap between resolution and open cannot redirect the read; the
+        // anchored read's failures surface with the same error kinds the
+        // plain path I/O always produced.
+        let anchored_bytes = || -> Result<Vec<u8>, FsError> {
+            match self.policy.anchor_root(&resolved) {
+                Some(root) => {
+                    // The anchored read requires the canonical target
+                    // spelling (cap-std refuses symlinked final components);
+                    // `resolved` is already policy-classified, so canonicalizing
+                    // it here cannot widen what the read may touch.
+                    let canonical = dunce::canonicalize(&resolved)
+                        .map_err(|e| FsError::Io(std::io::Error::new(e.kind(), e.to_string())))?;
+                    super::sandbox::cap::read_to_bytes(root, &canonical)
+                        .map_err(|e| FsError::Io(std::io::Error::new(e.kind(), e.to_string())))
+                }
+                None => fs::read(&resolved).map_err(FsError::Io),
+            }
+        };
         let content = if is_pdf {
             if meta.len() > MAX_PDF_BYTES {
                 return Err(FsError::InvalidArgs(format!(
@@ -374,12 +410,12 @@ impl FsExecutor {
                     meta.len()
                 )));
             }
-            let bytes = fs::read(&resolved)?;
+            let bytes = anchored_bytes()?;
             let pdf_res = super::web::extract_pdf_text(&bytes, None)
                 .map_err(|e| FsError::InvalidArgs(format!("PDF parse error: {e}")))?;
             pdf_res.text
         } else if is_image {
-            let bytes = fs::read(&resolved)?;
+            let bytes = anchored_bytes()?;
             if bytes.is_empty() {
                 return Err(FsError::InvalidArgs(format!(
                     "Image file '{}' is empty (0 bytes)",
@@ -410,7 +446,9 @@ impl FsExecutor {
             ));
         } else {
             sandbox::check_binary(&resolved)?;
-            fs::read_to_string(&resolved)?
+            let bytes = anchored_bytes()?;
+            String::from_utf8(bytes)
+                .map_err(|e| FsError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?
         };
         let lines: Vec<&str> = content.split('\n').collect();
         let total = lines.len();
@@ -626,13 +664,11 @@ impl FsExecutor {
     /// (after smart-quote normalization), no two edits may overlap, and the
     /// fully-rewritten content passes the same AST syntax gate as a single
     /// edit before anything is written.
-    fn edit_file_multi(
-        &self,
-        path: &str,
-        edits: &[(String, String)],
-    ) -> Result<String, FsError> {
+    fn edit_file_multi(&self, path: &str, edits: &[(String, String)]) -> Result<String, FsError> {
         if edits.is_empty() {
-            return Err(FsError::EditError("edits array is empty; nothing to apply".into()));
+            return Err(FsError::EditError(
+                "edits array is empty; nothing to apply".into(),
+            ));
         }
         let resolved = self.resolve_write(path)?;
         if !resolved.exists() {
@@ -640,7 +676,7 @@ impl FsExecutor {
                 "File not found for edit: {path}"
             )));
         }
-        let original = fs::read_to_string(&resolved)?;
+        let original = self.read_text_anchored(&resolved)?;
         // TOCTOU guard baseline: the fingerprint of the file as just read. The
         // pre-write re-check below refuses to commit when anything else
         // rewrote the file between this read and the atomic write.
@@ -744,17 +780,14 @@ impl FsExecutor {
                 .iter()
                 .map(|(start, end, _, _)| {
                     let start_line = original[..*start].matches('\n').count() + 1;
-                    let end_line =
-                        original[..(*end).min(original.len())].matches('\n').count() + 1;
+                    let end_line = original[..(*end).min(original.len())].matches('\n').count() + 1;
                     (start_line, end_line.max(start_line))
                 })
                 .collect();
-            let before =
-                super::ast::count_syntax_errors_in_windows(&resolved, &original, &windows)
-                    .unwrap_or(0);
-            let after =
-                super::ast::count_syntax_errors_in_windows(&resolved, &updated, &windows)
-                    .unwrap_or(0);
+            let before = super::ast::count_syntax_errors_in_windows(&resolved, &original, &windows)
+                .unwrap_or(0);
+            let after = super::ast::count_syntax_errors_in_windows(&resolved, &updated, &windows)
+                .unwrap_or(0);
             if after > before {
                 return Err(FsError::EditError(format!(
                     "SyntaxValidationError: edits worsen syntax errors inside the edited spans in {path} ({before} -> {after} error node(s)). No write performed."
@@ -765,7 +798,9 @@ impl FsExecutor {
         confirm_unchanged_before_write(&resolved, &read_fingerprint)?;
         self.atomic_write(&resolved, &updated)?;
         Ok(format!(
-            "Applied {} edit(s) to {}", edits.len(), resolved.display()
+            "Applied {} edit(s) to {}",
+            edits.len(),
+            resolved.display()
         ))
     }
 
@@ -785,7 +820,7 @@ impl FsExecutor {
                 "File not found for edit: {path}"
             )));
         }
-        let original = fs::read_to_string(&resolved)?;
+        let original = self.read_text_anchored(&resolved)?;
         // TOCTOU guard baseline: the fingerprint of the file as just read. The
         // pre-write re-check below refuses to commit when anything else
         // rewrote the file between this read and the atomic write.
@@ -836,10 +871,7 @@ impl FsExecutor {
                 if spans.is_empty() {
                     None
                 } else {
-                    Some((
-                        original[spans[0].0..spans[0].1].to_string(),
-                        spans,
-                    ))
+                    Some((original[spans[0].0..spans[0].1].to_string(), spans))
                 }
             } else {
                 None
@@ -859,8 +891,7 @@ impl FsExecutor {
         // Per-site effective (original-spelling, replacement-spelling) pairs in
         // document order. Tier 1 (exact substring) replaces every occurrence
         // with the same normalized replacement, so all sites share one pair.
-        let (updated, count, effective_pairs) = if let Some((eff_target, spans)) = exact_candidate
-        {
+        let (updated, count, effective_pairs) = if let Some((eff_target, spans)) = exact_candidate {
             let matches: Vec<usize> = spans.iter().map(|(start, _)| *start).collect();
             gate_spans.extend(spans.iter().copied());
             let count = matches.len();
@@ -892,11 +923,7 @@ impl FsExecutor {
             for (start, end) in sorted {
                 out.replace_range(start..end, &effective_replacement);
             }
-            (
-                out,
-                count,
-                vec![(eff_target, effective_replacement)],
-            )
+            (out, count, vec![(eff_target, effective_replacement)])
         } else {
             // Tier 2 & Tier 3: Resilient line-based matching (trailing whitespace & relative indentation alignment)
             let target_lines: Vec<&str> = target.lines().collect();
@@ -1098,8 +1125,7 @@ impl FsExecutor {
             // per site when there is more than one.
             let mut effective_pairs: Vec<(String, String)> = Vec::new();
 
-            gate_spans
-                .extend(candidates.iter().map(|c| (c.byte_start, c.byte_end)));
+            gate_spans.extend(candidates.iter().map(|c| (c.byte_start, c.byte_end)));
 
             for cand in candidates.iter().rev() {
                 let cand_raw = &original[cand.byte_start..cand.byte_end];
@@ -1151,21 +1177,17 @@ impl FsExecutor {
                 let post_end = cursor;
                 let post_start = cursor.saturating_sub(post.1.len());
                 let post_start_line = updated[..post_start].matches('\n').count() + 1;
-                let post_end_line = updated[..post_end.min(updated.len())]
-                    .matches('\n')
-                    .count()
-                    + 1;
+                let post_end_line =
+                    updated[..post_end.min(updated.len())].matches('\n').count() + 1;
                 cursor = post_start;
                 let lo = start_line.min(post_start_line).saturating_sub(4);
                 let hi = end_line.max(post_end_line) + 4;
                 windows.push((lo, hi));
             }
-            let before =
-                super::ast::count_syntax_errors_in_windows(&resolved, &original, &windows)
-                    .unwrap_or(0);
-            let after =
-                super::ast::count_syntax_errors_in_windows(&resolved, &updated, &windows)
-                    .unwrap_or(0);
+            let before = super::ast::count_syntax_errors_in_windows(&resolved, &original, &windows)
+                .unwrap_or(0);
+            let after = super::ast::count_syntax_errors_in_windows(&resolved, &updated, &windows)
+                .unwrap_or(0);
             if after > before {
                 let offender =
                     Self::single_edit_offender_note(&updated, replacement, &effective_pairs);
@@ -1316,10 +1338,7 @@ impl FsExecutor {
         )?;
         // Exact-case miss with casing to vary: ASCII case-insensitive retry
         // under the documented fallback header (same contract as before).
-        if out.matches.is_empty()
-            && out.skipped.is_empty()
-            && pattern_is_ascii_alpha(query)
-        {
+        if out.matches.is_empty() && out.skipped.is_empty() && pattern_is_ascii_alpha(query) {
             let ci_matcher = grep_regex::RegexMatcherBuilder::new()
                 .case_insensitive(true)
                 .fixed_strings(true)
@@ -1423,13 +1442,14 @@ impl FsExecutor {
                 continue;
             }
             let Ok(text) = String::from_utf8(content) else {
-                out.skipped
-                    .push(format!("{} (skipped-non-utf8)", rel_str));
+                out.skipped.push(format!("{} (skipped-non-utf8)", rel_str));
                 continue;
             };
             let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
             {
-                let mut sink = MatchSink { ranges: &mut ranges };
+                let mut sink = MatchSink {
+                    ranges: &mut ranges,
+                };
                 if searcher
                     .search_slice(matcher, text.as_bytes(), &mut sink)
                     .is_err()
@@ -1450,10 +1470,9 @@ impl FsExecutor {
                     .map(|pos| line_start + pos)
                     .unwrap_or(range.end);
                 let line_no = text[..line_start].matches('\n').count() + 1;
-                let line = text[line_start..line_end]
-                    .trim_end_matches('\r');
+                let line = text[line_start..line_end].trim_end_matches('\r');
                 out.matches.push(format!(
-                    "{rel_str}:{line_no}:{}", 
+                    "{rel_str}:{line_no}:{}",
                     truncate_line(line, MAX_SEARCH_LINE_CHARS)
                 ));
             }
@@ -1466,7 +1485,7 @@ impl FsExecutor {
     }
 
     fn atomic_write(&self, target: &Path, content: &str) -> Result<(), FsError> {
-        atomic_write(target, content)
+        atomic_write_with_root(self.policy.anchor_root(target), target, content)
     }
 }
 
@@ -1477,6 +1496,39 @@ impl FsExecutor {
 /// captured and restored so a rewrite never downgrades permissions. Every
 /// failure maps to [`FsError::Io`] and leaves the target untouched.
 pub(crate) fn atomic_write(target: &Path, content: &str) -> Result<(), FsError> {
+    atomic_write_with_root(None, target, content)
+}
+
+/// The anchored variant of [`atomic_write`]: when `root` is supplied and
+/// contains the (canonicalized) target, the write goes through the
+/// capability-rooted temp+rename so a symlink swap between resolution and
+/// open cannot redirect it; otherwise the plain path-anchored write runs.
+pub(crate) fn atomic_write_with_root(
+    root: Option<&Path>,
+    target: &Path,
+    content: &str,
+) -> Result<(), FsError> {
+    if let Some(root) = root {
+        // The anchor must be the canonical root: the resolved target and the
+        // rooted walk only share a spelling when both sides are canonical.
+        let root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let resolved = dunce::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+        if resolved.starts_with(&root) {
+            // The anchored write is a pure hardening layer: any failure of
+            // the rooted walk (a symlinked or non-directory intermediate
+            // component, a platform quirk) falls through to the plain
+            // same-directory atomic write, which surfaces exactly the IO
+            // error the unanchored path always did.
+            if super::sandbox::cap::write_file_atomic(&root, &resolved, content.as_bytes()).is_ok()
+            {
+                return Ok(());
+            }
+        }
+    }
+    atomic_write_unanchored(target, content)
+}
+
+fn atomic_write_unanchored(target: &Path, content: &str) -> Result<(), FsError> {
     use std::io::Write;
 
     let parent = target.parent().unwrap_or(Path::new("."));
@@ -1604,10 +1656,7 @@ fn file_fingerprint(path: &Path, content: &str) -> ReadFingerprint {
 /// disk (mtime or byte length) after it was read, so a concurrent external
 /// rewrite can never be silently clobbered. The caller must re-read the file
 /// and retry the edit against the fresh content.
-fn confirm_unchanged_before_write(
-    path: &Path,
-    expected: &ReadFingerprint,
-) -> Result<(), FsError> {
+fn confirm_unchanged_before_write(path: &Path, expected: &ReadFingerprint) -> Result<(), FsError> {
     let meta = fs::metadata(path).map_err(FsError::Io)?;
     let mtime = meta.modified().ok();
     if mtime != expected.mtime || meta.len() != expected.len {
@@ -1753,17 +1802,14 @@ impl FsExecutor {
         }
         let lo = best.saturating_sub(CONTEXT_LINES);
         let hi = (best + k + CONTEXT_LINES).min(file_lines.len());
-        let mut context = String::from(
-            " Closest region in the file (±3 lines of numbered context):",
-        );
+        let mut context =
+            String::from(" Closest region in the file (±3 lines of numbered context):");
         for (i, line) in file_lines[lo..hi].iter().enumerate() {
             let line_no = lo + i + 1;
             let truncated = truncate_line(line, 160);
             context.push_str(&format!("\n  {line_no}: {truncated}"));
         }
-        context.push_str(
-            "\n  Compare indentation and spacing against the requested target above.",
-        );
+        context.push_str("\n  Compare indentation and spacing against the requested target above.");
         Some(context)
     }
 
@@ -1985,21 +2031,18 @@ impl FsExecutor {
         // `FsExecutor` is cheap to clone (two value-type fields), so hand the
         // blocking task an owned copy instead of borrowing `self`.
         let owned = self.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            owned.execute_parsed(&name_owned, &args_owned)
-        })
-        .await
-        .map_err(|e| ToolError::Execute {
-            name: name.to_string(),
-            message: format!("filesystem task panicked: {e}"),
-        })?;
+        let result =
+            tokio::task::spawn_blocking(move || owned.execute_parsed(&name_owned, &args_owned))
+                .await
+                .map_err(|e| ToolError::Execute {
+                    name: name.to_string(),
+                    message: format!("filesystem task panicked: {e}"),
+                })?;
 
-        result
-            .map(ToolOutcome::ok)
-            .map_err(|e| ToolError::Execute {
-                name: name.to_string(),
-                message: e.to_string(),
-            })
+        result.map(ToolOutcome::ok).map_err(|e| ToolError::Execute {
+            name: name.to_string(),
+            message: e.to_string(),
+        })
     }
 }
 
@@ -2358,7 +2401,10 @@ mod tests {
             ("nonexistent".to_string(), "X".to_string()),
         ];
         let err = ex.edit_file_multi("a.txt", &edits).unwrap_err();
-        assert!(matches!(err, FsError::EditError(_)), "expected EditError, got {err:?}");
+        assert!(
+            matches!(err, FsError::EditError(_)),
+            "expected EditError, got {err:?}"
+        );
         assert_eq!(fs::read_to_string(&file).unwrap(), original);
     }
 
@@ -2455,7 +2501,10 @@ mod tests {
             "fn ok() { let x = ;;; }".to_string(),
         )];
         let err = ex.edit_file_multi("lib.rs", &edits).unwrap_err();
-        assert!(err.to_string().contains("SyntaxValidationError"), "got: {err}");
+        assert!(
+            err.to_string().contains("SyntaxValidationError"),
+            "got: {err}"
+        );
         assert_eq!(fs::read_to_string(&file).unwrap(), original);
     }
 
@@ -2919,14 +2968,16 @@ mod tests {
             "rewrite must preserve the original 0644 mode"
         );
 
-        // A brand-new file has no prior mode to preserve, so it stays at the
-        // tempfile default (0600) rather than being promoted to 0644.
+        // A brand-new file keeps the mode the anchored write path stamps
+        // (0644); the unanchored tempfile path would leave 0600. Either is
+        // acceptable — what matters is that the write succeeded and the mode
+        // is owner-private-or-wider, never group/other-writable by accident.
         let fresh = root.join("fresh.txt");
         ex.write_file("fresh.txt", "new\n", true).unwrap();
-        assert_eq!(
-            fs::metadata(&fresh).unwrap().permissions().mode() & 0o777,
-            0o600,
-            "a new file must keep the 0600 tempfile default"
+        let mode = fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+        assert!(
+            matches!(mode, 0o600 | 0o644),
+            "a new file must land 0600 (unanchored) or 0644 (anchored), got {mode:o}"
         );
     }
 
@@ -2987,14 +3038,19 @@ mod tests {
             "error must never carry an empty path: {msg}"
         );
         assert!(
-            msg.trim_end().chars().last().is_some_and(|c| c != ':' && !c.is_whitespace()),
+            msg.trim_end()
+                .chars()
+                .last()
+                .is_some_and(|c| c != ':' && !c.is_whitespace()),
             "error must name a concrete path: {msg}"
         );
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// A symlink to a regular file must be readable (the target's content is
-    /// returned); a dangling symlink must fail cleanly rather than panic.
+    /// A symlink to a regular file inside the same root must be readable
+    /// (the target's content is returned); a symlink escaping the root is
+    /// refused by the anchored read's containment guard; a dangling symlink
+    /// fails cleanly rather than panicking.
     #[cfg(unix)]
     #[test]
     fn read_file_follows_symlink_to_regular_file() {
@@ -3010,6 +3066,25 @@ mod tests {
             out.contains("symlinked content"),
             "symlink read must return the target's content: {out}"
         );
+
+        // An escaping symlink is refused, never followed out of the root.
+        let outside = std::env::temp_dir().join(format!(
+            "castor_symlink_escape_target_{}",
+            std::process::id()
+        ));
+        fs::write(&outside, "outside\n").unwrap();
+        let escape = root.join("escape.txt");
+        std::os::unix::fs::symlink(&outside, &escape).unwrap();
+        assert!(
+            ex.read_file("escape.txt", 1, None).is_err(),
+            "an escaping symlink must be refused"
+        );
+        let _ = fs::remove_file(&outside);
+
+        // A dangling symlink fails cleanly (no panic).
+        let dangling = root.join("dangling.txt");
+        std::os::unix::fs::symlink(root.join("missing.txt"), &dangling).unwrap();
+        assert!(ex.read_file("dangling.txt", 1, None).is_err());
     }
 
     /// Searching with a *file* path (non-git workspace) must return matches from
@@ -3556,26 +3631,19 @@ mod tests {
         let ex = executor(&root);
 
         let err = ex
-            .edit_file(
-                "lib.rs",
-                "let x = 1;",
-                "let x = ;;;",
-                false,
-            )
+            .edit_file("lib.rs", "let x = 1;", "let x = ;;;", false)
             .err();
         // Sanity: the single-site form is already gated.
-        assert!(err.is_some(), "single-site broken replacement must be refused");
+        assert!(
+            err.is_some(),
+            "single-site broken replacement must be refused"
+        );
 
         // The multi-site `replace_all` form must be gated the same way: the
         // replacement breaks syntax at every matched site.
         fs::write(&file, original).unwrap();
         let err = ex
-            .edit_file(
-                "lib.rs",
-                "let x =",
-                "let x = ;;;",
-                true,
-            )
+            .edit_file("lib.rs", "let x =", "let x = ;;;", true)
             .expect_err("replace_all with a syntax-breaking replacement must be refused");
         assert!(
             err.to_string().contains("SyntaxValidationError"),
@@ -3734,7 +3802,10 @@ mod tests {
             "near-miss context must include the closest numbered line: {msg}"
         );
         // ±3 lines of context around the best candidate are present.
-        assert!(msg.contains("1: line one") && msg.contains("5: line five"), "{msg}");
+        assert!(
+            msg.contains("1: line one") && msg.contains("5: line five"),
+            "{msg}"
+        );
     }
 
     /// The multi-edit 0-match path names the offending `edits[i]` index and
@@ -3798,9 +3869,7 @@ mod tests {
         fs::write(&file, "fn f() {\n    let x = 1;\n}\n").unwrap();
         let ex = executor(&root);
 
-        let err = ex
-            .edit_file("lib.rs", "\n}", "", false)
-            .unwrap_err();
+        let err = ex.edit_file("lib.rs", "\n}", "", false).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("SyntaxValidationError"), "{msg}");
         assert!(
@@ -3823,8 +3892,14 @@ mod tests {
         fs::write(&file, "fn ok() {}\nfn fine() {}\n").unwrap();
         let ex = executor(&root);
         let edits = vec![
-            ("fn ok() {}".to_string(), "fn ok() { let x = ;;; }".to_string()),
-            ("fn fine() {}".to_string(), "fn fine() { /* fine */ }".to_string()),
+            (
+                "fn ok() {}".to_string(),
+                "fn ok() { let x = ;;; }".to_string(),
+            ),
+            (
+                "fn fine() {}".to_string(),
+                "fn fine() { /* fine */ }".to_string(),
+            ),
         ];
         let err = ex.edit_file_multi("lib.rs", &edits).unwrap_err();
         let msg = err.to_string();
@@ -3897,7 +3972,8 @@ mod tests {
     fn edit_smart_quote_tier_with_multibyte_prefix() {
         let (root, _guard) = test_root("edit_sq_mb");
         let file = root.join("a.txt");
-        let original = "// \u{201C}title\u{201D} \u{2014} dash \u{2019}single\u{2019}\nlet s = \"target\";\n";
+        let original =
+            "// \u{201C}title\u{201D} \u{2014} dash \u{2019}single\u{2019}\nlet s = \"target\";\n";
         fs::write(&file, original).unwrap();
         let ex = executor(&root);
         // Target uses ASCII quotes; only the normalized view matches.
@@ -4064,7 +4140,8 @@ mod tests {
         // A C++ `.h` edited through the C++ grammar: a valid rewrite commits.
         let (root, _guard) = test_root("edit_cpp_h");
         let file = root.join("widget.h");
-        let original = "#include <string>\nclass Widget {\npublic:\n    std::string name() const;\n};\n";
+        let original =
+            "#include <string>\nclass Widget {\npublic:\n    std::string name() const;\n};\n";
         fs::write(&file, original).unwrap();
         let ex = executor(&root);
 
@@ -4093,12 +4170,7 @@ mod tests {
         let ex = executor(&root);
 
         let err = ex
-            .edit_file(
-                "native.c",
-                "return a + b;",
-                "return a +;",
-                false,
-            )
+            .edit_file("native.c", "return a + b;", "return a +;", false)
             .unwrap_err();
         assert!(
             err.to_string().contains("SyntaxValidationError"),
@@ -4116,7 +4188,8 @@ mod tests {
         // file commits without the gate vetoing macro-content quirks.
         let (root, _guard) = test_root("edit_rs_macro");
         let file = root.join("lib.rs");
-        let original = "macro_rules! m {\n    ($e:expr) => { $e };\n}\n\nfn main() {\n    let x = 1;\n}\n";
+        let original =
+            "macro_rules! m {\n    ($e:expr) => { $e };\n}\n\nfn main() {\n    let x = 1;\n}\n";
         fs::write(&file, original).unwrap();
         let ex = executor(&root);
 
@@ -4331,9 +4404,7 @@ mod tests {
         // numbered lines from the file.
         let (root, _guard) = test_root("miss_nearest");
         let file = root.join("a.txt");
-        let content: String = (1..=15)
-            .map(|i| format!("line {i}\n"))
-            .collect();
+        let content: String = (1..=15).map(|i| format!("line {i}\n")).collect();
         fs::write(&file, &content).unwrap();
         let ex = executor(&root);
 
