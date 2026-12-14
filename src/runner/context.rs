@@ -99,11 +99,7 @@ pub(crate) fn prepare_persisted(messages: &[Message]) -> Vec<PersistedMessage> {
 }
 
 /// Write a prepared history to `<state>/sessions/<id>/messages.json`.
-pub(crate) fn write_persisted(
-    state: &StateDir,
-    session_id: &str,
-    sanitized: &[PersistedMessage],
-) {
+pub(crate) fn write_persisted(state: &StateDir, session_id: &str, sanitized: &[PersistedMessage]) {
     let path = session_messages_path(state, session_id);
     if let Some(parent) = path.parent()
         && let Err(e) = fs::create_dir_all(parent)
@@ -509,8 +505,12 @@ pub(crate) fn apply_in_flight_compaction(
         None => raw_user.as_str(),
     };
     let mutated = mutated_file_paths(messages);
-    let compacted_user =
-        checkpoint_user_message(original_user, &mutated, checkpoint_summary, compaction_index);
+    let compacted_user = checkpoint_user_message(
+        original_user,
+        &mutated,
+        checkpoint_summary,
+        compaction_index,
+    );
 
     let system_msg = messages[0].clone();
     *messages = vec![
@@ -556,10 +556,7 @@ pub(crate) fn apply_checkpoint_compaction(
     );
 
     let system_msg = messages[0].clone();
-    let tail: Vec<Message> = messages
-        .get(anchor_idx..)
-        .unwrap_or(&[])
-        .to_vec();
+    let tail: Vec<Message> = messages.get(anchor_idx..).unwrap_or(&[]).to_vec();
     let mut next = vec![
         system_msg,
         Message {

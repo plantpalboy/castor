@@ -313,14 +313,13 @@ impl WebClient {
     }
 
     /// Build the client around a fresh reqwest client whose resolver is the
-    /// SSRF-vetting [`SsrfSafeResolver`]. If the resolver-equipped build
-    /// fails (a pathological TLS/runtime misconfiguration), the client falls
-    /// back to a resolver-less build so provider search still works; the
-    /// SSRF guard's per-hop `check_ssrf` still covers `fetch_docs`.
+    /// SSRF-vetting [`SsrfSafeResolver`]. The TLS backend is the cert-less-safe
+    /// one from [`crate::engine::tls`], so the build cannot fail on hosts with
+    /// an empty system trust store; the SSRF guard's per-hop `check_ssrf`
+    /// still covers `fetch_docs`.
     fn with_resolver(allow_loopback: bool) -> Self {
-        let builder = || {
-            reqwest::Client::builder()
-                .timeout(TIMEOUT)
+        let client = crate::engine::tls::build(|b| {
+            b.timeout(TIMEOUT)
                 .connect_timeout(PROVIDER_CONNECT_TIMEOUT)
                 .user_agent(USER_AGENT)
                 // Redirects are followed manually (bounded, SSRF-checked per
@@ -328,16 +327,8 @@ impl WebClient {
                 // redirect can never carry the client into a blocked address
                 // un-checked.
                 .redirect(reqwest::redirect::Policy::none())
-        };
-        let client = builder()
-            .dns_resolver(SsrfSafeResolver::new(allow_loopback))
-            .build()
-            .unwrap_or_else(|e| {
-                tracing::warn!("SSRF resolver client build failed ({e}); falling back to the default resolver");
-                builder().build().unwrap_or_else(|e| {
-                    panic!("reqwest client construction failed: {e}")
-                })
-            });
+                .dns_resolver(SsrfSafeResolver::new(allow_loopback))
+        });
         Self {
             client,
             searxng_base: DEFAULT_SEARXNG.map(str::to_string),
@@ -394,16 +385,13 @@ impl WebClient {
         // Rebuild the client so the connect-time resolver shares the same
         // escape hatch: without it the SSRF-vetting resolver would still
         // refuse the loopback mock addresses at dial time.
-        self.client = reqwest::Client::builder()
-            .timeout(TIMEOUT)
-            .connect_timeout(PROVIDER_CONNECT_TIMEOUT)
-            .user_agent(USER_AGENT)
-            .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(SsrfSafeResolver::new(true))
-            .build()
-            .unwrap_or_else(|e| {
-                panic!("reqwest client construction failed: {e}")
-            });
+        self.client = crate::engine::tls::build(|b| {
+            b.timeout(TIMEOUT)
+                .connect_timeout(PROVIDER_CONNECT_TIMEOUT)
+                .user_agent(USER_AGENT)
+                .redirect(reqwest::redirect::Policy::none())
+                .dns_resolver(SsrfSafeResolver::new(true))
+        });
         self
     }
 
@@ -548,11 +536,7 @@ impl WebClient {
 
         // 1. SearXNG (only when configured).
         if let Some(base) = self.searxng_base.as_deref() {
-            match tokio::time::timeout(
-                timeout,
-                self.search_searxng(q, base, category, limit),
-            )
-            .await
+            match tokio::time::timeout(timeout, self.search_searxng(q, base, category, limit)).await
             {
                 Ok(Ok(response)) if !response.results.is_empty() => {
                     return Ok(SearchOutcome {
@@ -572,11 +556,7 @@ impl WebClient {
                         response.diagnostics()
                     );
                     if let Some(key) = brave_api_key.filter(|k| !k.is_empty()) {
-                        match tokio::time::timeout(
-                            timeout,
-                            self.search_brave(q, key, limit),
-                        )
-                        .await
+                        match tokio::time::timeout(timeout, self.search_brave(q, key, limit)).await
                         {
                             Ok(Ok(brave_results)) => {
                                 return Ok(SearchOutcome {
@@ -613,11 +593,7 @@ impl WebClient {
                     // fails (e.g. 402 out-of-credit), surface BOTH failures so
                     // the real SearXNG reason is never masked by the fallback's.
                     if let Some(key) = brave_api_key.filter(|k| !k.is_empty()) {
-                        match tokio::time::timeout(
-                            timeout,
-                            self.search_brave(q, key, limit),
-                        )
-                        .await
+                        match tokio::time::timeout(timeout, self.search_brave(q, key, limit)).await
                         {
                             Ok(Ok(brave_results)) => {
                                 return Ok(SearchOutcome {
@@ -649,16 +625,10 @@ impl WebClient {
                     // SearXNG never answered within the configured ceiling:
                     // the provider chain fails fast instead of burning the
                     // full client timeout.
-                    let primary = format!(
-                        "SearXNG at {base} timed out after {}s",
-                        timeout.as_secs()
-                    );
+                    let primary =
+                        format!("SearXNG at {base} timed out after {}s", timeout.as_secs());
                     if let Some(key) = brave_api_key.filter(|k| !k.is_empty()) {
-                        match tokio::time::timeout(
-                            timeout,
-                            self.search_brave(q, key, limit),
-                        )
-                        .await
+                        match tokio::time::timeout(timeout, self.search_brave(q, key, limit)).await
                         {
                             Ok(Ok(brave_results)) => {
                                 return Ok(SearchOutcome {
@@ -696,17 +666,16 @@ impl WebClient {
         if let Some(key) = brave_api_key
             && !key.is_empty()
         {
-            let results = match tokio::time::timeout(timeout, self.search_brave(q, key, limit))
-                .await
-            {
-                Ok(result) => result?,
-                Err(_) => {
-                    return Err(WebError::Brave(format!(
-                        "search timed out after {}s",
-                        timeout.as_secs()
-                    )));
-                }
-            };
+            let results =
+                match tokio::time::timeout(timeout, self.search_brave(q, key, limit)).await {
+                    Ok(result) => result?,
+                    Err(_) => {
+                        return Err(WebError::Brave(format!(
+                            "search timed out after {}s",
+                            timeout.as_secs()
+                        )));
+                    }
+                };
             return Ok(SearchOutcome {
                 query: q.to_string(),
                 provider: "brave".into(),
@@ -1105,7 +1074,7 @@ impl WebClient {
                             url: current_url,
                             status: status.as_u16(),
                             reason: format!("redirect Location is unparseable: {location}"),
-                        })
+                        });
                     }
                 };
                 current_url = next.to_string();
@@ -1215,15 +1184,15 @@ impl WebClient {
         // bounded, so the whole-document truncation path only applies when no
         // explicit page range was requested.
         let full_len = if length == 0 {
-            if truncated {
-                markdown.len()
-            } else {
-                body_len
-            }
+            if truncated { markdown.len() } else { body_len }
         } else {
             length
         };
-        let markdown = if truncated { markdown } else { cap_output(&markdown) };
+        let markdown = if truncated {
+            markdown
+        } else {
+            cap_output(&markdown)
+        };
 
         Ok(FetchResult {
             url: url.to_string(),
@@ -1289,9 +1258,7 @@ fn paginate_document(text: &str, page_range: Option<&str>) -> Result<(String, bo
         Some(range) => range,
         None => {
             return Err(WebError::InvalidPageRange {
-                reason: format!(
-                    "invalid page range '{page_range:?}' for a {n}-page document"
-                ),
+                reason: format!("invalid page range '{page_range:?}' for a {n}-page document"),
             });
         }
     };
@@ -1466,7 +1433,11 @@ async fn read_body_capped(resp: &mut reqwest::Response, url: &str) -> Result<Vec
     // so a large but legitimate body avoids per-chunk reallocation.
     let mut buf: Vec<u8> = Vec::with_capacity(
         resp.content_length()
-            .map(|n| usize::try_from(n).unwrap_or(MAX_FETCH_BYTES).min(MAX_FETCH_BYTES))
+            .map(|n| {
+                usize::try_from(n)
+                    .unwrap_or(MAX_FETCH_BYTES)
+                    .min(MAX_FETCH_BYTES)
+            })
             .unwrap_or(0),
     );
     loop {
@@ -2179,8 +2150,7 @@ pub(crate) mod tests {
     /// search fails fast instead of burning the full provider budget.
     #[tokio::test]
     async fn searxng_loopback_attempts_are_capped() {
-        static HANG_HITS: std::sync::atomic::AtomicUsize =
-            std::sync::atomic::AtomicUsize::new(0);
+        static HANG_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         async fn hang_counting_handler() -> std::convert::Infallible {
             HANG_HITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             std::future::pending::<()>().await;
@@ -2787,7 +2757,13 @@ pub(crate) mod tests {
         }
         html.push_str("</body></html>");
         let html_str = html.clone();
-        let app = Router::new().route("/fetch/guide", get(move || { let html = html_str.clone(); async move { html_body(&html) } }));
+        let app = Router::new().route(
+            "/fetch/guide",
+            get(move || {
+                let html = html_str.clone();
+                async move { html_body(&html) }
+            }),
+        );
         let base = start(app).await;
         let r = c
             .fetch_docs(&format!("{base}/fetch/guide"), None)
@@ -2891,15 +2867,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn page_range_text_response_slices() {
         async fn text_handler() -> axum::response::Response {
-            let body: String = (0..20_000)
-                .map(|i| format!("line {i}\n"))
-                .collect();
-            (
-                StatusCode::OK,
-                [("content-type", "text/plain")],
-                body,
-            )
-                .into_response()
+            let body: String = (0..20_000).map(|i| format!("line {i}\n")).collect();
+            (StatusCode::OK, [("content-type", "text/plain")], body).into_response()
         }
         let app = Router::new().route("/fetch/text", get(text_handler));
         let base = start(app).await;
@@ -3022,9 +2991,9 @@ pub(crate) mod tests {
         }
         // Adjacent public addresses stay allowed.
         let allowed = [
-            "100.128.0.1", // just above CGNAT
-            "192.0.1.1",   // just above the discovery /24
-            "198.20.0.1",  // just above 198.18.0.0/15
+            "100.128.0.1",          // just above CGNAT
+            "192.0.1.1",            // just above the discovery /24
+            "198.20.0.1",           // just above 198.18.0.0/15
             "2001:4860:4860::8888", // not Teredo / documentation
             "2002:0808:0808::",     // 6to4 of 8.8.8.8 (public)
         ];
@@ -3077,7 +3046,10 @@ pub(crate) mod tests {
         let c = WebClient::new()
             .allow_loopback_for_tests()
             .with_fetch_retry_backoff(std::time::Duration::from_millis(1));
-        let r = c.fetch_docs(&format!("{base}/fetch/flaky"), None).await.unwrap();
+        let r = c
+            .fetch_docs(&format!("{base}/fetch/flaky"), None)
+            .await
+            .unwrap();
         assert!(r.markdown.contains("Recovered"), "got: {}", r.markdown);
         assert_eq!(
             FLAKY_FETCH_HITS.load(std::sync::atomic::Ordering::SeqCst),

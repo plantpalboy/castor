@@ -356,10 +356,17 @@ mod tests {
         // passthrough value is observable regardless of the host env.
         let parent_with_pin = vec![
             (OsString::from("PATH"), OsString::from("/usr/bin")),
-            (OsString::from("GIT_CONFIG_GLOBAL"), OsString::from("/host/gitconfig")),
+            (
+                OsString::from("GIT_CONFIG_GLOBAL"),
+                OsString::from("/host/gitconfig"),
+            ),
             (OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("0")),
         ];
-        let env = scrubbed_child_env(&c, Path::new("/ws/.scratch/tmp"), parent_with_pin.into_iter());
+        let env = scrubbed_child_env(
+            &c,
+            Path::new("/ws/.scratch/tmp"),
+            parent_with_pin.into_iter(),
+        );
         let global: Vec<_> = env
             .iter()
             .filter(|(k, _)| k == "GIT_CONFIG_GLOBAL")
@@ -372,9 +379,10 @@ mod tests {
             "/host/gitconfig",
             "passthrough must win over the injected pin"
         );
-        assert!(env
-            .iter()
-            .any(|(k, v)| k == "GIT_CONFIG_NOSYSTEM" && v == "1"));
+        assert!(
+            env.iter()
+                .any(|(k, v)| k == "GIT_CONFIG_NOSYSTEM" && v == "1")
+        );
     }
 
     /// Non-strict levels never inject the git-config pins.

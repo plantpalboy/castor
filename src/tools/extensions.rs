@@ -305,9 +305,8 @@ impl ExtensionBridge {
                 _ => None,
             })
             .sum();
-        let mut text = String::with_capacity(total.saturating_add(
-            result.content.len().saturating_sub(1),
-        ));
+        let mut text =
+            String::with_capacity(total.saturating_add(result.content.len().saturating_sub(1)));
         let mut first = true;
         for b in &result.content {
             if let ContentBlock::Text(t) = b {
@@ -1030,7 +1029,10 @@ for line in sys.stdin:
             "my_server_py"
         );
         // With no non-flag args, the command itself is the source.
-        assert_eq!(derive_server_name("server", &["--verbose".to_string()]), "server");
+        assert_eq!(
+            derive_server_name("server", &["--verbose".to_string()]),
+            "server"
+        );
     }
 
     #[test]
@@ -1136,7 +1138,9 @@ for line in sys.stdin:
     #[tokio::test]
     async fn shutdown_async_on_an_empty_bridge_is_a_noop() {
         // `shutdown_async` with no servers returns without building a runtime.
-        let mut bridge = ExtensionBridge { servers: Vec::new() };
+        let mut bridge = ExtensionBridge {
+            servers: Vec::new(),
+        };
         bridge.shutdown_async();
     }
 
@@ -1145,7 +1149,9 @@ for line in sys.stdin:
         // No Tokio runtime is active on this thread; an empty bridge still
         // short-circuits before any runtime construction.
         assert!(tokio::runtime::Handle::try_current().is_err());
-        let mut bridge = ExtensionBridge { servers: Vec::new() };
+        let mut bridge = ExtensionBridge {
+            servers: Vec::new(),
+        };
         bridge.shutdown_async();
     }
 
@@ -1169,4 +1175,3 @@ for line in sys.stdin:
         );
     }
 }
-

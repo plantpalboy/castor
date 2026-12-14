@@ -343,15 +343,13 @@ impl EventLogger {
         {
             *slot = None;
             self.open_or_reuse(&mut slot)?;
-            slot
-                .as_mut()
+            slot.as_mut()
                 .ok_or_else(|| std::io::Error::other("event ledger unavailable"))?
                 .write_all(line.as_bytes())?;
         }
         // Flush after every event so the ledger is durable even if the
         // process dies before the next append.
-        slot
-            .as_mut()
+        slot.as_mut()
             .ok_or_else(|| std::io::Error::other("event ledger unavailable"))?
             .flush()
     }
@@ -406,9 +404,7 @@ mod tests {
             .saturating_sub(age.as_secs());
         let ts = UNIX_EPOCH + Duration::from_secs(stamp);
         let f = OpenOptions::new().write(true).open(path).unwrap();
-        let times = std::fs::FileTimes::new()
-            .set_accessed(ts)
-            .set_modified(ts);
+        let times = std::fs::FileTimes::new().set_accessed(ts).set_modified(ts);
         f.set_times(times).unwrap();
     }
 
@@ -513,11 +509,16 @@ mod tests {
         compress_session_ledger(&sess, 19).unwrap();
 
         let logger = EventLogger::new(&state, "s1");
-        logger.append(json!({ "type": "dispatch", "turn": 2 })).unwrap();
+        logger
+            .append(json!({ "type": "dispatch", "turn": 2 }))
+            .unwrap();
 
         assert!(!sess.join(EVENTS_ZST_FILE).exists());
         let raw = fs::read_to_string(sess.join(EVENTS_FILE)).unwrap();
-        assert!(raw.starts_with(LEDGER), "archived bytes must survive verbatim");
+        assert!(
+            raw.starts_with(LEDGER),
+            "archived bytes must survive verbatim"
+        );
         assert!(raw.contains("\"turn\":2"));
         assert_eq!(logger.read_all().len(), 4);
 

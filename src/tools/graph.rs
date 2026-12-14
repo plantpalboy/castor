@@ -426,11 +426,7 @@ impl CodePropertyGraph {
     /// Cache-aware build: returns the cached `Arc` when the entry for
     /// `(canon_root, max_files, include_evals, include_tests)` still matches
     /// the live file-set signature; otherwise rebuilds and replaces it.
-    fn build_cached(
-        workspace_root: &Path,
-        max_files: usize,
-        options: CollectOptions,
-    ) -> Arc<Self> {
+    fn build_cached(workspace_root: &Path, max_files: usize, options: CollectOptions) -> Arc<Self> {
         // Canonicalize the root once so symlink containment is checked against
         // a fully resolved base; fall back to the raw path if it cannot be
         // resolved.
@@ -446,25 +442,31 @@ impl CodePropertyGraph {
         collect_source_files(&canon_root, &mut files, max_files, &canon_root, options);
         let signature = fingerprint_set(&files, &canon_root);
         {
-            let mut cache = graph_cache()
-                .lock()
-                .unwrap_or_else(|poisoned| {
-                    tracing::warn!("graph cache mutex was poisoned; recovering inner state");
-                    poisoned.into_inner()
-                });
+            let mut cache = graph_cache().lock().unwrap_or_else(|poisoned| {
+                tracing::warn!("graph cache mutex was poisoned; recovering inner state");
+                poisoned.into_inner()
+            });
             if let Some(graph) = cache.get(&key, signature) {
                 return graph;
             }
         }
-        let graph =
-            Arc::new(Self::build_with_options(std::mem::take(&mut files), &canon_root));
+        let graph = Arc::new(Self::build_with_options(
+            std::mem::take(&mut files),
+            &canon_root,
+        ));
         // Cache only when the file set still matches its pre-build signature:
         // a concurrent edit during the build must never be frozen into the
         // cached entry. Re-collecting the file set (instead of trusting the
         // pre-build list) is what makes this re-verification sound; an
         // unverifiable file set is simply never cached.
         let mut files_after = Vec::new();
-        collect_source_files(&canon_root, &mut files_after, max_files, &canon_root, options);
+        collect_source_files(
+            &canon_root,
+            &mut files_after,
+            max_files,
+            &canon_root,
+            options,
+        );
         let signature_after = fingerprint_set(&files_after, &canon_root);
         if let Some(sig) = signature.filter(|s| Some(*s) == signature_after) {
             graph_cache()
@@ -473,25 +475,25 @@ impl CodePropertyGraph {
                     tracing::warn!("graph cache mutex was poisoned; recovering inner state");
                     poisoned.into_inner()
                 })
-                .insert(key, GraphCacheEntry { graph: graph.clone(), signature: sig });
+                .insert(
+                    key,
+                    GraphCacheEntry {
+                        graph: graph.clone(),
+                        signature: sig,
+                    },
+                );
         }
         graph
     }
 
-    fn build_with_options(
-        files: Vec<PathBuf>,
-        canon_root: &Path,
-    ) -> Self {
+    fn build_with_options(files: Vec<PathBuf>, canon_root: &Path) -> Self {
         let mut graph = Self::new();
 
         // Pass 1: index every file first so the symbol table is complete.
         let mut pending: Vec<(Range<usize>, String)> = Vec::new();
         for path in files {
             if let Ok(content) = fs::read_to_string(&path) {
-                let rel = path
-                    .strip_prefix(canon_root)
-                    .unwrap_or(&path)
-                    .to_path_buf();
+                let rel = path.strip_prefix(canon_root).unwrap_or(&path).to_path_buf();
                 let range = graph.index_file(&rel, &content);
                 if !range.is_empty() {
                     pending.push((range, content));
@@ -1314,16 +1316,17 @@ struct GraphCache {
 impl GraphCache {
     /// Fetch a still-valid entry (signature re-verified against the live
     /// file set) and mark it most-recently-used.
-    fn get(&mut self, key: &GraphCacheKey, live_signature: Option<u64>) -> Option<Arc<CodePropertyGraph>> {
-        let valid = live_signature
-            == self.entries.peek(key).map(|e| e.signature);
+    fn get(
+        &mut self,
+        key: &GraphCacheKey,
+        live_signature: Option<u64>,
+    ) -> Option<Arc<CodePropertyGraph>> {
+        let valid = live_signature == self.entries.peek(key).map(|e| e.signature);
         if !valid {
             self.entries.pop(key);
             return None;
         }
-        self.entries
-            .get(key)
-            .map(|entry| entry.graph.clone())
+        self.entries.get(key).map(|entry| entry.graph.clone())
     }
 
     /// Insert a fresh entry; the LRU bound evicts the least-recently-used
@@ -1417,7 +1420,10 @@ mod tests {
         let first = CodePropertyGraph::build_from_workspace(tmp.path(), 1000);
         let second = CodePropertyGraph::build_from_workspace(tmp.path(), 1000);
 
-        assert!(Arc::ptr_eq(&first, &second), "a hit must reuse the cached Arc");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "a hit must reuse the cached Arc"
+        );
         clear_graph_cache();
     }
 

@@ -4,6 +4,7 @@ pub mod backend;
 pub mod lifecycle;
 pub mod provider;
 pub mod sanitize;
+pub mod tls;
 
 pub use backend::EngineProfile;
 pub use lifecycle::{EngineLifecycle, LifecycleError, foreign_command_hint};

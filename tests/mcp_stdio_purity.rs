@@ -4,7 +4,7 @@
 //! test runs — a lib test resolving the binary through `current_exe()` would
 //! instead risk exercising a stale `target/debug` artifact.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::process::Stdio;
 
 const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0.0.0"}}}"#;
@@ -24,7 +24,9 @@ fn test_dispatch_cwd() -> String {
 
 /// Spawn the binary with an isolated state dir and piped stdio. `extra_env`
 /// layers additional environment on top of the cleared baseline.
-fn spawn(extra_env: &[(&str, &str)]) -> (
+fn spawn(
+    extra_env: &[(&str, &str)],
+) -> (
     castor::platform::TempDirGuard,
     tokio::process::Child,
     tokio::io::BufReader<tokio::process::ChildStdout>,
@@ -52,12 +54,7 @@ fn spawn(extra_env: &[(&str, &str)]) -> (
     let mut child = cmd.spawn().expect("failed to spawn castor binary");
     let stdout = child.stdout.take().expect("no stdout");
     let stdin = child.stdin.take().expect("no stdin");
-    (
-        state_guard,
-        child,
-        tokio::io::BufReader::new(stdout),
-        stdin,
-    )
+    (state_guard, child, tokio::io::BufReader::new(stdout), stdin)
 }
 
 async fn send_line(stdin: &mut tokio::process::ChildStdin, line: &str) {
@@ -165,8 +162,7 @@ async fn stdio_purity_initialize_and_tools_list() {
 
 #[tokio::test]
 async fn stdio_purity_tool_prefix_env_override() {
-    let (_state_guard, mut child, mut reader, mut stdin) =
-        spawn(&[("CASTOR_TOOL_PREFIX", "acme")]);
+    let (_state_guard, mut child, mut reader, mut stdin) = spawn(&[("CASTOR_TOOL_PREFIX", "acme")]);
 
     send_line(&mut stdin, INITIALIZE).await;
     let _ = read_jsonrpc_line(&mut reader).await;

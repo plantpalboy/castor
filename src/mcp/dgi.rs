@@ -169,9 +169,7 @@ fn admit_cache_slot() -> &'static Mutex<Option<AdmitCache>> {
 /// every probe entry so a config reload (`castor config set`) takes effect
 /// without a rebuild or restart.
 fn sync_admit_cache(capacity: usize) {
-    let mut slot = admit_cache_slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut slot = admit_cache_slot().lock().unwrap_or_else(|e| e.into_inner());
     match slot.as_ref() {
         Some(cache) if cache.capacity == capacity => {}
         _ => *slot = Some(AdmitCache::new(capacity)),
@@ -606,10 +604,9 @@ pub async fn evaluate_configured_model_probe_with_metrics(
                     // Self-installing put: a concurrent cache reset between
                     // the lookup and this point simply re-creates an empty
                     // cache at the configured capacity.
-                    let mut slot = admit_cache_slot()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    let cache = slot.get_or_insert_with(|| AdmitCache::new(config.dgi_admit_cache_size));
+                    let mut slot = admit_cache_slot().lock().unwrap_or_else(|e| e.into_inner());
+                    let cache =
+                        slot.get_or_insert_with(|| AdmitCache::new(config.dgi_admit_cache_size));
                     cache.put(cache_key.clone(), eval.clone());
                 }
                 return Ok(eval);
@@ -1085,9 +1082,10 @@ mod tests {
             }]
         }))
         .await;
-        let eval = evaluate_configured_model_probe_with_metrics(&cfg, "test-model", "mega task", &http)
-            .await
-            .unwrap();
+        let eval =
+            evaluate_configured_model_probe_with_metrics(&cfg, "test-model", "mega task", &http)
+                .await
+                .unwrap();
         assert!(eval.verdict.is_reject());
     }
 
@@ -1108,9 +1106,10 @@ mod tests {
             }]
         }))
         .await;
-        let eval = evaluate_configured_model_probe_with_metrics(&cfg, "test-model", "single slice", &http)
-            .await
-            .unwrap();
+        let eval =
+            evaluate_configured_model_probe_with_metrics(&cfg, "test-model", "single slice", &http)
+                .await
+                .unwrap();
         assert_eq!(eval.verdict, DgiVerdict::Admit);
         assert_eq!(eval.source, "probe");
     }
@@ -1363,10 +1362,14 @@ mod tests {
         cfg.base_url = Some(format!("http://{addr}/v1"));
         cfg.model = Some("qwen3.8-27b".into());
 
-        let verdict =
-            evaluate_configured_model_probe(&cfg, "qwen3.8-27b", "fix bug", &reqwest::Client::new())
-            .await
-            .unwrap();
+        let verdict = evaluate_configured_model_probe(
+            &cfg,
+            "qwen3.8-27b",
+            "fix bug",
+            &reqwest::Client::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(verdict, DgiVerdict::Admit);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
@@ -1689,9 +1692,10 @@ mod tests {
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         // Identical prompt: served from the admit cache, no forward pass.
-        let second = evaluate_configured_model_probe_with_metrics(&cfg, "test-model", prompt, &http)
-            .await
-            .unwrap();
+        let second =
+            evaluate_configured_model_probe_with_metrics(&cfg, "test-model", prompt, &http)
+                .await
+                .unwrap();
         assert_eq!(second.verdict, DgiVerdict::Admit);
         assert_eq!(second.margin, first.margin);
         assert_eq!(second.source, first.source);
@@ -1721,9 +1725,10 @@ mod tests {
 
         let prompt = "Wire the admit cache knob through the probe path";
         for _ in 0..3 {
-            let eval = evaluate_configured_model_probe_with_metrics(&cfg, "test-model", prompt, &http)
-                .await
-                .unwrap();
+            let eval =
+                evaluate_configured_model_probe_with_metrics(&cfg, "test-model", prompt, &http)
+                    .await
+                    .unwrap();
             assert_eq!(eval.verdict, DgiVerdict::Admit);
         }
         // Capacity 0: every call hits the wire.
@@ -1867,9 +1872,14 @@ mod tests {
         // a cold prompt still reaches the wire exactly once.
         assert!(warm_session_bypass(&cfg, &state, sid, "test-model").await);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-        let eval = evaluate_configured_model_probe_with_metrics(&cfg, "test-model", "fresh dispatch", &_http)
-            .await
-            .unwrap();
+        let eval = evaluate_configured_model_probe_with_metrics(
+            &cfg,
+            "test-model",
+            "fresh dispatch",
+            &_http,
+        )
+        .await
+        .unwrap();
         assert_eq!(eval.verdict, DgiVerdict::Admit);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 

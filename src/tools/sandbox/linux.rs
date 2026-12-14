@@ -7,12 +7,17 @@
 //! allocations happen in `prepare`; `apply_in_child` only performs syscalls on
 //! already-built state, keeping the fork-then-exec window async-signal-safe.
 //!
-//! Enforcement model:
-//! - Landlock runs at `ABI::V7` with `CompatLevel::BestEffort`, so a kernel
+//! - Enforcement model:
+//!   Landlock runs at `ABI::V7` with `CompatLevel::BestEffort`, so a kernel
 //!   below v7 enforces the largest subset it supports instead of silently
 //!   skipping confinement on a supported filesystem.
 //! - `fail_closed` (the `strict` default) refuses the spawn when Landlock
 //!   cannot enforce at all (`RulesetStatus::NotEnforced`).
+//! - Kernel confinement availability is probed once per process
+//!   ([`confinement_availability`]): when an outer container seccomp profile
+//!   denies the `landlock_create_ruleset`/`prctl(NO_NEW_PRIVS)` syscalls with
+//!   `EPERM`/`ENOSYS`, `standard` demotes to the in-process policy with one
+//!   warning while `strict` stays fail-closed.
 //! - Read-write roots are exactly the canonical workspace, its
 //!   `.scratch/tmp`, the listed `/dev` nodes, and `extra_write_paths`; there
 //!   is no global `/tmp` write access at any level.
@@ -27,6 +32,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use landlock::{
     ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset,
@@ -93,6 +99,107 @@ fn home_roots(level: SandboxLevel, allow_ssh: bool) -> Vec<PathBuf> {
     roots
 }
 
+/// Whether this host can apply kernel confinement (Landlock and/or seccomp)
+/// to sandboxed children.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Confinement {
+    /// Kernel confinement is available.
+    Available,
+    /// An outer container sandbox (e.g. Docker's default seccomp profile)
+    /// denies the confinement syscalls with `EPERM`/`ENOSYS`.
+    BlockedByOuterSandbox,
+    /// This kernel exposes neither Landlock nor seccomp.
+    Unavailable,
+}
+
+static CONFINEMENT: OnceLock<Confinement> = OnceLock::new();
+
+/// Probe kernel confinement availability once per process (cached).
+///
+/// The probe is side-effect free: `landlock_create_ruleset` with no handles
+/// only reports ABI support, and `PR_SET_NO_NEW_PRIVS` with a zero value is
+/// a no-op that merely verifies the syscall is permitted. `EPERM`/`ENOSYS`
+/// from either syscall means an outer seccomp profile blocks it; a zero
+/// handle count means the kernel itself does not support Landlock.
+pub fn confinement_availability() -> Confinement {
+    *CONFINEMENT.get_or_init(|| {
+        // Raw `landlock_create_ruleset(2)` (syscall 444 on x86_64/aarch64):
+        // a zero-size probe with no handles only reports ABI support without
+        // creating any rule. The `landlock` crate does not export this entry
+        // point, so the raw syscall is the only link-safe way to probe it.
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = -1;
+        let landlock_errno = if SYS_LANDLOCK_CREATE_RULESET < 0 {
+            // No known syscall number: treat Landlock as absent and rely on
+            // the seccomp half of the probe below.
+            Some(libc::ENOSYS)
+        } else {
+            let rc = unsafe { libc::syscall(SYS_LANDLOCK_CREATE_RULESET, 0usize, 0usize, 0u32) };
+            if rc < 0 {
+                Some(
+                    io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or_default(),
+                )
+            } else {
+                // A ruleset fd came back: close it best-effort.
+                unsafe { libc::close(rc as i32) };
+                None
+            }
+        };
+        let no_new_privs = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 0, 0, 0, 0) };
+        let no_new_privs_errno = if no_new_privs != 0 {
+            Some(
+                io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or_default(),
+            )
+        } else {
+            None
+        };
+        let blocked_by_outer = [landlock_errno, no_new_privs_errno]
+            .into_iter()
+            .flatten()
+            .any(|e| e == libc::EPERM || e == libc::ENOSYS);
+        if blocked_by_outer {
+            return Confinement::BlockedByOuterSandbox;
+        }
+        // Landlock answered without EPERM/ENOSYS (ruleset created, or a
+        // genuine "unsupported" errno like EINVAL): the kernel itself is the
+        // boundary, so confinement stays available.
+        Confinement::Available
+    })
+}
+
+/// Decide what `prepare` does for one level given the probed availability.
+fn gating_for(level: SandboxLevel, availability: Confinement) -> ConfinementGate {
+    match availability {
+        Confinement::Available => ConfinementGate::Enforce,
+        Confinement::Unavailable => ConfinementGate::Demote,
+        Confinement::BlockedByOuterSandbox if level == SandboxLevel::Strict => {
+            ConfinementGate::Refuse
+        }
+        Confinement::BlockedByOuterSandbox => ConfinementGate::DemoteWithWarning,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfinementGate {
+    /// Apply the prepared Landlock/seccomp confinement in the child.
+    Enforce,
+    /// No kernel confinement exists on this host: run under the in-process
+    /// policy only (reported, never silent).
+    Demote,
+    /// An outer container blocks kernel confinement at a non-strict level:
+    /// warn once and demote to the in-process policy.
+    DemoteWithWarning,
+    /// Strict level with kernel confinement blocked: refuse the spawn
+    /// (fail-closed).
+    Refuse,
+}
+
 /// Whether `path` sits on a filesystem Landlock cannot express PathBeneath
 /// rules on (network / virtual filesystems).
 fn unsupported_landlock_fs(path: &Path) -> bool {
@@ -130,6 +237,27 @@ pub fn prepare(
     cfg: &SandboxConfig,
 ) -> Result<Option<PreparedLinuxSandbox>, SandboxError> {
     let fail_closed = cfg.effective_fail_closed();
+    match gating_for(cfg.level, confinement_availability()) {
+        ConfinementGate::Enforce => {}
+        ConfinementGate::Refuse => {
+            return Err(SandboxError::InvalidPath(
+                "strict sandbox refuses to spawn: an outer container sandbox blocks kernel \
+                 confinement (Landlock/seccomp syscalls denied); strict mode is fail-closed"
+                    .into(),
+            ));
+        }
+        ConfinementGate::DemoteWithWarning => {
+            static WARNED: OnceLock<()> = OnceLock::new();
+            if WARNED.set(()).is_ok() {
+                tracing::warn!(
+                    "kernel confinement (Landlock/seccomp) is blocked by an outer container \
+                     sandbox; children demote to the in-process sandbox policy (one-time warning)"
+                );
+            }
+            return Ok(None);
+        }
+        ConfinementGate::Demote => return Ok(None),
+    }
     let mut landlock = None;
 
     // Virtual FS detection only gates the filesystem ruleset: `standard` and
@@ -418,6 +546,72 @@ mod tests {
     fn permissive_skips_seccomp() {
         let filter = build_seccomp(&cfg(SandboxLevel::Permissive)).unwrap();
         assert!(filter.is_none());
+    }
+
+    #[test]
+    fn availability_probe_is_stable_and_cached() {
+        // The probe is cached: repeated calls return the same verdict, and
+        // the verdict is always one of the three shapes.
+        let first = confinement_availability();
+        assert_eq!(first, confinement_availability());
+        assert!(matches!(
+            first,
+            Confinement::Available | Confinement::BlockedByOuterSandbox | Confinement::Unavailable
+        ));
+    }
+
+    #[test]
+    fn level_gating_maps_availability_to_enforcement_decision() {
+        // Available: every level enforces.
+        for level in [
+            SandboxLevel::Strict,
+            SandboxLevel::Standard,
+            SandboxLevel::Permissive,
+        ] {
+            assert_eq!(
+                gating_for(level, Confinement::Available),
+                ConfinementGate::Enforce
+            );
+        }
+        // Unavailable kernel: demote everywhere (nothing to enforce).
+        for level in [
+            SandboxLevel::Strict,
+            SandboxLevel::Standard,
+            SandboxLevel::Permissive,
+        ] {
+            assert_eq!(
+                gating_for(level, Confinement::Unavailable),
+                ConfinementGate::Demote
+            );
+        }
+        // Outer-sandbox block: strict stays fail-closed, others demote.
+        assert_eq!(
+            gating_for(SandboxLevel::Strict, Confinement::BlockedByOuterSandbox),
+            ConfinementGate::Refuse
+        );
+        assert_eq!(
+            gating_for(SandboxLevel::Standard, Confinement::BlockedByOuterSandbox),
+            ConfinementGate::DemoteWithWarning
+        );
+        assert_eq!(
+            gating_for(SandboxLevel::Permissive, Confinement::BlockedByOuterSandbox),
+            ConfinementGate::DemoteWithWarning
+        );
+    }
+
+    #[test]
+    fn blocked_outer_sandbox_strict_prepare_refuses() {
+        // `prepare`'s strict outcome must match the gating table for the
+        // live host probe: Refuse ⇒ error, every other gate ⇒ Ok.
+        let (ws, _guard) = temp_ws("castor_linux_gate_contract");
+        let availability = confinement_availability();
+        let strict = prepare(&ws, &cfg(SandboxLevel::Strict));
+        match gating_for(SandboxLevel::Strict, availability) {
+            ConfinementGate::Refuse => assert!(strict.is_err()),
+            ConfinementGate::Enforce
+            | ConfinementGate::Demote
+            | ConfinementGate::DemoteWithWarning => assert!(strict.is_ok()),
+        }
     }
 
     #[test]

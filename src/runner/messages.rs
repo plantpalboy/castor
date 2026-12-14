@@ -86,10 +86,7 @@ pub(crate) fn sanitize_tool_delimiters(text: &str, open_tag: &str, close_tag: &s
 /// as `content`, a `---` separator, then the summary.
 pub(crate) fn resolve_final_report(content: &str, summary: Option<String>) -> String {
     let c = content.trim();
-    let s = summary
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let s = summary.as_deref().map(str::trim).filter(|s| !s.is_empty());
     match s {
         None => c.to_string(),
         Some(s) if c.is_empty() => s.to_string(),
@@ -135,7 +132,10 @@ pub(crate) fn validate_tool_calls(calls: &[ToolCall]) -> ToolCallValidation {
         normalized.arguments = crate::engine::sanitize_tool_call_arguments(&tc.arguments);
         out.push(normalized);
     }
-    ToolCallValidation { calls: out, invalid }
+    ToolCallValidation {
+        calls: out,
+        invalid,
+    }
 }
 
 /// The tool-result text answering the model when it emitted tool calls whose
@@ -296,8 +296,7 @@ mod tests {
         assert_eq!(v.invalid[0].1, "bash");
         assert_eq!(v.invalid[0].2, r#"{"command": "ls"#);
         // Normalized call parses as a JSON object and preserves the raw text.
-        let parsed: serde_json::Value =
-            serde_json::from_str(&v.calls[0].arguments).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&v.calls[0].arguments).unwrap();
         assert!(parsed.is_object());
         assert_eq!(
             parsed[crate::engine::RAW_ARGUMENTS_KEY].as_str(),
@@ -316,8 +315,7 @@ mod tests {
             }];
             let v = validate_tool_calls(&calls);
             assert_eq!(v.invalid.len(), 1, "{raw} must be flagged invalid");
-            let parsed: serde_json::Value =
-                serde_json::from_str(&v.calls[0].arguments).unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&v.calls[0].arguments).unwrap();
             assert!(parsed.is_object(), "{raw} normalized to non-object");
         }
     }

@@ -64,6 +64,16 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["json", "env-filter"] }
 clap = { version = "4.6.7", features = ["derive"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream", "json"] }
+# Direct rustls + bundled Mozilla roots so `engine::tls` can build a client
+# whose root store is guaranteed non-empty: reqwest 0.13's `rustls` feature
+# verifies through `rustls-platform-verifier`, which fails
+# `Client::builder().build()` outright on systems with zero CA certificates
+# (bare containers, Terminal-Bench / SWE-rebench images).
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws-lc-rs", "logging"] }
+rustls-native-certs = "0.8"
+# Mozilla root bundle as DER trust anchors, compiled in — no build-script
+# registry scraping.
+webpki-roots = "1"
 futures-util = "0.3"
 thiserror = "2.0.21"
 regex = "1"

@@ -310,8 +310,8 @@ async fn probe_split(
             &ex.prompt,
             http,
         )
-            .await
-            .unwrap_or_else(|e| panic!("probe {} ({}) failed: {e}", ex.id, split));
+        .await
+        .unwrap_or_else(|e| panic!("probe {} ({}) failed: {e}", ex.id, split));
         let latency_ms = started.elapsed().as_millis() as u64;
         let margin = eval.margin.unwrap_or(f64::NAN);
         let verdict = match &eval.verdict {

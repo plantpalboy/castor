@@ -197,7 +197,9 @@ pub fn run_check(_repo_root: &Path) -> DriftReport {
     let mut report = DriftReport::default();
     let entries = super::all_contracts();
     if entries.is_empty() {
-        report.failures.push("contract registry is empty".to_string());
+        report
+            .failures
+            .push("contract registry is empty".to_string());
     }
     for e in &entries {
         if e.body.trim().is_empty() {

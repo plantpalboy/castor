@@ -169,7 +169,10 @@ impl StatusServer {
         for &p in &candidate_ports {
             // A single probe settles both questions: an occupied port must
             // serve this state dir, else it belongs to a foreign instance.
-            if p != 0 && probe_status_port(p).await && !probe_status_port_for_state(&self.inner.state, p).await {
+            if p != 0
+                && probe_status_port(p).await
+                && !probe_status_port_for_state(&self.inner.state, p).await
+            {
                 eprintln!(
                     "[castor-status] port {p} is serving a different state_dir, trying next candidate"
                 );
@@ -219,7 +222,9 @@ impl StatusServer {
         // Remove the recorded port only if it is still this server's record:
         // a successor server may already have written its own.
         let port_file = status_port_file(self.inner.registry.state_dir());
-        if std::fs::read_to_string(&port_file).ok().as_deref() == Some(bound_port.to_string().as_str()) {
+        if std::fs::read_to_string(&port_file).ok().as_deref()
+            == Some(bound_port.to_string().as_str())
+        {
             let _ = std::fs::remove_file(&port_file);
         }
         res
@@ -232,9 +237,7 @@ impl StatusServer {
 
     /// Ephemeral bind that also hands back the router, so a test can drive
     /// handlers in-process without a listener.
-    pub async fn serve_ephemeral_bound(
-        self,
-    ) -> std::io::Result<(SocketAddr, Router)> {
+    pub async fn serve_ephemeral_bound(self) -> std::io::Result<(SocketAddr, Router)> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let router = self.router();
@@ -526,9 +529,7 @@ async fn status_handler(
 /// local CLI/curl/UI calls (no such headers, or same-origin/none) pass with
 /// zero friction.
 fn cross_site_request(headers: &axum::http::HeaderMap) -> bool {
-    if let Some(site) = headers
-        .get("sec-fetch-site")
-        .and_then(|v| v.to_str().ok())
+    if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
         && !matches!(site, "same-origin" | "none")
     {
         return true;
@@ -774,7 +775,8 @@ pub async fn ensure_status_server(state: &StateDir, port: u16) {
             // Re-probe in case another process finished booting right before
             // lock acquire: the configured port first, then any recorded port.
             if probe_status_port_for_state(state, port).await
-                || (recorded_port != port && probe_status_port_for_state(state, recorded_port).await)
+                || (recorded_port != port
+                    && probe_status_port_for_state(state, recorded_port).await)
             {
                 server.release_lock();
                 return;
@@ -901,10 +903,7 @@ async fn send_context_probe(port: u16) -> Option<reqwest::Response> {
     if port == 0 {
         return None;
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(800))
-        .build()
-        .ok()?;
+    let client = crate::engine::tls::build(|b| b.timeout(Duration::from_millis(800)));
     let url = format!("http://127.0.0.1:{port}/api/context");
     let resp = client.get(&url).send().await.ok()?;
     resp.status().is_success().then_some(resp)
@@ -1110,14 +1109,13 @@ pub async fn run_wait_cli(
         ));
     }
 
-    let http_client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_s.saturating_add(5)))
-        // A candidate that is not listening must fail in milliseconds: the
-        // sequential candidate walk would otherwise pay the full connect
-        // timeout (and Windows' ~2 s dead-loopback SYN retry) per candidate.
-        .connect_timeout(Duration::from_millis(300))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let http_client = crate::engine::tls::build(|b| {
+        b.timeout(Duration::from_secs(timeout_s.saturating_add(5)))
+            // A candidate that is not listening must fail in milliseconds: the
+            // sequential candidate walk would otherwise pay the full connect
+            // timeout (and Windows' ~2 s dead-loopback SYN retry) per candidate.
+            .connect_timeout(Duration::from_millis(300))
+    });
 
     // Try HTTP long-poll to StatusServer. A 404 or transport error on one
     // candidate does not end the loop — every candidate is probed (in
@@ -2602,7 +2600,10 @@ mod tests {
             "stale port file must be discarded when the configured port is live"
         );
         // And the CLI candidate walk anchors on the configured port.
-        assert_eq!(status_port_candidates(configured.port()).first(), Some(&configured.port()));
+        assert_eq!(
+            status_port_candidates(configured.port()).first(),
+            Some(&configured.port())
+        );
     }
 
     /// `run_wait_cli` resolves its anchor port as: explicit override, then
@@ -2647,7 +2648,10 @@ mod tests {
         let q = WaitQuery {
             timeout_s: u64::MAX,
         };
-        assert_eq!(q.timeout(), std::time::Duration::from_secs(MAX_WAIT_TIMEOUT_S));
+        assert_eq!(
+            q.timeout(),
+            std::time::Duration::from_secs(MAX_WAIT_TIMEOUT_S)
+        );
         let q = WaitQuery { timeout_s: 60 };
         assert_eq!(q.timeout(), std::time::Duration::from_secs(60));
     }

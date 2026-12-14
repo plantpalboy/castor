@@ -54,15 +54,11 @@ const SECRET_FLAG_SEGMENTS: &[&str] = &[
 /// True when a flag-name segment (case-insensitive, dashes/underscores
 /// stripped, e.g. `ghpat`, `authtoken`) is a secret marker.
 fn segment_is_secret(segment: &str) -> bool {
-    let squashed: String = segment
-        .chars()
-        .filter(|c| *c != '-' && *c != '_')
-        .collect();
+    let squashed: String = segment.chars().filter(|c| *c != '-' && *c != '_').collect();
     SECRET_FLAG_SEGMENTS
         .iter()
         .any(|m| squashed.eq_ignore_ascii_case(m))
 }
-
 
 /// The engine provenance record stamped on a session's first `session_start`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -123,8 +119,10 @@ pub fn engine_provenance_from_config(config: &Config) -> EngineProvenance {
         }
     }
 
-    let (mtime_secs, size_bytes, sha_prefix) =
-        binary_path.as_deref().map(binary_fingerprint).unwrap_or((None, None, None));
+    let (mtime_secs, size_bytes, sha_prefix) = binary_path
+        .as_deref()
+        .map(binary_fingerprint)
+        .unwrap_or((None, None, None));
 
     EngineProvenance {
         base_url: config.base_url.clone(),
@@ -159,7 +157,10 @@ fn is_launcher_script(path: &Path) -> bool {
 /// `/c` or `/k` switch, `sh`/`bash` with `-c` (the script string is parsed
 /// recursively), and `powershell`/`pwsh` with `-File`/`-f`. Commands that
 /// are not a recognized wrapper are returned unchanged.
-fn unwrap_shell_wrapper(bin: Option<PathBuf>, flags: Vec<String>) -> (Option<PathBuf>, Vec<String>) {
+fn unwrap_shell_wrapper(
+    bin: Option<PathBuf>,
+    flags: Vec<String>,
+) -> (Option<PathBuf>, Vec<String>) {
     let base = bin
         .as_ref()
         .map(|p| {
@@ -174,7 +175,8 @@ fn unwrap_shell_wrapper(bin: Option<PathBuf>, flags: Vec<String>) -> (Option<Pat
             // `/k` switch introduces the command to run.
             if let Some(pos) = flags.iter().position(|f| {
                 let head = f.trim_start_matches('/');
-                (head.eq_ignore_ascii_case("c") || head.eq_ignore_ascii_case("k")) && !f.contains(':')
+                (head.eq_ignore_ascii_case("c") || head.eq_ignore_ascii_case("k"))
+                    && !f.contains(':')
             }) {
                 return parse_command_line(&flags[pos + 1..].join(" "));
             }
@@ -420,9 +422,8 @@ fn read_launcher_invocation(script: &Path) -> Option<(PathBuf, Vec<String>)> {
         if is_bat {
             // A trailing `^` (outside quotes) continues the command onto the
             // next physical line; the joined lines stay one invocation.
-            continued = !pending.is_empty()
-                && pending.ends_with('^')
-                && !quote_parity_is_open(&pending);
+            continued =
+                !pending.is_empty() && pending.ends_with('^') && !quote_parity_is_open(&pending);
         } else {
             continued = pending.ends_with('\\');
         }
@@ -439,7 +440,10 @@ fn read_launcher_invocation(script: &Path) -> Option<(PathBuf, Vec<String>)> {
             }
         }
         let trimmed = pending.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('@') || trimmed.starts_with("::")
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.starts_with('@')
+            || trimmed.starts_with("::")
         {
             continue;
         }
@@ -448,13 +452,14 @@ fn read_launcher_invocation(script: &Path) -> Option<(PathBuf, Vec<String>)> {
         // `:label`, …) never name the engine binary: they are skipped by both
         // prefix and first-word match so a trailing `endlocal` cannot win the
         // command-bearing line.
-        if ["set ", "set/", "rem ", "goto ", "call ", "exit", "pause", "echo ", "echo.", "endlocal", "setlocal", "popd", "pushd", "cd ", "cd.", "chcp", "title ", "title.", ":"]
-            .iter()
-            .any(|p| lowered.starts_with(p))
+        if [
+            "set ", "set/", "rem ", "goto ", "call ", "exit", "pause", "echo ", "echo.",
+            "endlocal", "setlocal", "popd", "pushd", "cd ", "cd.", "chcp", "title ", "title.", ":",
+        ]
+        .iter()
+        .any(|p| lowered.starts_with(p))
         {
-            if is_bat
-                && let Some((k, v)) = parse_bat_assignment(trimmed)
-            {
+            if is_bat && let Some((k, v)) = parse_bat_assignment(trimmed) {
                 vars.push((k, v));
             }
             continue;
@@ -465,7 +470,22 @@ fn read_launcher_invocation(script: &Path) -> Option<(PathBuf, Vec<String>)> {
         let mut words = lowered.split_whitespace();
         if matches!(
             words.next(),
-            Some("if") | Some("for") | Some("fi") | Some("done") | Some("while") | Some("until") | Some("case") | Some("esac") | Some("then") | Some("else") | Some("elif") | Some("do") | Some("set") | Some("echo") | Some("cd") | Some("exit")
+            Some("if")
+                | Some("for")
+                | Some("fi")
+                | Some("done")
+                | Some("while")
+                | Some("until")
+                | Some("case")
+                | Some("esac")
+                | Some("then")
+                | Some("else")
+                | Some("elif")
+                | Some("do")
+                | Some("set")
+                | Some("echo")
+                | Some("cd")
+                | Some("exit")
         ) {
             if !is_bat && let Some((k, v)) = parse_sh_assignment(trimmed) {
                 vars.push((k, v));
@@ -489,11 +509,21 @@ fn quote_parity_is_open(line: &str) -> bool {
 
 /// Extract `set "K=V"` / `set K=V` from a batch assignment line.
 fn parse_bat_assignment(line: &str) -> Option<(String, String)> {
-    let rest = line.get(0..4).is_some_and(|p| p.eq_ignore_ascii_case("set "))
+    let rest = line
+        .get(0..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("set "))
         .then(|| line[4..].trim())?
         .to_string();
-    let rest = rest.strip_prefix('/').unwrap_or(&rest).trim_start().to_string();
-    let rest = rest.strip_prefix('\"').unwrap_or(&rest).trim_end().to_string();
+    let rest = rest
+        .strip_prefix('/')
+        .unwrap_or(&rest)
+        .trim_start()
+        .to_string();
+    let rest = rest
+        .strip_prefix('\"')
+        .unwrap_or(&rest)
+        .trim_end()
+        .to_string();
     let rest = rest.strip_suffix('\"').unwrap_or(&rest).to_string();
     let (k, v) = rest.split_once('=')?;
     let k = k.trim();
@@ -527,24 +557,24 @@ fn expand_placeholders(line: &str, is_bat: bool, vars: &[(String, String)]) -> S
         let bytes: Vec<char> = line.chars().collect();
         let mut i = 0;
         while i < bytes.len() {
-        if bytes[i] == '%'
-            && bytes.len() > i + 1
-            && let Some(end) = bytes[i + 1..].iter().position(|&c| c == '%')
-        {
-            let name: String = bytes[i + 1..i + 1 + end].iter().collect();
-            match lookup(&name) {
-                Some(v) => {
-                    out.push_str(v);
-                    i += end + 2;
-                    continue;
-                }
-                None => {
-                    out.push('%');
-                    i += 1;
-                    continue;
+            if bytes[i] == '%'
+                && bytes.len() > i + 1
+                && let Some(end) = bytes[i + 1..].iter().position(|&c| c == '%')
+            {
+                let name: String = bytes[i + 1..i + 1 + end].iter().collect();
+                match lookup(&name) {
+                    Some(v) => {
+                        out.push_str(v);
+                        i += end + 2;
+                        continue;
+                    }
+                    None => {
+                        out.push('%');
+                        i += 1;
+                        continue;
+                    }
                 }
             }
-        }
             out.push(bytes[i]);
             i += 1;
         }
@@ -579,8 +609,7 @@ fn expand_placeholders(line: &str, is_bat: bool, vars: &[(String, String)]) -> S
         out.push(bytes[i]);
         i += 1;
     }
-    out
-        .split_whitespace()
+    out.split_whitespace()
         .filter(|t| *t != "%*" && *t != "\"$@\"" && *t != "$@")
         .collect::<Vec<_>>()
         .join(" ")
@@ -599,7 +628,13 @@ fn parse_launcher_line(line: &str) -> Option<(PathBuf, Vec<String>)> {
         let mut idx = 0usize;
         while let Some(tok) = flags.get(idx) {
             let name = tok.split('=').next().unwrap_or("");
-            if tok.contains('=') && !name.is_empty() && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') {
+            if tok.contains('=')
+                && !name.is_empty()
+                && name
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            {
                 idx += 1;
             } else {
                 break;
@@ -634,7 +669,9 @@ fn parse_launcher_line(line: &str) -> Option<(PathBuf, Vec<String>)> {
                 }
             }
         }
-        let Some(next) = flags.first().cloned() else { break };
+        let Some(next) = flags.first().cloned() else {
+            break;
+        };
         bin = PathBuf::from(next);
         flags.remove(0);
     }
@@ -714,12 +751,12 @@ fn binary_fingerprint(path: &Path) -> (Option<u64>, Option<u64>, Option<String>)
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs());
 
-    let key = (
-        path.to_string_lossy().into_owned(),
-        mtime,
-        Some(size),
-    );
-    if let Some(hit) = sha_cache().lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+    let key = (path.to_string_lossy().into_owned(), mtime, Some(size));
+    if let Some(hit) = sha_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&key)
+    {
         return (mtime, Some(size), Some(hit.clone()));
     }
 
@@ -793,7 +830,8 @@ mod tests {
     /// Built-in defaults from an isolated `CASTOR_STATE_DIR` (never the live
     /// `~/.castor`); callers override fields and drop the isolated dir.
     fn isolated_config() -> Config {
-        let loaded = crate::config::load_isolated_defaults().expect("builtin default config must load");
+        let loaded =
+            crate::config::load_isolated_defaults().expect("builtin default config must load");
         loaded.config
     }
 
@@ -852,10 +890,7 @@ mod tests {
             ),
         );
         let mut config = isolated_config();
-        config.launch_command = Some(format!(
-            "cmd /c {}",
-            script.to_string_lossy()
-        ));
+        config.launch_command = Some(format!("cmd /c {}", script.to_string_lossy()));
         let prov = engine_provenance_from_config(&config);
         assert_eq!(
             prov.binary_path.as_deref(),
@@ -871,7 +906,12 @@ mod tests {
         );
         assert_eq!(
             prov.cli_flags,
-            vec!["--ctx".to_string(), "500224".to_string(), "--port".to_string(), "18020".to_string()],
+            vec![
+                "--ctx".to_string(),
+                "500224".to_string(),
+                "--port".to_string(),
+                "18020".to_string()
+            ],
             "cli_flags must come from the inner invocation, got: {:?}",
             prov.cli_flags
         );
@@ -908,7 +948,12 @@ mod tests {
         );
         assert_eq!(
             prov.cli_flags,
-            vec!["--ctx".to_string(), "262144".to_string(), "--port".to_string(), "18080".to_string()],
+            vec![
+                "--ctx".to_string(),
+                "262144".to_string(),
+                "--port".to_string(),
+                "18080".to_string()
+            ],
             "cli_flags must come from the engine invocation, got: {:?}",
             prov.cli_flags
         );
@@ -931,8 +976,7 @@ mod tests {
         let (resolved, flags) =
             read_launcher_invocation(&script).expect("multi-line invocation parsed");
         assert_eq!(
-            resolved,
-            bin,
+            resolved, bin,
             "joined logical line must resolve to the exact executable, got: {resolved:?}"
         );
         assert!(
@@ -953,7 +997,10 @@ mod tests {
             prov.binary_path.as_deref(),
             Some(bin.to_string_lossy().as_ref())
         );
-        let prefix = prov.binary_sha256_prefix.as_deref().expect("sha256 prefix recorded");
+        let prefix = prov
+            .binary_sha256_prefix
+            .as_deref()
+            .expect("sha256 prefix recorded");
         assert_eq!(prefix.len(), 16);
         assert!(prefix.chars().all(|c| c.is_ascii_hexdigit()));
         assert!(prov.cli_flags.contains(&"serve".to_string()));
@@ -987,7 +1034,11 @@ mod tests {
                 "4096"
             ]
         );
-        assert!(!redacted.iter().any(|f| f.contains("supersecret") || f.contains("hf_secret")));
+        assert!(
+            !redacted
+                .iter()
+                .any(|f| f.contains("supersecret") || f.contains("hf_secret"))
+        );
     }
 
     #[test]
@@ -1106,10 +1157,7 @@ mod tests {
         // `cmd /c "C:\my launcher.bat" --x` unwraps without destroying the
         // quotes or the Windows backslashes.
         let tokens = split_command_line(r#"cmd /c "C:\my launcher.bat" --x"#);
-        assert_eq!(
-            tokens,
-            vec!["cmd", "/c", "C:\\my launcher.bat", "--x"]
-        );
+        assert_eq!(tokens, vec!["cmd", "/c", "C:\\my launcher.bat", "--x"]);
         // A bare Windows path keeps every backslash.
         let tokens = split_command_line(r"C:\engines\llama-server.exe --ctx 1");
         assert_eq!(tokens[0], r"C:\engines\llama-server.exe");
@@ -1133,7 +1181,11 @@ mod tests {
         // `powershell -Command '<cmd>'` parses the command string.
         let (bin, _flags) = unwrap_shell_wrapper(
             Some(PathBuf::from("pwsh")),
-            vec!["-NoProfile".into(), "-Command".into(), "engine.exe --port 3".into()],
+            vec![
+                "-NoProfile".into(),
+                "-Command".into(),
+                "engine.exe --port 3".into(),
+            ],
         );
         assert_eq!(bin, Some(PathBuf::from("engine.exe")));
         // `nohup -p 0 engine ...` resolves the program past nohup's flags.
@@ -1161,7 +1213,10 @@ mod tests {
             Some("C:\\engines\\engine.exe"),
             "launcher must be unwrapped to the invoked binary"
         );
-        assert_eq!(prov.cli_flags, vec!["--api-key", "[REDACTED]", "--ctx", "4096"]);
+        assert_eq!(
+            prov.cli_flags,
+            vec!["--api-key", "[REDACTED]", "--ctx", "4096"]
+        );
         assert_eq!(prov.base_url.as_deref(), Some("http://127.0.0.1:9/v1"));
         assert_eq!(prov.model.as_deref(), Some("test-model"));
         crate::config::remove_isolated_cfg_dir(&config.state_dir);
@@ -1194,7 +1249,10 @@ mod tests {
         let meta = std::fs::metadata(&bin).unwrap();
         let key = (
             bin.to_string_lossy().into_owned(),
-            meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()),
+            meta.modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs()),
             Some(meta.len()),
         );
         let (_, _, first) = binary_fingerprint(&bin);

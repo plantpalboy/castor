@@ -825,10 +825,14 @@ mod tests {
         let racer_pid = std::process::id();
         let hook_racer_pid = racer_pid;
         let res = locks
-            .acquire_with_inner(name, 30_000, Some(&|| {
-                let _ = std::fs::remove_file(&tombstone);
-                write_lock_file(&path, hook_racer_pid, now_millis(), 60_000).unwrap();
-            }))
+            .acquire_with_inner(
+                name,
+                30_000,
+                Some(&|| {
+                    let _ = std::fs::remove_file(&tombstone);
+                    write_lock_file(&path, hook_racer_pid, now_millis(), 60_000).unwrap();
+                }),
+            )
             .unwrap();
 
         // We must NOT hold a second lock: the live racer's lock survives.
@@ -898,10 +902,20 @@ mod tests {
         // not weaken same-host singletons.
         let (dir, _guard) = tmp_dir();
         let locks = Locks::new(&dir);
-        write_lock_file(&locks.path("status"), std::process::id(), now_millis(), 60_000)
-            .unwrap();
+        write_lock_file(
+            &locks.path("status"),
+            std::process::id(),
+            now_millis(),
+            60_000,
+        )
+        .unwrap();
         let res = locks.acquire("status", 60_000).unwrap();
-        assert_eq!(res, AcquireResult::HeldBy { pid: std::process::id() });
+        assert_eq!(
+            res,
+            AcquireResult::HeldBy {
+                pid: std::process::id()
+            }
+        );
     }
 
     #[test]

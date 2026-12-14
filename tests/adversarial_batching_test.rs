@@ -13,13 +13,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
-use std::sync::Arc;
 use castor::engine::{Completion, EngineError, Message, Metrics, ToolCall, ToolSchema};
 use castor::runner::events::EventLogger;
 use castor::runner::{
     ChatEngine, SessionOptions, ToolError, ToolExecutor, ToolOutcome, run_session,
 };
 use castor::state::StateDir;
+use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
 // Mock Chat Engine

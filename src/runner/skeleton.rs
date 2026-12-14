@@ -37,7 +37,11 @@ pub fn spill_tool_output(
             })
             .take(64)
             .collect();
-        if safe.is_empty() { "out".to_string() } else { safe }
+        if safe.is_empty() {
+            "out".to_string()
+        } else {
+            safe
+        }
     };
     let safe_scope = sanitize(spill_scope);
     let safe_id = sanitize(tool_call_id);
@@ -160,7 +164,11 @@ pub fn build_prompt_retrieved_context(
 }
 
 #[cfg(not(feature = "ast"))]
-pub fn build_prompt_retrieved_context(_workspace: &Path, _prompt: &str, _cache_enabled: bool) -> String {
+pub fn build_prompt_retrieved_context(
+    _workspace: &Path,
+    _prompt: &str,
+    _cache_enabled: bool,
+) -> String {
     String::new()
 }
 
@@ -203,11 +211,7 @@ mod tests {
         let first = build_prompt_retrieved_context(tmp.path(), prompt, false);
         assert!(first.contains("cache_probe_original"), "{first}");
 
-        fs::write(
-            tmp.path().join("a.rs"),
-            "pub fn cache_probe_renamed() {}\n",
-        )
-        .unwrap();
+        fs::write(tmp.path().join("a.rs"), "pub fn cache_probe_renamed() {}\n").unwrap();
         let second = build_prompt_retrieved_context(tmp.path(), prompt, false);
         assert!(
             second.contains("cache_probe_renamed"),
@@ -230,7 +234,8 @@ mod tests {
     fn tool_output_spill_above_threshold_spills_to_scratch() {
         let tmp = tempfile::tempdir().unwrap();
         let payload = "x".repeat(200);
-        let (out, spilled) = spill_tool_output(&payload, "sess", "call_123", Some(tmp.path()), Some(100));
+        let (out, spilled) =
+            spill_tool_output(&payload, "sess", "call_123", Some(tmp.path()), Some(100));
         assert!(out.contains("[Tool output spilled to disk"));
         assert!(spilled.is_some());
         let (bytes, path) = spilled.unwrap();

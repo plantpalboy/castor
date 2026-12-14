@@ -10,7 +10,9 @@
 use super::scanner;
 
 /// Programs whose every invocation is a pure read.
-const UNCONDITIONAL: &[&str] = &["ls", "cat", "head", "tail", "wc", "pwd", "echo", "rg", "grep"];
+const UNCONDITIONAL: &[&str] = &[
+    "ls", "cat", "head", "tail", "wc", "pwd", "echo", "rg", "grep",
+];
 
 /// Read-only subcommands (and, for multi-word tools, the read-only actions
 /// beneath them). The parent program may also accept mutating subcommands,
@@ -24,14 +26,120 @@ const SUBCOMMANDS: &[(&str, &[&str], &[&str])] = &[
 /// other flag on an allowlisted program disqualifies the command: an
 /// unlisted flag's semantics are unknown, and unknown means serialized.
 const FLAGS: &[(&str, &[&str])] = &[
-    ("ls", &["-a", "-l", "-A", "-R", "-r", "-S", "-t", "-h", "--all", "--human-readable", "--recursive", "--almost-all", "--ignore-backups"]),
-    ("head", &["-n", "-c", "-q", "--lines", "--bytes", "--quiet", "--verbose"]),
-    ("tail", &["-n", "-c", "-q", "--lines", "--bytes", "--quiet", "--verbose"]),
-    ("wc", &["-l", "-c", "-w", "-m", "--lines", "--bytes", "--words", "--chars"]),
-    ("rg", &["-n", "-F", "-w", "-v", "-e", "-A", "-B", "-C", "--line-number", "--fixed-strings", "--word-regexp", "--invert-match", "--regexp", "--after-context", "--before-context", "--context"]),
-    ("grep", &["-n", "-r", "-R", "-F", "-w", "-v", "-c", "-l", "-e", "-A", "-B", "-C", "--line-number", "--recursive", "--fixed-strings", "--word-regexp", "--invert-match", "--count", "--files-with-matches", "--regexp", "--after-context", "--before-context", "--context"]),
-    ("gh", &["--repo", "--limit", "--json", "--state", "--author", "--base", "--head"]),
-    ("cargo", &["--quiet", "--offline", "--manifest-path", "--all-features", "--no-default-features", "--no-deps"]),
+    (
+        "ls",
+        &[
+            "-a",
+            "-l",
+            "-A",
+            "-R",
+            "-r",
+            "-S",
+            "-t",
+            "-h",
+            "--all",
+            "--human-readable",
+            "--recursive",
+            "--almost-all",
+            "--ignore-backups",
+        ],
+    ),
+    (
+        "head",
+        &[
+            "-n",
+            "-c",
+            "-q",
+            "--lines",
+            "--bytes",
+            "--quiet",
+            "--verbose",
+        ],
+    ),
+    (
+        "tail",
+        &[
+            "-n",
+            "-c",
+            "-q",
+            "--lines",
+            "--bytes",
+            "--quiet",
+            "--verbose",
+        ],
+    ),
+    (
+        "wc",
+        &[
+            "-l", "-c", "-w", "-m", "--lines", "--bytes", "--words", "--chars",
+        ],
+    ),
+    (
+        "rg",
+        &[
+            "-n",
+            "-F",
+            "-w",
+            "-v",
+            "-e",
+            "-A",
+            "-B",
+            "-C",
+            "--line-number",
+            "--fixed-strings",
+            "--word-regexp",
+            "--invert-match",
+            "--regexp",
+            "--after-context",
+            "--before-context",
+            "--context",
+        ],
+    ),
+    (
+        "grep",
+        &[
+            "-n",
+            "-r",
+            "-R",
+            "-F",
+            "-w",
+            "-v",
+            "-c",
+            "-l",
+            "-e",
+            "-A",
+            "-B",
+            "-C",
+            "--line-number",
+            "--recursive",
+            "--fixed-strings",
+            "--word-regexp",
+            "--invert-match",
+            "--count",
+            "--files-with-matches",
+            "--regexp",
+            "--after-context",
+            "--before-context",
+            "--context",
+        ],
+    ),
+    (
+        "gh",
+        &[
+            "--repo", "--limit", "--json", "--state", "--author", "--base", "--head",
+        ],
+    ),
+    (
+        "cargo",
+        &[
+            "--quiet",
+            "--offline",
+            "--manifest-path",
+            "--all-features",
+            "--no-default-features",
+            "--no-deps",
+        ],
+    ),
 ];
 
 fn flag_allowlist(program: &str) -> Option<&'static [&'static str]> {
@@ -41,7 +149,9 @@ fn flag_allowlist(program: &str) -> Option<&'static [&'static str]> {
         .map(|(_, flags)| *flags)
 }
 
-fn subcommand_allowlist(program: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
+fn subcommand_allowlist(
+    program: &str,
+) -> Option<(&'static [&'static str], &'static [&'static str])> {
     SUBCOMMANDS
         .iter()
         .find(|(name, _, _)| *name == program)
@@ -79,9 +189,20 @@ fn positional_tokens(tokens: &[String]) -> Vec<&str> {
             // and single-dash short clusters do not.
             let takes_value = matches!(
                 tok.as_str(),
-                "-n" | "-c" | "-A" | "-B" | "-C" | "-e" | "--manifest-path" | "--repo"
-                    | "--limit" | "--lines" | "--bytes" | "--after-context"
-                    | "--before-context" | "--context" | "--regexp"
+                "-n" | "-c"
+                    | "-A"
+                    | "-B"
+                    | "-C"
+                    | "-e"
+                    | "--manifest-path"
+                    | "--repo"
+                    | "--limit"
+                    | "--lines"
+                    | "--bytes"
+                    | "--after-context"
+                    | "--before-context"
+                    | "--context"
+                    | "--regexp"
             );
             expect_value = takes_value && !tok.contains('=');
             continue;
@@ -136,8 +257,13 @@ fn segment_is_read_only(segment: &str) -> bool {
             }
             expect_value = matches!(
                 name,
-                "--repo" | "--limit" | "--manifest-path" | "--after-context"
-                    | "--before-context" | "--context" | "--regexp"
+                "--repo"
+                    | "--limit"
+                    | "--manifest-path"
+                    | "--after-context"
+                    | "--before-context"
+                    | "--context"
+                    | "--regexp"
             );
         }
         // Plain operands (issue numbers, paths, `--no-deps`-style longs
@@ -154,8 +280,9 @@ fn segment_is_read_only(segment: &str) -> bool {
                     (_, true) => true,
                     // `gh pr view` / `gh issue list`: the action must be
                     // allowlisted; `gh pr merge` fails here.
-                    (Some(action), false) => actions
-                        .contains(&action.to_ascii_lowercase().as_str()),
+                    (Some(action), false) => {
+                        actions.contains(&action.to_ascii_lowercase().as_str())
+                    }
                     (None, false) => false,
                 }
             }
@@ -216,10 +343,32 @@ pub fn is_read_only_bash_command(command: &str) -> bool {
     if cmd.is_empty() {
         return false;
     }
-    if cmd
-        .chars()
-        .any(|c| matches!(c, '$' | '`' | '>' | '<' | ';' | '&' | '*' | '?' | '[' | ']' | '{' | '}' | '!' | '(' | ')' | '\'' | '"' | '~' | '#' | '\n' | '\r' | '\t'))
-    {
+    if cmd.chars().any(|c| {
+        matches!(
+            c,
+            '$' | '`'
+                | '>'
+                | '<'
+                | ';'
+                | '&'
+                | '*'
+                | '?'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '!'
+                | '('
+                | ')'
+                | '\''
+                | '"'
+                | '~'
+                | '#'
+                | '\n'
+                | '\r'
+                | '\t'
+        )
+    }) {
         return false;
     }
     cmd.split('|').all(segment_is_read_only)
@@ -239,7 +388,8 @@ mod tests {
             "git rev-parse HEAD",
             "rg -n TODO src",
             "grep -r pattern .",
-            "ls -l -a",            "cat src/main.rs",
+            "ls -l -a",
+            "cat src/main.rs",
             "head -n 50 Cargo.toml",
             "tail -20 out.log",
             "wc -l src/lib.rs",

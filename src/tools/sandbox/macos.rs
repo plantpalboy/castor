@@ -38,7 +38,10 @@ fn sbpl_escape(path: &Path) -> String {
 /// `.scratch/tmp`, and every existing `extra_write_paths` entry — the same
 /// list the Windows capability-ACE grant and the Linux Landlock ruleset use.
 fn write_roots(workspace: &Path, cfg: &SandboxConfig) -> Vec<PathBuf> {
-    let mut roots = vec![workspace.to_path_buf(), workspace.join(".scratch").join("tmp")];
+    let mut roots = vec![
+        workspace.to_path_buf(),
+        workspace.join(".scratch").join("tmp"),
+    ];
     for extra in &cfg.extra_write_paths {
         let p = PathBuf::from(extra);
         if p.is_dir() {
@@ -142,8 +145,7 @@ mod tests {
         // host's; compare against the SBPL-escaped form (backslashes doubled)
         // that actually lands in the profile.
         let scratch = sbpl_escape(&ws.join(".scratch").join("tmp"));
-        let expected_scratch =
-            format!("(allow file-write* (subpath \"{scratch}\"))");
+        let expected_scratch = format!("(allow file-write* (subpath \"{scratch}\"))");
         assert!(p.contains(&expected_scratch), "profile: {p}");
         // Everything else is denied.
         assert!(p.contains("(deny file-write*)"), "profile: {p}");
@@ -169,10 +171,7 @@ mod tests {
         // the result carries no BARE quote (each `"` is preceded by `\`).
         assert_eq!(escaped, "C:\\\\we\\\"ird");
         // No bare double-quote survives: every quote is escaped.
-        let bare_quotes: usize = escaped
-            .chars()
-            .filter(|c| *c == '"')
-            .count();
+        let bare_quotes: usize = escaped.chars().filter(|c| *c == '"').count();
         assert_eq!(bare_quotes, 1, "escaped: {escaped}");
         assert!(escaped.contains("\\\""), "quote must be escaped: {escaped}");
     }

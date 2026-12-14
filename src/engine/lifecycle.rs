@@ -175,11 +175,10 @@ pub struct EngineLifecycle {
 
 impl EngineLifecycle {
     pub fn new(config: &Config, state: &StateDir) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(CANARY_TIMEOUT)
-            .connect_timeout(CANARY_CONNECT_TIMEOUT)
-            .build()
-            .expect("reqwest client");
+        let client = crate::engine::tls::build(|b| {
+            b.timeout(CANARY_TIMEOUT)
+                .connect_timeout(CANARY_CONNECT_TIMEOUT)
+        });
         // `CASTOR_BOOT_TIMEOUT_SECS` overrides the configured boot timeout so
         // timeout behavior can be exercised deterministically in tests.
         let boot_timeout = std::env::var("CASTOR_BOOT_TIMEOUT_SECS")
@@ -472,19 +471,28 @@ impl EngineLifecycle {
     /// Fast path: if the (memo-aware) canary already passes, returns
     /// `Ok(())` immediately. Otherwise, attempts to boot the engine (or waits
     /// for an in-progress boot if another process holds the boot lock).
+    ///
+    /// A configured `base_url` is an explicit external engine: when it does
+    /// not pass readiness, the verbatim readiness evidence is reported and
+    /// Castor never spawns, kills, or heals a local engine for it — only an
+    /// engine started by a configured `launch_command` (no `base_url`)
+    /// participates in local boot/heal ownership.
     pub async fn ensure_running(&self) -> Result<(), LifecycleError> {
         if self.canary().await {
             return Ok(());
         }
-        // With no `launch_command` there is nothing Castor owns or can boot:
-        // never fall back to a default launcher. Report the readiness
-        // evidence verbatim (HTTP status and body included).
-        if self.config.effective_launch_command().is_none() {
+        let managed =
+            self.config.base_url.is_none() && self.config.effective_launch_command().is_some();
+        if !managed {
+            // External engine (or nothing Castor owns): report the readiness
+            // evidence verbatim; never fall back to a local spawn.
             return self.readiness().await;
         }
         match self.boot().await {
-            Ok(()) => Ok(()),
-            Err(LifecycleError::AlreadyRunning) => Ok(()),
+            // `boot` reports an already-healthy engine as
+            // `AlreadyRunning`; for a start request that is the idempotent
+            // success it is.
+            Ok(()) | Err(LifecycleError::AlreadyRunning) => Ok(()),
             Err(e) => Err(e),
         }
     }
@@ -512,9 +520,10 @@ impl EngineLifecycle {
     /// boot timeout) instead of failing outright — every entry point
     /// (`ensure_running`, CLI `server start`) then converges deterministically
     /// on "healthy", regardless of scheduling order. If the canary already
-    /// passes, the engine is left alone. Otherwise the configured
-    /// `launch_command` is spawned in its own process group and the canary is
-    /// polled until healthy or the boot timeout elapses.
+    /// passes, the engine is left alone and `AlreadyRunning` is reported. A
+    /// configured `base_url` with no `launch_command` names an external
+    /// engine: it is never spawned locally (the verbatim readiness evidence
+    /// is reported instead).
     pub async fn boot(&self) -> Result<(), LifecycleError> {
         match self.acquire_boot_lock().await? {
             // A concurrent booter holds the lock: wait for its canary instead
@@ -552,6 +561,13 @@ impl EngineLifecycle {
             Some(cmd) => cmd.to_string(),
             None => return Err(LifecycleError::NoLaunchCommand),
         };
+        // A `base_url` with no local `launch_command` names an external
+        // engine: the canary probes that endpoint, so a local launcher would
+        // boot an engine no readiness probe ever looks at. Report the
+        // verbatim readiness evidence instead of spawning.
+        if self.config.base_url.is_some() && self.config.effective_launch_command().is_none() {
+            return Err(LifecycleError::NoLaunchCommand);
+        }
         // A Windows-authored command under POSIX `sh` fails with an opaque
         // `sh: 1: cmd: not found` (the exact WSL-shared-config symptom):
         // refuse before spawning with an actionable message instead —
@@ -1708,8 +1724,7 @@ mod tests {
         let (_base, port) = start_mock(vec!["test-model".into()], 0).await;
         let mut cfg = test_config(&state, None, None);
         cfg.ports.engine = port;
-        let lc = EngineLifecycle::new(&cfg, &state)
-                .with_poll_interval(Duration::from_millis(20));
+        let lc = EngineLifecycle::new(&cfg, &state).with_poll_interval(Duration::from_millis(20));
         assert!(lc.canary().await);
 
         // A healthy engine that does not list the configured id is not healthy.
@@ -1731,10 +1746,12 @@ mod tests {
         let mut cfg = test_config(&state, None, None);
         cfg.model = Some("auto".into());
         cfg.ports.engine = port;
-        assert!(EngineLifecycle::new(&cfg, &state)
-            .with_poll_interval(Duration::from_millis(20))
+        assert!(
+            EngineLifecycle::new(&cfg, &state)
+                .with_poll_interval(Duration::from_millis(20))
                 .canary()
-                .await);
+                .await
+        );
 
         // `model = None`: same adaptive behavior.
         let mut cfg2 = test_config(&state, None, None);
@@ -1754,10 +1771,12 @@ mod tests {
         let mut cfg = test_config(&state, None, None);
         cfg.model = Some("auto".into());
         cfg.ports.engine = port;
-        assert!(!EngineLifecycle::new(&cfg, &state)
-            .with_poll_interval(Duration::from_millis(20))
+        assert!(
+            !EngineLifecycle::new(&cfg, &state)
+                .with_poll_interval(Duration::from_millis(20))
                 .canary()
-                .await);
+                .await
+        );
 
         // Explicit model still matches the multi-model list correctly.
         let mut cfg2 = test_config(&state, None, None);
@@ -1777,14 +1796,37 @@ mod tests {
         let base = start_openai_mock(vec!["test-model".into()]).await;
         let mut cfg = test_config(&state, None, None);
         cfg.base_url = Some(format!("{base}/v1"));
-        let lc = EngineLifecycle::new(&cfg, &state)
-                .with_poll_interval(Duration::from_millis(20));
+        let lc = EngineLifecycle::new(&cfg, &state).with_poll_interval(Duration::from_millis(20));
         assert!(lc.ensure_running().await.is_ok());
         health_memo().lock().unwrap().retain(|_, _| false);
         // The stamp is gone but the memo key remains covered: a fresh mark
         // lets the second call succeed with zero probes.
         health_memo_mark((String::new(), format!("{base}/v1")));
         assert!(lc.ensure_running().await.is_ok());
+    }
+
+    /// An explicit `base_url` is an external engine: `ensure_running` never
+    /// spawns a local launcher for it, even when a `launch_command` is
+    /// configured — the readiness evidence is reported verbatim instead.
+    #[tokio::test]
+    async fn ensure_running_never_spawns_for_external_base_url() {
+        let _memo_guard = MEMO_TEST_LOCK.lock().await;
+        clear_health_memo();
+        let (state, _guard) = tmp_state();
+        let mut cfg = test_config(&state, Some("never-execute-this"), None);
+        cfg.base_url = Some("http://127.0.0.1:1/v1".into());
+        let lc = EngineLifecycle::new(&cfg, &state)
+            .with_boot_timeout(Duration::from_secs(1))
+            .with_poll_interval(Duration::from_millis(20));
+        let err = lc.ensure_running().await.unwrap_err().to_string();
+        assert!(
+            err.contains("127.0.0.1:1"),
+            "the failure must name the external endpoint verbatim: {err}"
+        );
+        assert!(
+            !state.root().join("engine.pid").exists(),
+            "an external base_url must never spawn or record a local engine"
+        );
     }
 
     /// `stop()` drops the memo, so a subsequent `ensure_running` re-probes
@@ -1797,8 +1839,7 @@ mod tests {
         let base = start_openai_mock(vec!["test-model".into()]).await;
         let mut cfg = test_config(&state, None, None);
         cfg.base_url = Some(format!("{base}/v1"));
-        let lc = EngineLifecycle::new(&cfg, &state)
-                .with_poll_interval(Duration::from_millis(20));
+        let lc = EngineLifecycle::new(&cfg, &state).with_poll_interval(Duration::from_millis(20));
         // Establish a healthy stamp for this base_url.
         assert!(lc.canary().await);
         // `stop()` must drop the stamp even though it cannot kill the mock.
@@ -1818,8 +1859,7 @@ mod tests {
         drop(listener);
         let mut cfg = test_config(&state, None, None);
         cfg.ports.engine = port;
-        let lc = EngineLifecycle::new(&cfg, &state)
-                .with_poll_interval(Duration::from_millis(20));
+        let lc = EngineLifecycle::new(&cfg, &state).with_poll_interval(Duration::from_millis(20));
         assert!(!lc.canary().await);
         health_memo().lock().unwrap().retain(|_, _| false);
         assert!(health_memo().lock().unwrap().is_empty());
@@ -1837,8 +1877,7 @@ mod tests {
         drop(listener);
         let mut cfg = test_config(&state, None, None);
         cfg.ports.engine = port;
-        let lc = EngineLifecycle::new(&cfg, &state)
-                .with_poll_interval(Duration::from_millis(20));
+        let lc = EngineLifecycle::new(&cfg, &state).with_poll_interval(Duration::from_millis(20));
         health_memo_mark((String::new(), "http://elsewhere.example/v1".to_string()));
         // The stamp names a different endpoint, so the probe still runs.
         assert!(lc.ensure_running().await.is_err());
@@ -1859,8 +1898,7 @@ mod tests {
         let mut cfg = test_config(&state, None, None);
         cfg.base_url = Some(format!("{base}/v1"));
         cfg.model = Some("test-model".into());
-        let lc = EngineLifecycle::new(&cfg, &state)
-                .with_poll_interval(Duration::from_millis(20));
+        let lc = EngineLifecycle::new(&cfg, &state).with_poll_interval(Duration::from_millis(20));
         assert!(lc.canary().await, "the mock must be healthy");
         let healthy_key = ("test-model".to_string(), format!("{base}/v1"));
         assert!(health_memo().lock().unwrap().contains_key(&healthy_key));
@@ -1884,7 +1922,9 @@ mod tests {
             .insert(dead_key.clone(), expired);
 
         let ok = EngineLifecycle::new(&dead_cfg, &state)
-            .with_poll_interval(Duration::from_millis(20)).canary().await;
+            .with_poll_interval(Duration::from_millis(20))
+            .canary()
+            .await;
         assert!(!ok);
         assert!(
             health_memo_fresh(&healthy_key),
@@ -1937,8 +1977,7 @@ mod tests {
         let mut cfg = test_config(&state, None, None);
         cfg.model = None;
         cfg.base_url = Some(format!("{root}/v1"));
-        let lc = EngineLifecycle::new(&cfg, &state)
-                .with_poll_interval(Duration::from_millis(20));
+        let lc = EngineLifecycle::new(&cfg, &state).with_poll_interval(Duration::from_millis(20));
 
         let profile = lc.profile().await.unwrap();
         assert_eq!(profile.model_id, "qwen3.8-27b");
@@ -1957,8 +1996,7 @@ mod tests {
         cfg.model = Some("auto".into());
         cfg.base_url = Some(format!("{root}/v1"));
         cfg.max_context = Some(32768);
-        let lc = EngineLifecycle::new(&cfg, &state)
-                .with_poll_interval(Duration::from_millis(20));
+        let lc = EngineLifecycle::new(&cfg, &state).with_poll_interval(Duration::from_millis(20));
 
         let profile = lc.profile().await.unwrap();
         assert_eq!(profile.model_id, "qwen3.8-27b");
@@ -1975,8 +2013,7 @@ mod tests {
         // Point at a closed port: discovery cannot fingerprint the engine.
         cfg.base_url = Some("http://127.0.0.1:1/v1".into());
         let _ = root;
-        let lc = EngineLifecycle::new(&cfg, &state)
-                .with_poll_interval(Duration::from_millis(20));
+        let lc = EngineLifecycle::new(&cfg, &state).with_poll_interval(Duration::from_millis(20));
         let err = lc.profile().await.unwrap_err().to_string();
         assert!(
             err.contains("connection to") || err.contains("no models"),
@@ -2007,7 +2044,7 @@ mod tests {
 
         let lc = EngineLifecycle::new(&cfg, &state)
             .with_poll_interval(Duration::from_millis(20))
-                .with_boot_timeout(Duration::from_millis(500));
+            .with_boot_timeout(Duration::from_millis(500));
         lc.boot()
             .await
             .expect("contended boot must converge on healthy");
@@ -2021,8 +2058,7 @@ mod tests {
         let (_base, port) = start_mock(vec!["test-model".into()], 0).await;
         let mut cfg = test_config(&state, Some("sleep 30"), None);
         cfg.ports.engine = port;
-        let lc = EngineLifecycle::new(&cfg, &state)
-                .with_poll_interval(Duration::from_millis(20));
+        let lc = EngineLifecycle::new(&cfg, &state).with_poll_interval(Duration::from_millis(20));
         let err = lc.boot().await.unwrap_err();
         assert!(matches!(err, LifecycleError::AlreadyRunning), "{err:?}");
     }
@@ -2035,8 +2071,7 @@ mod tests {
         let (_base, port) = start_mock(vec!["test-model".into()], 0).await;
         let mut cfg = test_config(&state, None, None);
         cfg.ports.engine = port;
-        let lc = EngineLifecycle::new(&cfg, &state)
-                .with_poll_interval(Duration::from_millis(20));
+        let lc = EngineLifecycle::new(&cfg, &state).with_poll_interval(Duration::from_millis(20));
         assert!(lc.ensure_running().await.is_ok());
     }
 
@@ -2049,8 +2084,7 @@ mod tests {
         let mut cfg = test_config(&state, None, None);
         cfg.launch_command = None;
         cfg.ports.engine = port;
-        let lc = EngineLifecycle::new(&cfg, &state)
-                .with_poll_interval(Duration::from_millis(20));
+        let lc = EngineLifecycle::new(&cfg, &state).with_poll_interval(Duration::from_millis(20));
         // With no launch command the readiness evidence is reported verbatim;
         // the engine never becomes healthy here, so this must be an error.
         let err = lc.ensure_running().await.unwrap_err();
@@ -2069,7 +2103,7 @@ mod tests {
         cfg.ports.engine = port;
         let lc = EngineLifecycle::new(&cfg, &state)
             .with_poll_interval(Duration::from_millis(20))
-                .with_boot_timeout(Duration::from_millis(2000));
+            .with_boot_timeout(Duration::from_millis(2000));
         let err = lc.boot().await.unwrap_err();
         match &err {
             // The launcher (`touch`) exits immediately without the engine
@@ -2130,7 +2164,7 @@ mod tests {
         cfg.ports.engine = port;
         let lc = EngineLifecycle::new(&cfg, &state)
             .with_poll_interval(Duration::from_millis(20))
-                .with_boot_timeout(Duration::from_secs(10));
+            .with_boot_timeout(Duration::from_secs(10));
         // The wrapper exits at once; the exited branch's confirming canary
         // probe (or the boot loop's first poll) sees the healthy engine, so
         // convergence succeeds — never `LaunchExitedEarly`.
@@ -2149,7 +2183,7 @@ mod tests {
         cfg.ports.engine = port;
         let lc = EngineLifecycle::new(&cfg, &state)
             .with_poll_interval(Duration::from_millis(20))
-                .with_boot_timeout(Duration::from_millis(500));
+            .with_boot_timeout(Duration::from_millis(500));
 
         assert!(!lc.check_wedge().await.unwrap());
         assert!(!lc.check_wedge().await.unwrap());
@@ -2189,8 +2223,8 @@ mod tests {
         // counter increments to the threshold).
         let mut dead_cfg = test_config(&state, None, Some(&touch_cmd));
         dead_cfg.ports.engine = 1; // nothing listens here
-        let lc_dead = EngineLifecycle::new(&dead_cfg, &state)
-                .with_poll_interval(Duration::from_millis(20));
+        let lc_dead =
+            EngineLifecycle::new(&dead_cfg, &state).with_poll_interval(Duration::from_millis(20));
         for _ in 0..2 {
             assert!(!lc_dead.check_wedge().await.unwrap());
         }
@@ -2210,7 +2244,7 @@ mod tests {
         cfg.ports.engine = port;
         let lc = EngineLifecycle::new(&cfg, &state)
             .with_poll_interval(Duration::from_millis(20))
-                .with_boot_timeout(Duration::from_millis(500));
+            .with_boot_timeout(Duration::from_millis(500));
         assert_eq!(
             lc.wedge.read(),
             3,
@@ -2240,7 +2274,7 @@ mod tests {
         cfg.ports.engine = port;
         let lc = EngineLifecycle::new(&cfg, &state)
             .with_poll_interval(Duration::from_millis(20))
-                .with_boot_timeout(Duration::from_millis(500));
+            .with_boot_timeout(Duration::from_millis(500));
 
         assert!(!lc.check_wedge().await.unwrap());
         assert!(!lc.check_wedge().await.unwrap());
@@ -2312,8 +2346,7 @@ mod tests {
         let marker = state.root().join("stop.marker");
         let touch_cmd = test_touch(&marker);
         let cfg = test_config(&state, None, Some(&touch_cmd));
-        let lc = EngineLifecycle::new(&cfg, &state)
-                .with_poll_interval(Duration::from_millis(20));
+        let lc = EngineLifecycle::new(&cfg, &state).with_poll_interval(Duration::from_millis(20));
         lc.stop().await.unwrap();
         assert!(marker.exists());
     }
@@ -2355,8 +2388,7 @@ mod tests {
         )
         .unwrap();
 
-        let lc = EngineLifecycle::new(&cfg, &state)
-                .with_poll_interval(Duration::from_millis(20));
+        let lc = EngineLifecycle::new(&cfg, &state).with_poll_interval(Duration::from_millis(20));
         let err = lc.stop().await.unwrap_err();
         // The engine is still healthy after the ineffective stop_command: the
         // stop must fail rather than silently clear ownership.
@@ -2432,8 +2464,7 @@ mod tests {
         std::fs::write(state.root().join("engine.pid"), record.to_string()).unwrap();
 
         let cfg = test_config(&state, None, None);
-        let lc = EngineLifecycle::new(&cfg, &state)
-                .with_poll_interval(Duration::from_millis(20));
+        let lc = EngineLifecycle::new(&cfg, &state).with_poll_interval(Duration::from_millis(20));
         // No stop_command and a live record: the recorded tree is killed and
         // the record cleared only after death is verified.
         lc.stop().await.unwrap();
@@ -2483,7 +2514,7 @@ mod tests {
         cfg.ports.engine = port;
         let lc = EngineLifecycle::new(&cfg, &state)
             .with_poll_interval(Duration::from_millis(20))
-                .with_boot_timeout(Duration::from_millis(500));
+            .with_boot_timeout(Duration::from_millis(500));
         lc.boot().await.unwrap();
         assert!(pidfile.exists(), "boot should record ownership");
         lc.stop().await.unwrap();
@@ -2514,7 +2545,7 @@ mod tests {
 
         let lc = EngineLifecycle::new(&cfg, &state)
             .with_poll_interval(Duration::from_millis(20))
-                .with_boot_timeout(Duration::from_millis(500));
+            .with_boot_timeout(Duration::from_millis(500));
         // The stale foreign lock is reclaimed (renamed to a tombstone) and
         // re-acquired by us, so boot proceeds to the timeout rather than
         // failing with BootLockHeld.
@@ -2549,7 +2580,7 @@ mod tests {
         cfg.ports.engine = port;
         let lc = EngineLifecycle::new(&cfg, &state)
             .with_poll_interval(Duration::from_millis(20))
-                .with_boot_timeout(Duration::from_millis(500));
+            .with_boot_timeout(Duration::from_millis(500));
         lc.boot().await.unwrap();
 
         let record = lc.read_pid_record().expect("boot must record engine.pid");
@@ -2593,8 +2624,7 @@ mod tests {
         cfg.model = None;
         cfg.ports.engine = 0; // unused when base_url is configured
         cfg.base_url = Some(format!("{base}/v1"));
-        let lc = EngineLifecycle::new(&cfg, &state)
-                .with_poll_interval(Duration::from_millis(20));
+        let lc = EngineLifecycle::new(&cfg, &state).with_poll_interval(Duration::from_millis(20));
         assert!(lc.canary().await);
         assert_eq!(lc.canary_model().await.as_deref(), Some("remote-model"));
     }
@@ -2783,7 +2813,7 @@ mod tests {
         cfg.ports.engine = 1;
         let lc = EngineLifecycle::new(&cfg, &state)
             .with_poll_interval(Duration::from_millis(20))
-                .with_boot_timeout(Duration::from_secs(2));
+            .with_boot_timeout(Duration::from_secs(2));
         // The guard fires only when the WSL interop bridge is unreachable:
         // with a reachable cmd.exe, `shell_command` routes the Windows-shaped
         // command through interop and boot proceeds past the guard (this test
@@ -2895,8 +2925,7 @@ mod tests {
         let record = json!({"pid": 1, "scope": "not-this-os-namespace", "boot_id": null});
         std::fs::write(state.root().join("engine.pid"), record.to_string()).unwrap();
         let cfg = test_config(&state, None, None);
-        let lc = EngineLifecycle::new(&cfg, &state)
-                .with_poll_interval(Duration::from_millis(20));
+        let lc = EngineLifecycle::new(&cfg, &state).with_poll_interval(Duration::from_millis(20));
         let err = lc.stop().await.unwrap_err();
         match err {
             LifecycleError::Stop(msg) => {
@@ -2924,8 +2953,7 @@ mod tests {
         let (_base, port) = start_mock(vec!["test-model".into()], 0).await;
         let mut cfg = test_config(&state, None, None);
         cfg.ports.engine = port;
-        let lc = EngineLifecycle::new(&cfg, &state)
-                .with_poll_interval(Duration::from_millis(20));
+        let lc = EngineLifecycle::new(&cfg, &state).with_poll_interval(Duration::from_millis(20));
         let err = lc.stop().await.unwrap_err();
         match err {
             LifecycleError::Stop(msg) => {

@@ -437,9 +437,12 @@ pub async fn execute(
 
     let mut cmd_builder;
     #[cfg(windows)]
-#[allow(unused_assignments)]
-let mut spawn_spec: (std::ffi::OsString, Vec<std::ffi::OsString>, Option<std::path::PathBuf>) =
-    (std::ffi::OsString::new(), Vec::new(), None);
+    #[allow(unused_assignments)]
+    let mut spawn_spec: (
+        std::ffi::OsString,
+        Vec<std::ffi::OsString>,
+        Option<std::path::PathBuf>,
+    ) = (std::ffi::OsString::new(), Vec::new(), None);
     #[cfg(windows)]
     {
         cmd_builder = match (&wsl_target, direct) {
@@ -472,7 +475,11 @@ let mut spawn_spec: (std::ffi::OsString, Vec<std::ffi::OsString>, Option<std::pa
             (None, Some((exe, args))) => {
                 let mut spec_args = Vec::new();
                 spec_args.extend(args.iter().map(|a| std::ffi::OsString::from(a.clone())));
-                spawn_spec = (exe.as_os_str().to_os_string(), spec_args, Some(cwd.to_path_buf()));
+                spawn_spec = (
+                    exe.as_os_str().to_os_string(),
+                    spec_args,
+                    Some(cwd.to_path_buf()),
+                );
                 let mut c = tokio::process::Command::new(&exe);
                 c.args(&args).current_dir(cwd);
                 c

@@ -98,37 +98,35 @@ mod imp {
         CloseHandle, FALSE, HANDLE, INVALID_HANDLE_VALUE, TRUE, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Security::Authorization::{
-        ConvertStringSidToSidW, GetNamedSecurityInfoW, SetNamedSecurityInfoW, SE_FILE_OBJECT,
+        ConvertStringSidToSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT, SetNamedSecurityInfoW,
     };
     use windows_sys::Win32::Security::{
-        ACL_REVISION, ACE_HEADER, AddAccessAllowedAceEx,
-        AllocateAndInitializeSid, CONTAINER_INHERIT_ACE, CreateRestrictedToken,
-        CreateWellKnownSid, DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE, EqualSid, FreeSid,
-        GetLengthSid, GetSecurityDescriptorDacl, GetTokenInformation, InitializeAcl, LUA_TOKEN,
-        NO_PROPAGATE_INHERIT_ACE, OBJECT_INHERIT_ACE, PSID, PSECURITY_DESCRIPTOR, SID,
-        SID_AND_ATTRIBUTES, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
+        ACE_HEADER, ACL_REVISION, AddAccessAllowedAceEx, AllocateAndInitializeSid,
+        CONTAINER_INHERIT_ACE, CreateRestrictedToken, CreateWellKnownSid,
+        DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE, EqualSid, FreeSid, GetLengthSid,
+        GetSecurityDescriptorDacl, GetTokenInformation, InitializeAcl, LUA_TOKEN,
+        NO_PROPAGATE_INHERIT_ACE, OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID, SID,
+        SID_AND_ATTRIBUTES, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY, WRITE_RESTRICTED,
         WinWorldSid,
-        WRITE_RESTRICTED,
     };
     use windows_sys::Win32::Storage::FileSystem::GetFileType;
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicUIRestrictions,
-        JobObjectExtendedLimitInformation, JOBOBJECT_BASIC_LIMIT_INFORMATION,
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_LIMIT_INFORMATION,
         JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        QueryInformationJobObject, SetInformationJobObject, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+        SetInformationJobObject,
     };
     use windows_sys::Win32::System::Memory::{
-        VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, PAGE_READWRITE,
+        MEM_COMMIT, MEM_RELEASE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     use windows_sys::Win32::System::SystemServices::SE_GROUP_LOGON_ID;
     use windows_sys::Win32::System::Threading::{
-        CreateProcessAsUserW, CREATE_SUSPENDED, GetExitCodeProcess,
-        OpenProcessToken, ResumeThread, STARTF_USESTDHANDLES, INFINITE,
-        WaitForSingleObject,
+        CREATE_SUSPENDED, CreateProcessAsUserW, GetExitCodeProcess, INFINITE, OpenProcessToken,
+        ResumeThread, STARTF_USESTDHANDLES, WaitForSingleObject,
     };
 
-    use super::{capability_subauthorities, CAPABILITY_ACE_MASK};
+    use super::{CAPABILITY_ACE_MASK, capability_subauthorities};
 
     /// The custom-identifier authority `S-1-32-0` that namespaces the
     /// per-workspace capability SIDs: an authority no well-known SID uses,
@@ -339,7 +337,10 @@ mod imp {
     /// Read back the job's extended limits and UI restrictions.
     pub fn query_job(
         job: HANDLE,
-    ) -> Option<(JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_BASIC_UI_RESTRICTIONS)> {
+    ) -> Option<(
+        JOBOBJECT_BASIC_LIMIT_INFORMATION,
+        JOBOBJECT_BASIC_UI_RESTRICTIONS,
+    )> {
         unsafe {
             let mut ext: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
             let mut returned = 0u32;
@@ -509,9 +510,8 @@ mod imp {
             }
             let mut found = false;
             each_ace(acl, |header| {
-                let inheritable = (header.AceFlags as u32
-                    & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE))
-                    != 0;
+                let inheritable =
+                    (header.AceFlags as u32 & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)) != 0;
                 if inheritable && (allowed_mask(header) & needed) == needed {
                     found = true;
                 }
@@ -533,9 +533,8 @@ mod imp {
                 if header.AceType != ACCESS_ALLOWED_ACE_TYPE {
                     return;
                 }
-                let inheritable = (header.AceFlags as u32
-                    & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE))
-                    != 0;
+                let inheritable =
+                    (header.AceFlags as u32 & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)) != 0;
                 if !inheritable {
                     return;
                 }
@@ -718,12 +717,13 @@ mod imp {
                     &mut len,
                 ) != FALSE
                 {
-                    let groups = buf.as_ptr().cast::<windows_sys::Win32::Security::TOKEN_GROUPS>();
+                    let groups = buf
+                        .as_ptr()
+                        .cast::<windows_sys::Win32::Security::TOKEN_GROUPS>();
                     let count = (*groups).GroupCount as usize;
                     // SAFETY: the buffer is a valid `TOKEN_GROUPS` of the
                     // reported size; the flexible array holds `count` entries.
-                    let entries =
-                        std::slice::from_raw_parts((*groups).Groups.as_ptr(), count);
+                    let entries = std::slice::from_raw_parts((*groups).Groups.as_ptr(), count);
                     for entry in entries {
                         if entry.Attributes & (SE_GROUP_LOGON_ID as u32) != 0 {
                             let sid_len = GetLengthSid(entry.Sid);
@@ -778,10 +778,7 @@ mod imp {
                 }
             }
             let mut sid: PSID = std::ptr::null_mut();
-            let needle: Vec<u16> = "S-1-1-0"
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+            let needle: Vec<u16> = "S-1-1-0".encode_utf16().chain(std::iter::once(0)).collect();
             if ConvertStringSidToSidW(needle.as_ptr(), &mut sid) != FALSE && !sid.is_null() {
                 return Some(sid);
             }
@@ -847,7 +844,8 @@ mod imp {
                 windows_sys::Win32::System::Threading::GetCurrentProcess(),
                 TOKEN_ACCESS,
                 &mut current,
-            ) == FALSE {
+            ) == FALSE
+            {
                 return Err(io::Error::last_os_error());
             }
             let mut token: HANDLE = std::ptr::null_mut();
@@ -918,9 +916,7 @@ mod imp {
         // a concurrent spawn can leak its pipe handles into this child and the
         // two children hold each other's pipe ends — the output pipes never
         // reach EOF and the capture readers hang forever.
-        let _spawn_guard = super::SPAWN_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _spawn_guard = super::SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let cwd_wide: Option<Vec<u16>> = cwd.map(wide);
         let mut info: windows_sys::Win32::System::Threading::PROCESS_INFORMATION =
             unsafe { std::mem::zeroed() };
@@ -944,35 +940,31 @@ mod imp {
             let si = &mut startup_ex.StartupInfo;
             // `EXTENDED_STARTUPINFO_PRESENT` validates `cb` against the
             // EXTENDED struct: it MUST be `sizeof(STARTUPINFOEXW)`.
-            si.cb = std::mem::size_of::<
-                windows_sys::Win32::System::Threading::STARTUPINFOEXW,
-            >() as u32;
+            si.cb =
+                std::mem::size_of::<windows_sys::Win32::System::Threading::STARTUPINFOEXW>() as u32;
             si.dwFlags = STARTF_USESTDHANDLES;
             si.hStdInput = stdin;
             si.hStdOutput = stdout;
             si.hStdError = stderr;
             startup_ex.lpAttributeList = attr_buf.as_mut_ptr().cast();
-            let inited =
-                windows_sys::Win32::System::Threading::InitializeProcThreadAttributeList(
-                    startup_ex.lpAttributeList,
-                    1,
-                    0,
-                    &mut attr_size,
-                );
+            let inited = windows_sys::Win32::System::Threading::InitializeProcThreadAttributeList(
+                startup_ex.lpAttributeList,
+                1,
+                0,
+                &mut attr_size,
+            );
             if inited == FALSE {
                 return Err(io::Error::last_os_error());
             }
-            let updated =
-                windows_sys::Win32::System::Threading::UpdateProcThreadAttribute(
-                    startup_ex.lpAttributeList,
-                    0,
-                    windows_sys::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_HANDLE_LIST
-                        as usize,
-                    handle_list.as_ptr().cast(),
-                    std::mem::size_of_val(&handle_list),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                );
+            let updated = windows_sys::Win32::System::Threading::UpdateProcThreadAttribute(
+                startup_ex.lpAttributeList,
+                0,
+                windows_sys::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                handle_list.as_ptr().cast(),
+                std::mem::size_of_val(&handle_list),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
             if updated == FALSE {
                 windows_sys::Win32::System::Threading::DeleteProcThreadAttributeList(
                     startup_ex.lpAttributeList,
@@ -1014,10 +1006,7 @@ mod imp {
     /// Block until the spawned process exits and return its exit status.
     /// The start-thread handle is closed first; the process object stays
     /// valid until every process handle closes, so the wait is safe.
-    pub fn wait_for_exit(
-        process: HANDLE,
-        thread: HANDLE,
-    ) -> std::process::ExitStatus {
+    pub fn wait_for_exit(process: HANDLE, thread: HANDLE) -> std::process::ExitStatus {
         unsafe {
             CloseHandle(thread);
             let code = WaitForSingleObject(process, INFINITE);
@@ -1062,9 +1051,9 @@ impl HardenedJob {
 
     /// Assign a process handle to the job.
     pub fn assign(&self, process: windows_sys::Win32::Foundation::HANDLE) -> io::Result<()> {
-        let job = self.handle().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotConnected, "the job handle is gone")
-        })?;
+        let job = self
+            .handle()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "the job handle is gone"))?;
         imp::assign(job, process)
     }
 
@@ -1231,7 +1220,8 @@ fn dev_tool_write_roots() -> Vec<PathBuf> {
             roots.push(marker);
         }
     }
-    if let Some(profile) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+    if let Some(profile) = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
         .filter(|v| !v.is_empty())
     {
         let gitconfig = PathBuf::from(profile).join(".gitconfig");
@@ -1270,9 +1260,7 @@ pub fn prepare_with_extra(
         return Ok(Confinement::JobOnly { job });
     }
 
-    let _guard = SPAWN_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _guard = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let Some(cap) = write_capability_sid(workspace) else {
         if fail_closed {
@@ -1326,7 +1314,8 @@ pub fn prepare_with_extra(
     if !granted {
         if fail_closed {
             return Err(crate::tools::sandbox::SandboxError::InvalidPath(
-                "the workspace-write capability ACE could not be granted on every write root".into(),
+                "the workspace-write capability ACE could not be granted on every write root"
+                    .into(),
             ));
         }
         return Ok(Confinement::JobOnly { job });
@@ -1336,9 +1325,9 @@ pub fn prepare_with_extra(
         Ok(token) => Ok(Confinement::Restricted { token, job }),
         Err(e) => {
             if fail_closed {
-                return Err(crate::tools::sandbox::SandboxError::InvalidPath(
-                    format!("CreateRestrictedToken failed: {e}"),
-                ));
+                return Err(crate::tools::sandbox::SandboxError::InvalidPath(format!(
+                    "CreateRestrictedToken failed: {e}"
+                )));
             }
             tracing::warn!(
                 error = %e,
@@ -1603,11 +1592,23 @@ fn restricted_spawn(
     // Every handle created so far is owned by this frame; on any error path
     // below they are all closed before the error is returned.
     let mut owned = vec![
-        stdin_read, stdin_write, stdout_read, stdout_write, stderr_read, stderr_write,
+        stdin_read,
+        stdin_write,
+        stdout_read,
+        stdout_write,
+        stderr_read,
+        stderr_write,
     ];
     let result = spawn_inner(
-        command, token, job,
-        stdin_read, stdin_write, stdout_read, stdout_write, stderr_read, stderr_write,
+        command,
+        token,
+        job,
+        stdin_read,
+        stdin_write,
+        stdout_read,
+        stdout_write,
+        stderr_read,
+        stderr_write,
     );
     match result {
         Ok((child, pipes)) => {
@@ -1701,19 +1702,14 @@ fn spawn_inner(
         // struct: it MUST be `sizeof(STARTUPINFOEXW)`, not the plain
         // `STARTUPINFOW` size (the latter fails the spawn with
         // `ERROR_INVALID_PARAMETER` — proved live).
-        si.cb = std::mem::size_of::<windows_sys::Win32::System::Threading::STARTUPINFOEXW>()
-            as u32;
+        si.cb = std::mem::size_of::<windows_sys::Win32::System::Threading::STARTUPINFOEXW>() as u32;
         si.dwFlags = windows_sys::Win32::System::Threading::STARTF_USESTDHANDLES;
         si.hStdInput = stdin_read;
         si.hStdOutput = stdout_write;
         si.hStdError = stderr_write;
         startup_ex.lpAttributeList = attr_buf.as_mut_ptr().cast();
-        let inited = InitializeProcThreadAttributeList(
-            startup_ex.lpAttributeList,
-            1,
-            0,
-            &mut attr_size,
-        );
+        let inited =
+            InitializeProcThreadAttributeList(startup_ex.lpAttributeList, 1, 0, &mut attr_size);
         if inited == FALSE {
             return Err(io::Error::last_os_error());
         }
@@ -1797,10 +1793,11 @@ fn spawn_inner(
             stderr_read: Some(std::fs::File::from_raw_handle(stderr_read)),
         }
     };
-    let pid = unsafe {
-        windows_sys::Win32::System::Threading::GetProcessId(info.hProcess)
+    let pid = unsafe { windows_sys::Win32::System::Threading::GetProcessId(info.hProcess) };
+    let child = SpawnedChild::Restricted {
+        pid,
+        process: info.hProcess,
     };
-    let child = SpawnedChild::Restricted { pid, process: info.hProcess };
     Ok((child, pipes))
 }
 
@@ -1948,9 +1945,9 @@ fn restricted_live_spawn(
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::{CloseHandle, FALSE, TRUE};
     use windows_sys::Win32::System::Threading::{
-        CreateProcessAsUserW, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
         EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList,
-        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTUPINFOEXW, STARTF_USESTDHANDLES,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
         UpdateProcThreadAttribute,
     };
 
@@ -1999,12 +1996,7 @@ fn restricted_live_spawn(
 
     // Wide command line: program + quoted args, NUL-terminated.
     let mut cmdline: Vec<u16> = Vec::new();
-    cmdline.extend(
-        program
-            .as_encoded_bytes()
-            .iter()
-            .map(|b| *b as u16),
-    );
+    cmdline.extend(program.as_encoded_bytes().iter().map(|b| *b as u16));
     for arg in args {
         cmdline.push(b' ' as u16);
         let bytes = arg.as_encoded_bytes();
@@ -2036,20 +2028,15 @@ fn restricted_live_spawn(
         // struct: it MUST be `sizeof(STARTUPINFOEXW)`, not the plain
         // `STARTUPINFOW` size (the latter fails the spawn with
         // `ERROR_INVALID_PARAMETER` — proved live).
-        si.cb = std::mem::size_of::<windows_sys::Win32::System::Threading::STARTUPINFOEXW>()
-            as u32;
+        si.cb = std::mem::size_of::<windows_sys::Win32::System::Threading::STARTUPINFOEXW>() as u32;
         // `lpDesktop` stays null: the child inherits the current desktop.
         si.dwFlags = STARTF_USESTDHANDLES;
         si.hStdInput = stdin;
         si.hStdOutput = stdout;
         si.hStdError = stderr;
         startup_ex.lpAttributeList = attr_buf.as_mut_ptr().cast();
-        let inited = InitializeProcThreadAttributeList(
-            startup_ex.lpAttributeList,
-            1,
-            0,
-            &mut attr_size,
-        );
+        let inited =
+            InitializeProcThreadAttributeList(startup_ex.lpAttributeList, 1, 0, &mut attr_size);
         if inited == FALSE {
             if !stdin_from_caller {
                 CloseHandle(stdin);
@@ -2087,7 +2074,9 @@ fn restricted_live_spawn(
             std::ptr::null(),
             std::ptr::null(),
             TRUE,
-            CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT
+            CREATE_SUSPENDED
+                | CREATE_NO_WINDOW
+                | CREATE_UNICODE_ENVIRONMENT
                 | EXTENDED_STARTUPINFO_PRESENT,
             std::ptr::null(),
             cwd_wide.as_ref().map_or(std::ptr::null(), |w| w.as_ptr()),
@@ -2131,9 +2120,7 @@ fn restricted_live_spawn(
     // The child holds its own copies of all three stdio handles: close the
     // parent's null-stdin write end immediately so the child's stdin reads
     // see EOF instead of an open pipe.
-    if !stdin_from_caller
-        && let Some(w) = stdin_pipe_write
-    {
+    if !stdin_from_caller && let Some(w) = stdin_pipe_write {
         unsafe {
             CloseHandle(w);
         }
@@ -2219,7 +2206,10 @@ pub async fn spawn_confined_command(
         use windows_sys::Win32::System::Threading::WaitForSingleObject;
         if let Some(raw) = process_usize {
             unsafe {
-                WaitForSingleObject(raw as HANDLE, windows_sys::Win32::System::Threading::INFINITE);
+                WaitForSingleObject(
+                    raw as HANDLE,
+                    windows_sys::Win32::System::Threading::INFINITE,
+                );
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -2346,7 +2336,10 @@ mod tests {
             "workspace write must succeed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        assert!(inside.exists(), "ok.txt must exist after the confined write");
+        assert!(
+            inside.exists(),
+            "ok.txt must exist after the confined write"
+        );
         let bytes = std::fs::read(&inside).expect("read ok.txt");
         assert_eq!(
             String::from_utf8_lossy(&bytes).trim(),
@@ -2476,16 +2469,31 @@ mod tests {
         // cmd.exe here would let it execute the script before the restricted spawn,
         // masking the real confinement (and performing the writes the test is meant
         // to attribute to the confined child).
-        use windows_sys::Win32::Foundation::{TRUE, FALSE};
+        use windows_sys::Win32::Foundation::{FALSE, TRUE};
         let sa = windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>() as u32,
+            nLength: std::mem::size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>()
+                as u32,
             lpSecurityDescriptor: std::ptr::null_mut(),
             bInheritHandle: TRUE,
         };
-        unsafe fn make_pipe(sa: &windows_sys::Win32::Security::SECURITY_ATTRIBUTES) -> (windows_sys::Win32::Foundation::HANDLE, windows_sys::Win32::Foundation::HANDLE) {
+        unsafe fn make_pipe(
+            sa: &windows_sys::Win32::Security::SECURITY_ATTRIBUTES,
+        ) -> (
+            windows_sys::Win32::Foundation::HANDLE,
+            windows_sys::Win32::Foundation::HANDLE,
+        ) {
             let mut read: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
             let mut write: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
-            assert!(unsafe { windows_sys::Win32::System::Pipes::CreatePipe(&mut read, &mut write, sa as *const windows_sys::Win32::Security::SECURITY_ATTRIBUTES, 0) } != FALSE);
+            assert!(
+                unsafe {
+                    windows_sys::Win32::System::Pipes::CreatePipe(
+                        &mut read,
+                        &mut write,
+                        sa as *const windows_sys::Win32::Security::SECURITY_ATTRIBUTES,
+                        0,
+                    )
+                } != FALSE
+            );
             (read, write)
         }
         let (stdin_h, stdin_write_h) = unsafe { make_pipe(&sa) };
@@ -2531,12 +2539,21 @@ mod tests {
             use windows_sys::Win32::Security::IsTokenRestricted;
             let mut tok: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
             assert!(
-                unsafe { windows_sys::Win32::System::Threading::OpenProcessToken(spawned.process.0, 0x0008, &mut tok) } != 0,
+                unsafe {
+                    windows_sys::Win32::System::Threading::OpenProcessToken(
+                        spawned.process.0,
+                        0x0008,
+                        &mut tok,
+                    )
+                } != 0,
                 "cannot open the confined child's token"
             );
             let restricted = unsafe { IsTokenRestricted(tok) } != 0;
             unsafe { windows_sys::Win32::Foundation::CloseHandle(tok) };
-            assert!(restricted, "the confined child must run under a restricted token");
+            assert!(
+                restricted,
+                "the confined child must run under a restricted token"
+            );
         }
         // Drain both pipes before waiting: a chatty child must never block
         // on a full pipe while the test waits for exit. Moving the wrappers
@@ -2549,10 +2566,12 @@ mod tests {
             use std::os::windows::io::FromRawHandle;
             let mut buf = Vec::new();
             // SAFETY: the pipe handle is valid for this thread's lifetime.
-            let _ = unsafe { std::fs::File::from_raw_handle(stdout_send.raw()) }.read_to_end(&mut buf);
+            let _ =
+                unsafe { std::fs::File::from_raw_handle(stdout_send.raw()) }.read_to_end(&mut buf);
             let mut err = Vec::new();
             // SAFETY: the pipe handle is valid for this thread's lifetime.
-            let _ = unsafe { std::fs::File::from_raw_handle(stderr_send.raw()) }.read_to_end(&mut err);
+            let _ =
+                unsafe { std::fs::File::from_raw_handle(stderr_send.raw()) }.read_to_end(&mut err);
             (buf, err)
         });
         // Bounded wait: a hung child must fail the test loudly instead of
@@ -2568,12 +2587,17 @@ mod tests {
                 )
             };
             if wait == windows_sys::Win32::Foundation::WAIT_OBJECT_0 {
-                status = Some(imp::wait_for_exit(spawned.process.get(), spawned.thread.get()));
+                status = Some(imp::wait_for_exit(
+                    spawned.process.get(),
+                    spawned.thread.get(),
+                ));
                 break;
             }
         }
         let Some(status) = status else {
-            panic!("run_cmd: confined child did not exit within 10s — pipe-EOF deadlock regression");
+            panic!(
+                "run_cmd: confined child did not exit within 10s — pipe-EOF deadlock regression"
+            );
         };
         let (buf, err) = out.join().expect("drain thread");
         std::process::Output {

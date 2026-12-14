@@ -7,9 +7,6 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::engine::{ChatOptions, Message, ToolCall, ToolSchema};
-use crate::runner::loop_detector::{
-    LOOP_THRESHOLD, LOOP_WINDOW, TOOL_ERROR_STREAK, extract_path,
-};
 use crate::runner::context::{
     CONTEXT_CEILING_DIRECTIVE, IN_FLIGHT_COMPACTION_PROMPT, MAX_IN_FLIGHT_COMPACTIONS,
     PRECOMPUTE_COMPACTION_PROMPT, apply_checkpoint_compaction, apply_in_flight_compaction,
@@ -19,6 +16,7 @@ use crate::runner::context::{
     uncounted_tail_tokens, watermark_tokens, write_persisted,
 };
 use crate::runner::events::EventLogger;
+use crate::runner::loop_detector::{LOOP_THRESHOLD, LOOP_WINDOW, TOOL_ERROR_STREAK, extract_path};
 use crate::runner::loop_detector::{LoopDetector, LoopState};
 use crate::runner::messages::{
     completion_text, invalid_tool_arguments_message, metrics_json, msg, resolve_final_report,
@@ -102,7 +100,13 @@ struct PrecomputeTask {
 }
 
 impl PrecomputeTask {
-    async fn run(self) -> (String, Arc<std::sync::atomic::AtomicBool>, Arc<std::sync::atomic::AtomicBool>) {
+    async fn run(
+        self,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
         let mut req = self.messages;
         req.push(msg("user", PRECOMPUTE_COMPACTION_PROMPT));
         let result = self
@@ -164,7 +168,9 @@ fn context_budget_note(used: usize, max_context: usize) -> Option<String> {
     }
     let remaining = max_context.saturating_sub(used);
     let pct = (remaining.saturating_mul(100)) / max_context;
-    Some(format!("[context: ~{used}/{max_context} tokens ({pct}% remaining)]"))
+    Some(format!(
+        "[context: ~{used}/{max_context} tokens ({pct}% remaining)]"
+    ))
 }
 
 /// The finish-guard nudge injected when the model tries to finish while
@@ -421,22 +427,20 @@ async fn execute_phase2_writes<'a>(
         // Wave groups run concurrently (the file partition is the isolation
         // boundary); the shared start registry is guarded so each call stamps
         // its own instant.
-        let futs = groups.into_values().map(|calls| {
-            async move {
-                let mut group_out = Vec::with_capacity(calls.len());
-                for (idx, tc) in calls {
-                    tool_starts
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(idx, std::time::Instant::now());
-                    let outcome = match executor.execute(&tc.name, &tc.arguments).await {
-                        Ok(o) => o,
-                        Err(e) => ToolOutcome::error(format!("Error: {e}")),
-                    };
-                    group_out.push((idx, tc, outcome));
-                }
-                group_out
+        let futs = groups.into_values().map(|calls| async move {
+            let mut group_out = Vec::with_capacity(calls.len());
+            for (idx, tc) in calls {
+                tool_starts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(idx, std::time::Instant::now());
+                let outcome = match executor.execute(&tc.name, &tc.arguments).await {
+                    Ok(o) => o,
+                    Err(e) => ToolOutcome::error(format!("Error: {e}")),
+                };
+                group_out.push((idx, tc, outcome));
             }
+            group_out
         });
         for group_out in join_all(futs).await {
             results.extend(group_out);
@@ -756,9 +760,7 @@ fn record_dispatch_event(
         "turn_ms": turn_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
         "metrics": metrics_json(&completion.metrics),
     });
-    if retry
-        && let Some(obj) = event.as_object_mut()
-    {
+    if retry && let Some(obj) = event.as_object_mut() {
         obj.insert("retry".to_string(), serde_json::json!(true));
     }
     logger.append(event).map_err(RunnerError::Io)
@@ -1146,28 +1148,27 @@ pub async fn run_session(
                 && compaction_count < MAX_IN_FLIGHT_COMPACTIONS
                 && assistant_count > 4
             {
-                let (raw_summary, precomputed_used, swap_anchor) =
-                    match precompute_guard.0.take() {
-                        Some((anchor, handle)) => {
-                            let tail = messages.get(anchor..).unwrap_or(&[]);
-                            let tail_fits = uncounted_tail_tokens(tail) <= tail_budget;
-                            if tail_fits {
-                                match handle.await {
-                                    Ok((summary, completed, failed))
-                                        if completed.load(std::sync::atomic::Ordering::SeqCst)
-                                            && !failed.load(std::sync::atomic::Ordering::SeqCst)
-                                            && !summary.trim().is_empty() =>
-                                    {
-                                        (Some(summary), true, anchor)
-                                    }
-                                    _ => (None, false, anchor),
+                let (raw_summary, precomputed_used, swap_anchor) = match precompute_guard.0.take() {
+                    Some((anchor, handle)) => {
+                        let tail = messages.get(anchor..).unwrap_or(&[]);
+                        let tail_fits = uncounted_tail_tokens(tail) <= tail_budget;
+                        if tail_fits {
+                            match handle.await {
+                                Ok((summary, completed, failed))
+                                    if completed.load(std::sync::atomic::Ordering::SeqCst)
+                                        && !failed.load(std::sync::atomic::Ordering::SeqCst)
+                                        && !summary.trim().is_empty() =>
+                                {
+                                    (Some(summary), true, anchor)
                                 }
-                            } else {
-                                (None, false, anchor)
+                                _ => (None, false, anchor),
                             }
+                        } else {
+                            (None, false, anchor)
                         }
-                        None => (None, false, messages.len()),
-                    };
+                    }
+                    None => (None, false, messages.len()),
+                };
                 let raw_summary = match raw_summary {
                     Some(summary) => Some(summary),
                     None => {
@@ -1369,11 +1370,7 @@ pub async fn run_session(
         // above already carries normalized `arguments`, so no raw non-object
         // payload ever reaches the next upstream `/chat/completions` call.
         for (i, tc) in completion.tool_calls.iter().enumerate() {
-            if tool_validation
-                .invalid
-                .iter()
-                .any(|(idx, _, _)| *idx == i)
-            {
+            if tool_validation.invalid.iter().any(|(idx, _, _)| *idx == i) {
                 let raw = tool_validation
                     .invalid
                     .iter()
@@ -1478,10 +1475,7 @@ pub async fn run_session(
                         "output": response,
                     }));
                 }
-                final_text = resolve_final_report(
-                    &completion_text(&completion),
-                    finish_summary,
-                );
+                final_text = resolve_final_report(&completion_text(&completion), finish_summary);
             } else if is_reasoning_ceiling(&completion) && completion.content.trim().is_empty() {
                 tracing::warn!(
                     session = %session_id,
@@ -1787,8 +1781,11 @@ pub async fn run_session(
             let outcome_is_error = outcome.is_error;
             let file_streak =
                 loop_detector.record_file_error(&tc.name, &tc.arguments, outcome_is_error);
-            let fuzzy_storm = loop_detector
-                .record_failed_mutating_call(&tc.name, &tc.arguments, outcome_is_error);
+            let fuzzy_storm = loop_detector.record_failed_mutating_call(
+                &tc.name,
+                &tc.arguments,
+                outcome_is_error,
+            );
             if file_streak >= TOOL_ERROR_STREAK || fuzzy_storm {
                 let file = extract_path(&tc.arguments).unwrap_or_else(|| "unknown".to_string());
                 tracing::warn!(
@@ -1968,10 +1965,7 @@ impasse, state your findings and ask for alignment rather than continuing to re-
                 &phase4_finish,
                 "Task completed.",
             );
-            final_text = resolve_final_report(
-                &completion_text(&completion),
-                resolved_summary,
-            );
+            final_text = resolve_final_report(&completion_text(&completion), resolved_summary);
             break;
         }
 
@@ -2325,8 +2319,16 @@ mod tests {
         let (state, _guard) = tmp_state();
         let logger = EventLogger::new(&state, "sess_budget");
         let engine = Arc::new(RecordingEngine::new(vec![
-            comp("", vec![tc("c1", "read_file", "{\"path\":\"a.txt\"}")], None),
-            comp("", vec![tc("c2", "read_file", "{\"path\":\"b.txt\"}")], None),
+            comp(
+                "",
+                vec![tc("c1", "read_file", "{\"path\":\"a.txt\"}")],
+                None,
+            ),
+            comp(
+                "",
+                vec![tc("c2", "read_file", "{\"path\":\"b.txt\"}")],
+                None,
+            ),
             comp("Done.", Vec::new(), None),
         ]));
         let engine_handle: Arc<dyn ChatEngine> = engine.clone();
@@ -2372,7 +2374,8 @@ mod tests {
             .expect("second tool result visible on turn 3");
         assert!(
             second.content.contains("[context: ~") && second.content.contains("/10000 tokens"),
-            "newest tool result must carry the budget note, got: {}", second.content
+            "newest tool result must carry the budget note, got: {}",
+            second.content
         );
         let _ = std::fs::remove_dir_all(state.root());
     }
@@ -2404,7 +2407,9 @@ mod tests {
         ]));
         let engine_handle: Arc<dyn ChatEngine> = engine.clone();
         let executor = MockExecutor {
-            results: tokio::sync::Mutex::new(vec!["first".to_string(), "second".to_string()].into()),
+            results: tokio::sync::Mutex::new(
+                vec!["first".to_string(), "second".to_string()].into(),
+            ),
         };
         let mut options = SessionOptions::with_state(state.clone());
         options.max_context = 10_000;
@@ -3148,7 +3153,8 @@ mod tests {
     async fn mutated_retry_storm_trips_anti_thrash_break() {
         let (state, _guard) = tmp_state();
         let logger = EventLogger::new(&state, "sess_thrash_storm");
-        let base = "fn handle_cli(args: Vec<String>) -> Result<(), CliError> { parse(args)?; run() }";
+        let base =
+            "fn handle_cli(args: Vec<String>) -> Result<(), CliError> { parse(args)?; run() }";
         let mut responses = Vec::new();
         for i in 1..=4 {
             responses.push(comp(
@@ -3183,20 +3189,32 @@ mod tests {
         .expect_err("retry storm must break the session");
         match err {
             RunnerError::AntiThrashBreak { reason } => {
-                assert!(reason.contains("patch_cli.py"), "reason names the file: {reason}");
+                assert!(
+                    reason.contains("patch_cli.py"),
+                    "reason names the file: {reason}"
+                );
                 assert!(reason.contains('4'), "reason names the streak: {reason}");
             }
             other => panic!("expected AntiThrashBreak, got {other:?}"),
         }
         let events = logger.read_all();
         assert_eq!(
-            events.iter().filter(|e| e["type"] == "file_error_breaker").count(),
+            events
+                .iter()
+                .filter(|e| e["type"] == "file_error_breaker")
+                .count(),
             1,
             "exactly one breaker event: {events:?}"
         );
         // Durability holds: the session history is on disk before the error.
-        let path = state.sessions().join("sess_thrash_storm").join("messages.json");
-        assert!(path.exists(), "history persisted before the break: {path:?}");
+        let path = state
+            .sessions()
+            .join("sess_thrash_storm")
+            .join("messages.json");
+        assert!(
+            path.exists(),
+            "history persisted before the break: {path:?}"
+        );
 
         let _ = std::fs::remove_dir_all(state.root());
     }
@@ -3233,7 +3251,10 @@ mod tests {
         .expect_err("error streak must break the session");
         match err {
             RunnerError::AntiThrashBreak { reason } => {
-                assert!(reason.contains("broken.py"), "reason names the file: {reason}");
+                assert!(
+                    reason.contains("broken.py"),
+                    "reason names the file: {reason}"
+                );
                 assert!(reason.contains('4'), "reason names the streak: {reason}");
             }
             other => panic!("expected AntiThrashBreak, got {other:?}"),
@@ -3259,12 +3280,52 @@ mod tests {
         let logger = EventLogger::new(&state, "sess_thrash_healthy");
         let engine = Arc::new(RecordingEngine::new(vec![
             comp("", vec![tc("h1", "read_file", r#"{"path":"a.rs"}"#)], None),
-            comp("", vec![tc("h2", "edit_file", r#"{"path":"a.rs","content":"fn a(){}"}"#)], None),
+            comp(
+                "",
+                vec![tc(
+                    "h2",
+                    "edit_file",
+                    r#"{"path":"a.rs","content":"fn a(){}"}"#,
+                )],
+                None,
+            ),
             comp("", vec![tc("h3", "read_file", r#"{"path":"a.rs"}"#)], None),
-            comp("", vec![tc("h4", "edit_file", r#"{"path":"b.rs","content":"fn b(){}"}"#)], None),
-            comp("", vec![tc("h5", "edit_file", r#"{"path":"c.rs","content":"fn c(){}"}"#)], None),
-            comp("", vec![tc("h6", "bash", r#"{"command":"cargo test --lib runner::"}"#)], None),
-            comp("", vec![tc("h7", "bash", r#"{"command":"cargo test --lib runner::"}"#)], None),
+            comp(
+                "",
+                vec![tc(
+                    "h4",
+                    "edit_file",
+                    r#"{"path":"b.rs","content":"fn b(){}"}"#,
+                )],
+                None,
+            ),
+            comp(
+                "",
+                vec![tc(
+                    "h5",
+                    "edit_file",
+                    r#"{"path":"c.rs","content":"fn c(){}"}"#,
+                )],
+                None,
+            ),
+            comp(
+                "",
+                vec![tc(
+                    "h6",
+                    "bash",
+                    r#"{"command":"cargo test --lib runner::"}"#,
+                )],
+                None,
+            ),
+            comp(
+                "",
+                vec![tc(
+                    "h7",
+                    "bash",
+                    r#"{"command":"cargo test --lib runner::"}"#,
+                )],
+                None,
+            ),
             comp("Done.", Vec::new(), None),
         ]));
         let engine_handle: Arc<dyn ChatEngine> = engine.clone();
@@ -3708,8 +3769,7 @@ mod tests {
 
         assert_eq!(res.status, "completed");
         assert_eq!(
-            res.final_text,
-            "done\n\n---\n\nCeiling report.",
+            res.final_text, "done\n\n---\n\nCeiling report.",
             "the ceiling turn keeps the sibling content alongside the finish summary"
         );
         assert_eq!(res.turns, 1);
@@ -3749,7 +3809,11 @@ mod tests {
         let (state, _guard) = tmp_state();
         let logger = EventLogger::new(&state, "sess_fin_7");
         let big_prompt = "x".repeat(3_700);
-        let engine = Arc::new(RecordingEngine::new(vec![comp("Final synthesis.", Vec::new(), Some(950))]));
+        let engine = Arc::new(RecordingEngine::new(vec![comp(
+            "Final synthesis.",
+            Vec::new(),
+            Some(950),
+        )]));
         let engine_handle: Arc<dyn ChatEngine> = engine.clone();
         let executor = MockExecutor {
             results: tokio::sync::Mutex::new(VecDeque::new()),
@@ -4220,13 +4284,15 @@ mod tests {
         assert_eq!(res.status, "completed");
         assert_eq!(res.final_text, "All done.");
         assert_eq!(
-            res.turns,
-            4,
+            res.turns, 4,
             "three nudged finish attempts plus the landing attempt"
         );
 
         let events = logger.read_all();
-        let nudges: Vec<_> = events.iter().filter(|e| e["type"] == "bg_finish_nudge").collect();
+        let nudges: Vec<_> = events
+            .iter()
+            .filter(|e| e["type"] == "bg_finish_nudge")
+            .collect();
         assert_eq!(nudges.len(), 3, "exactly three nudges fired: {events:?}");
         assert_eq!(nudges[0]["nudge"], 1);
         assert_eq!(nudges[0]["max"], 3);
@@ -4240,14 +4306,16 @@ mod tests {
                 .messages
                 .iter()
                 .any(|m| m.content.contains("(job-0, sleep 30)")),
-            "the nudge must list the active (job_id, command) pair: {:?}", calls[1].messages
+            "the nudge must list the active (job_id, command) pair: {:?}",
+            calls[1].messages
         );
         assert!(
             calls[1]
                 .messages
                 .iter()
                 .any(|m| m.content.contains("Nudge 1/3")),
-            "the nudge must carry the nudge counter: {:?}", calls[1].messages
+            "the nudge must carry the nudge counter: {:?}",
+            calls[1].messages
         );
 
         let _ = std::fs::remove_dir_all(state.root());
@@ -4456,7 +4524,10 @@ mod tests {
         let logger = EventLogger::new(&state, "sess_rat");
         let mut first = comp("", vec![tc("c1", "read_file", r#"{"path":"a.txt"}"#)], None);
         first.reasoning_content = Some("  deliberate then act  ".to_string());
-        let engine = Arc::new(RecordingEngine::new(vec![first, comp("Done.", Vec::new(), None)]));
+        let engine = Arc::new(RecordingEngine::new(vec![
+            first,
+            comp("Done.", Vec::new(), None),
+        ]));
         let engine_handle: Arc<dyn ChatEngine> = engine.clone();
         let executor = MockExecutor {
             results: tokio::sync::Mutex::new(vec!["file-a".to_string()].into()),
@@ -4520,7 +4591,10 @@ mod tests {
         let rationale = "\u{4e2d}".repeat(20_000);
         let mut c = comp("", vec![tc("c1", "read_file", r#"{"path":"a.txt"}"#)], None);
         c.reasoning_content = Some(rationale);
-        let engine = Arc::new(RecordingEngine::new(vec![c, comp("Done.", Vec::new(), None)]));
+        let engine = Arc::new(RecordingEngine::new(vec![
+            c,
+            comp("Done.", Vec::new(), None),
+        ]));
         let engine_handle: Arc<dyn ChatEngine> = engine.clone();
         let executor = MockExecutor {
             results: tokio::sync::Mutex::new(vec!["file-a".to_string()].into()),

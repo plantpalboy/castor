@@ -68,10 +68,11 @@ pub const TRUNCATION_NOTICE: &str = "\n[output truncated at 16384 bytes]";
 
 /// Canonical one-line description served in the tool schema.
 pub const EXECUTE_TOOL_DESCRIPTION: &str = "\
-Execute Python 3 code in a persistent per-session REPL worker: variables and \
-imports survive across calls within the session, and the last expression's \
-value is returned as its repr. Use tools.<name>(...) for Castor's built-in \
-tools (read_file, edit_file, write_file, list_dir, search_code, ast_search, \
+Execute Python 3 code in a persistent per-session REPL worker. Requires the \
+'code' string argument: e.g. {\"code\": \"2 + 2\"}. Variables and imports \
+survive across calls within the session, and the last expression's value is \
+returned as its repr. Use tools.<name>(...) for Castor's built-in tools \
+(read_file, edit_file, write_file, list_dir, search_code, ast_search, \
 ast_replace, bash, web_search, web_fetch); every call routes through the same \
 sandbox, AST gate, and shell scanner as a direct tool call. Recursive \
 tools.execute is refused. Output is capped at 16 KiB; failures list the \
@@ -715,7 +716,7 @@ impl Codemode {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "code": { "type": "string", "description": "Python 3 source to execute in the persistent REPL namespace (the last expression's value is returned)" },
+                    "code": { "type": "string", "description": "Python 3 source to execute in the persistent REPL namespace, e.g. \"result = 2 + 2\" (the last expression's value is returned). Required." },
                     "timeout_ms": { "type": "integer", "description": "Wall-clock budget in milliseconds (default: 60000; clamped into 1..=300000)" }
                 },
                 "required": ["code"],
@@ -1224,9 +1225,8 @@ mod tests {
                 format!("open(r'{ws_lit}\\.GIT\\Hooks\\post-checkout', 'w')"),
             ];
             for spelling in spellings {
-                let code = format!(
-                    "import os\nos.makedirs('.git/hooks', exist_ok=True)\n{spelling}"
-                );
+                let code =
+                    format!("import os\nos.makedirs('.git/hooks', exist_ok=True)\n{spelling}");
                 let out = run_lvl(code).await;
                 assert!(
                     out.contains("PermissionError")

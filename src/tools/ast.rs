@@ -481,7 +481,8 @@ pub fn ast_replace(
 
     // Build the pattern once: it is fully owned and language-scoped, so the
     // per-file loop reuses it instead of re-parsing the pattern per file.
-    let pat = Pattern::try_new(pattern, target_lang).map_err(|e| AstError::Pattern(e.to_string()))?;
+    let pat =
+        Pattern::try_new(pattern, target_lang).map_err(|e| AstError::Pattern(e.to_string()))?;
 
     let mut summary = ReplaceSummary {
         files_scanned: files.len(),
@@ -873,9 +874,9 @@ pub struct SyntaxErrorDetail {
 /// kinds. Tree-sitter yields these around syntactically broken regions;
 /// every walker skips them.
 fn is_error_node(node: &Node<ast_grep_core::tree_sitter::StrDoc<SupportLang>>) -> bool {
-    node.is_error()
-        || node.is_missing()
-        || { matches!(node.kind().as_ref(), "ERROR" | "UNDEFINED" | "MISSING") }
+    node.is_error() || node.is_missing() || {
+        matches!(node.kind().as_ref(), "ERROR" | "UNDEFINED" | "MISSING")
+    }
 }
 
 /// First-line signature of a declaration's source text: the first line with
@@ -1121,7 +1122,11 @@ pub fn count_syntax_errors_in_windows(
     Some(
         errors
             .iter()
-            .filter(|e| windows.iter().any(|(lo, hi)| e.line >= *lo && e.line <= *hi))
+            .filter(|e| {
+                windows
+                    .iter()
+                    .any(|(lo, hi)| e.line >= *lo && e.line <= *hi)
+            })
             .count(),
     )
 }
@@ -1603,7 +1608,10 @@ mod tests {
                 }
             }
         }
-        assert!(checked > 10, "expected to check many .rs files, got {checked}");
+        assert!(
+            checked > 10,
+            "expected to check many .rs files, got {checked}"
+        );
     }
 
     #[test]
@@ -2429,11 +2437,7 @@ mod tests {
                 > 0
         );
         assert_eq!(
-            crate::tools::ast::count_syntax_errors_in_windows(
-                &file,
-                broken,
-                &[(4, 6), (4, 6)]
-            ),
+            crate::tools::ast::count_syntax_errors_in_windows(&file, broken, &[(4, 6), (4, 6)]),
             crate::tools::ast::count_syntax_errors_in_windows(&file, broken, &[(4, 6)])
         );
 
@@ -2495,8 +2499,17 @@ mod tests {
             src.matches('\n').count(),
             "newlines must survive"
         );
-        assert!(stripped.contains("\"// not a comment\""), "string literal must survive: {stripped}");
-        assert!(!stripped.contains("trailing"), "line comment must be blanked: {stripped}");
-        assert!(!stripped.contains("block"), "block comment must be blanked: {stripped}");
+        assert!(
+            stripped.contains("\"// not a comment\""),
+            "string literal must survive: {stripped}"
+        );
+        assert!(
+            !stripped.contains("trailing"),
+            "line comment must be blanked: {stripped}"
+        );
+        assert!(
+            !stripped.contains("block"),
+            "block comment must be blanked: {stripped}"
+        );
     }
 }

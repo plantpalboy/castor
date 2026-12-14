@@ -436,6 +436,7 @@ impl CastorMcpServer {
             skills: params.skills,
             test_command: params.test_command,
             timeout_ms: params.timeout_ms,
+            overrides: Default::default(),
         };
 
         // Dispatch the job as an in-process worker task: no child process,

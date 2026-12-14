@@ -159,7 +159,6 @@ pub struct TaskRegistry {
 
 static TASK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-
 /// Sanitize session_id or prompt into a clean, concise slug.
 fn sanitize_slug(session_id: &str, prompt: &str) -> String {
     let trimmed = session_id.trim();
@@ -245,7 +244,8 @@ impl Inner {
             Err(_) => return,
         };
         tasks.retain(|_, (rec, cached_at)| {
-            !rec.status.is_terminal() || cached_at.is_none_or(|at| now.saturating_sub(at) < TERMINAL_CACHE_TTL_MS)
+            !rec.status.is_terminal()
+                || cached_at.is_none_or(|at| now.saturating_sub(at) < TERMINAL_CACHE_TTL_MS)
         });
     }
 }
@@ -331,7 +331,11 @@ impl TaskRegistry {
             ended_at: None,
         };
         self.save_to_disk(&rec)?;
-        self.inner.tasks.lock().await.insert(id.clone(), (rec, None));
+        self.inner
+            .tasks
+            .lock()
+            .await
+            .insert(id.clone(), (rec, None));
         self.inner.evict_expired_terminal(now);
         Ok(id)
     }
@@ -341,10 +345,19 @@ impl TaskRegistry {
         if let Ok(raw) = fs::read_to_string(self.task_path(id))
             && let Ok(rec) = serde_json::from_str::<TaskRecord>(&raw)
         {
-            self.inner.tasks.lock().await.insert(id.to_string(), (rec.clone(), None));
+            self.inner
+                .tasks
+                .lock()
+                .await
+                .insert(id.to_string(), (rec.clone(), None));
             return Some(rec);
         }
-        self.inner.tasks.lock().await.get(id).map(|(rec, _)| rec.clone())
+        self.inner
+            .tasks
+            .lock()
+            .await
+            .get(id)
+            .map(|(rec, _)| rec.clone())
     }
 
     /// Read a task's disk mirror, distinguishing the three execution signals:
@@ -624,6 +637,9 @@ impl TaskRegistry {
     /// - `executing` with *no* pid but a heartbeat older than 60 s → `failed` /
     ///   `"process terminated / system reboot"` (the worker died before it ever
     ///   stamped its identity; a 60 s grace covers a fresh transition).
+    /// - `queued` with a dead owner pid → `cancelled` /
+    ///   `"worker never started / process terminated"` immediately: a killed
+    ///   CLI process must not leave a permanent `QUEUED` ghost in the Trace UI.
     /// - `queued` with no pid whose `created_at` is older than 5 minutes →
     ///   `cancelled` / `"worker never started / process terminated"`.
     ///
@@ -653,6 +669,10 @@ impl TaskRegistry {
             if rec.status.is_terminal() {
                 continue;
             }
+            // Whether this scan actually changes the record: only a changed
+            // record is persisted and counted (an unchanged live task must not
+            // be rewritten on every boot reap).
+            let mut changed = false;
             match rec.status {
                 TaskStatus::Executing => {
                     let pid = rec.pid;
@@ -664,6 +684,7 @@ impl TaskRegistry {
                             rec.status = TaskStatus::Failed;
                             rec.reason = Some("process terminated / system reboot".into());
                             rec.ended_at = Some(now);
+                            changed = true;
                         }
                         // Live worker: never reap (avoids false-positiving a
                         // healthy long-running task).
@@ -678,28 +699,37 @@ impl TaskRegistry {
                             rec.status = TaskStatus::Failed;
                             rec.reason = Some("process terminated / system reboot".into());
                             rec.ended_at = Some(now);
+                            changed = true;
                         }
                     }
                 }
                 TaskStatus::Queued => {
-                    // A pid from another OS/pid namespace (shared state dir
-                    // read from WSL) is not probeable here; treat the record
-                    // like `reap_orphans` does and never let a foreign pid
-                    // keep (or falsely end) the task alive.
-                    if let Some(p) = rec.pid
-                        && crate::platform::pid_scope_is_local(rec.pid_scope.as_deref())
-                        && pid_alive(p)
-                    {
-                        continue;
+                    // Reap rules for a queued record:
+                    // - A *live local* owner pid: never reap (the worker may be
+                    //   about to claim its slot).
+                    // - A *dead local* owner pid: terminal now — a killed CLI
+                    //   run must not leave a permanent QUEUED ghost.
+                    // - No pid, or a foreign-scope pid that cannot be probed:
+                    //   the 5-minute stale-queue grace is the only protection,
+                    //   so reap once `created_at` is older than the grace.
+                    let local_scope = crate::platform::pid_scope_is_local(rec.pid_scope.as_deref());
+                    let dead_local_owner = matches!(
+                        rec.pid,
+                        Some(p) if local_scope && !pid_alive(p)
+                    );
+                    let unprobed_owner = rec.pid.is_none() || !local_scope;
+                    let stale_queue = now.saturating_sub(rec.created_at) >= STALE_QUEUED_MS;
+                    if dead_local_owner || (unprobed_owner && stale_queue) {
+                        rec.status = TaskStatus::Cancelled;
+                        rec.reason = Some("worker never started / process terminated".into());
+                        rec.ended_at = Some(now);
+                        changed = true;
                     }
-                    if now.saturating_sub(rec.created_at) < STALE_QUEUED_MS {
-                        continue;
-                    }
-                    rec.status = TaskStatus::Cancelled;
-                    rec.reason = Some("worker never started / process terminated".into());
-                    rec.ended_at = Some(now);
                 }
                 _ => continue,
+            }
+            if !changed {
+                continue;
             }
             match self.save_to_disk(&rec) {
                 Ok(()) => reaped += 1,
@@ -786,7 +816,6 @@ impl TaskRegistry {
         self.inner.evict_expired_terminal(now);
         Ok(snapshot)
     }
-
 }
 
 // ---------------------------------------------------------------------------
@@ -947,7 +976,11 @@ mod tests {
 
         // A subsequent non-terminal transition keeps the output.
         let rec = reg
-            .transition(&id, TaskStatus::Executing, Some("still running".to_string()))
+            .transition(
+                &id,
+                TaskStatus::Executing,
+                Some("still running".to_string()),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -1157,6 +1190,91 @@ mod tests {
                 assert_eq!(r.status, TaskStatus::Cancelled);
             }
             other => panic!("expected a reaped record, got {other:?}"),
+        }
+    }
+
+    /// A killed CLI run leaves a `queued` record stamped with a now-dead pid.
+    /// The disk reaper must transition it to `cancelled` immediately — a fresh
+    /// record with a dead owner must NOT wait out the 5-minute stale-queue
+    /// grace, or the Trace UI shows a permanent `QUEUED` ghost.
+    #[tokio::test]
+    async fn reap_orphans_disk_cancels_fresh_queued_task_with_dead_pid() {
+        let (state, _guard) = tmp_state();
+        let reg = TaskRegistry::new(&state);
+        let id = generate_task_id("sess_dead_queued", "p");
+        let now = now_ms();
+        write_raw_task(
+            &state,
+            &id,
+            &TaskRecord {
+                id: id.clone(),
+                status: TaskStatus::Queued,
+                reason: None,
+                output: None,
+                prompt: "p".into(),
+                cwd: "/tmp".into(),
+                session_id: "sess_dead_queued".into(),
+                pid: Some(dead_pid()),
+                pid_scope: Some(crate::platform::host_scope().to_string()),
+                heartbeat: now,
+                // Freshly created: well inside the 5-minute stale-queue grace.
+                created_at: now,
+                started_at: None,
+                ended_at: None,
+            },
+        );
+
+        assert_eq!(reg.reap_orphans_disk().await, 1);
+        match reg.read_disk(&id) {
+            DiskRead::Ok(r) => {
+                assert_eq!(r.status, TaskStatus::Cancelled);
+                assert_eq!(
+                    r.reason.as_deref(),
+                    Some("worker never started / process terminated")
+                );
+                assert!(r.ended_at.is_some());
+            }
+            other => panic!("expected a reaped record, got {other:?}"),
+        }
+
+        // Idempotent: a terminal record is never touched again.
+        assert_eq!(reg.reap_orphans_disk().await, 0);
+    }
+
+    /// The mirror image: a `queued` record whose owner pid is still alive is
+    /// never reaped, even long past the stale-queue grace (the worker may be
+    /// about to claim its slot).
+    #[tokio::test]
+    async fn reap_orphans_disk_keeps_queued_task_with_live_pid() {
+        let (state, _guard) = tmp_state();
+        let reg = TaskRegistry::new(&state);
+        let id = generate_task_id("sess_live_queued", "p");
+        let now = now_ms();
+        write_raw_task(
+            &state,
+            &id,
+            &TaskRecord {
+                id: id.clone(),
+                status: TaskStatus::Queued,
+                reason: None,
+                output: None,
+                prompt: "p".into(),
+                cwd: "/tmp".into(),
+                session_id: "sess_live_queued".into(),
+                pid: Some(std::process::id()),
+                pid_scope: Some(crate::platform::host_scope().to_string()),
+                heartbeat: now - 10 * 60_000,
+                created_at: now - 10 * 60_000,
+                started_at: None,
+                ended_at: None,
+            },
+        );
+        let n = reg.reap_orphans_disk().await;
+        eprintln!("id={id} reaped={n}");
+        assert_eq!(n, 0);
+        match reg.read_disk(&id) {
+            DiskRead::Ok(r) => assert_eq!(r.status, TaskStatus::Queued),
+            other => panic!("expected the record untouched, got {other:?}"),
         }
     }
 
@@ -1530,7 +1648,13 @@ mod tests {
         let id = reg.create("doomed", "/tmp", "s1").await.unwrap();
         let rx = reg.subscribe_terminal(&id).await;
         assert_eq!(
-            reg.inner.terminal_txs.lock().await.get(&id).unwrap().receiver_count(),
+            reg.inner
+                .terminal_txs
+                .lock()
+                .await
+                .get(&id)
+                .unwrap()
+                .receiver_count(),
             1
         );
         drop(rx);
@@ -1561,17 +1685,13 @@ mod tests {
         let (state, _guard) = tmp_state();
         let reg = TaskRegistry::new(&state);
         let id = reg.create("old", "/tmp", "s1").await.unwrap();
-        reg.transition(&id, TaskStatus::Completed, None).await.unwrap();
+        reg.transition(&id, TaskStatus::Completed, None)
+            .await
+            .unwrap();
 
         // Age the cached stamp past the TTL, then touch the registry.
         let stamp = now_ms().saturating_sub(TERMINAL_CACHE_TTL_MS + 1);
-        reg.inner
-            .tasks
-            .lock()
-            .await
-            .get_mut(&id)
-            .unwrap()
-            .1 = Some(stamp);
+        reg.inner.tasks.lock().await.get_mut(&id).unwrap().1 = Some(stamp);
         let id2 = reg.create("fresh", "/tmp", "s2").await.unwrap();
         assert!(
             !reg.inner.tasks.lock().await.contains_key(&id),

@@ -559,14 +559,10 @@ impl EngineClient {
             .model
             .clone()
             .ok_or(EngineError::MissingConfig { field: "model" })?;
-        let http = reqwest::Client::builder()
-            .tcp_keepalive(Some(std::time::Duration::from_secs(15)))
-            .connect_timeout(connect_timeout)
-            .build()
-            .map_err(|e| EngineError::Connect {
-                url: base_url.to_string(),
-                source: e,
-            })?;
+        let http = crate::engine::tls::build(|b| {
+            b.tcp_keepalive(Some(std::time::Duration::from_secs(15)))
+                .connect_timeout(connect_timeout)
+        });
         Ok(Self {
             http,
             base_url: base_url.to_string(),

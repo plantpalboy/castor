@@ -222,9 +222,8 @@ pub(crate) async fn run_reasoning_ceiling_salvage(
                             .find(|(idx, _, _)| *idx == i)
                             .map(|(_, _, raw)| raw.as_str())
                             .unwrap_or("");
-                        let error_text = crate::runner::messages::invalid_tool_arguments_message(
-                            &tc.name, raw,
-                        );
+                        let error_text =
+                            crate::runner::messages::invalid_tool_arguments_message(&tc.name, raw);
                         let _ = logger.append(serde_json::json!({
                             "type": "tool_result",
                             "turn": turns + 1,

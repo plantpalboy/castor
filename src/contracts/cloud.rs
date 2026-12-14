@@ -384,7 +384,10 @@ mod tests {
         // through the local peer.
         for (name, body) in [
             ("COWORKER_TOOL_DESCRIPTION", COWORKER_TOOL_DESCRIPTION),
-            ("COWORKER_TOOL_DESCRIPTION_AST", COWORKER_TOOL_DESCRIPTION_AST),
+            (
+                "COWORKER_TOOL_DESCRIPTION_AST",
+                COWORKER_TOOL_DESCRIPTION_AST,
+            ),
             ("TASK_TOOL_DESCRIPTION", TASK_TOOL_DESCRIPTION),
         ] {
             assert!(

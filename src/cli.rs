@@ -6,6 +6,7 @@ use crate::config;
 use crate::engine;
 #[cfg(feature = "mcp")]
 use crate::mcp;
+use crate::runner;
 use crate::state;
 use crate::task;
 use crate::telemetry;
@@ -21,6 +22,8 @@ pub struct Cli {
 pub enum Command {
     /// Run the MCP server (default subcommand)
     Mcp,
+    /// Run one headless agent task and print the result
+    Run(RunArgs),
     /// Run the status / long-poll HTTP server (singleton)
     Status {
         /// Override the state dir root
@@ -143,6 +146,47 @@ pub enum Command {
 }
 
 #[derive(Debug, clap::Args)]
+pub struct RunArgs {
+    /// Task prompt. `-` (or omitting it with piped stdin) reads the prompt
+    /// from stdin.
+    pub prompt: Option<String>,
+    /// Read the prompt from this file instead of the command line
+    #[arg(long)]
+    pub prompt_file: Option<String>,
+    /// Working directory for the task (default: current directory)
+    #[arg(long)]
+    pub cwd: Option<String>,
+    /// Engine model id (default: config/engine-detected)
+    #[arg(long)]
+    pub model: Option<String>,
+    /// OpenAI-compatible base URL (default: config)
+    #[arg(long)]
+    pub base_url: Option<String>,
+    /// API key for the base URL (default: config)
+    #[arg(long)]
+    pub api_key: Option<String>,
+    /// Disable the DGI decomposition gate for this run (in-memory only)
+    #[arg(long)]
+    pub no_dgi: bool,
+    /// Reasoning effort tier for the run
+    #[arg(long, value_parser = ["none", "low", "medium", "high"])]
+    pub reasoning_effort: Option<String>,
+    /// Wall-clock timeout for the whole run, in seconds
+    #[arg(long)]
+    pub timeout_secs: Option<u64>,
+    /// Sandbox level for tool execution this run
+    #[arg(long, value_parser = ["strict", "standard", "permissive"])]
+    pub sandbox: Option<String>,
+    /// Run against a throwaway state dir (removed on exit): zero `TaskGate`
+    /// contention with the host daemon and zero leftover state on disk.
+    #[arg(long)]
+    pub ephemeral: bool,
+    /// Output format: plain final text, or one JSON ledger-summary object
+    #[arg(long, value_parser = ["text", "json"], default_value = "text")]
+    pub format: String,
+}
+
+#[derive(Debug, clap::Args)]
 pub struct ConfigArgs {
     /// Print the effective config as JSON (secrets redacted, with provenance)
     #[arg(long)]
@@ -164,6 +208,396 @@ pub enum ConfigAction {
 /// Current wall-clock time as epoch milliseconds.
 fn now_epoch_ms() -> u64 {
     crate::platform::now_epoch_ms()
+}
+
+/// Resolve the headless-run prompt: the positional argument, `--prompt-file`,
+/// or stdin when the prompt is `-`/omitted and stdin is piped.
+fn resolve_run_prompt(args: &RunArgs) -> Result<String, String> {
+    if let Some(path) = &args.prompt_file {
+        return std::fs::read_to_string(path).map_err(|e| format!("--prompt-file {path}: {e}"));
+    }
+    match args.prompt.as_deref() {
+        Some(p) if p != "-" => Ok(p.to_string()),
+        _ => {
+            use std::io::{IsTerminal, Read};
+            if std::io::stdin().is_terminal() {
+                return Err(
+                    "no prompt: pass it as an argument, use --prompt-file, or pipe it on stdin"
+                        .to_string(),
+                );
+            }
+            let mut buf = String::new();
+            std::io::stdin()
+                .read_to_string(&mut buf)
+                .map_err(|e| format!("reading stdin prompt: {e}"))?;
+            Ok(buf)
+        }
+    }
+}
+
+/// A throwaway state dir for one `castor run --ephemeral` dispatch.
+///
+/// `CASTOR_STATE_DIR` is pinned to a fresh temp dir for the lifetime of the
+/// guard, so every state-derived path in the process (task registry, session
+/// ledger, `TaskGate` slot files, telemetry) lands inside it: the run never
+/// contends with a host daemon's gate and leaves nothing behind on exit.
+pub(crate) struct EphemeralState {
+    dir: tempfile::TempDir,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl EphemeralState {
+    /// Create the temp state dir and point `CASTOR_STATE_DIR` at it.
+    ///
+    /// # Safety (caller)
+    /// Must not race other env mutations; `castor run` is a single-dispatch
+    /// CLI process, so nothing else reads the environment here.
+    pub(crate) fn new() -> Result<Self, std::io::Error> {
+        let dir = tempfile::tempdir().map_err(std::io::Error::other)?;
+        let previous = std::env::var_os("CASTOR_STATE_DIR");
+        // SAFETY: single-threaded CLI entry point; no concurrent env reader.
+        unsafe { std::env::set_var("CASTOR_STATE_DIR", dir.path()) };
+        Ok(Self { dir, previous })
+    }
+
+    /// The temp state dir root.
+    pub(crate) fn path(&self) -> &std::path::Path {
+        self.dir.path()
+    }
+}
+
+impl Drop for EphemeralState {
+    fn drop(&mut self) {
+        // SAFETY: the guard outlives every state consumer in the process.
+        unsafe {
+            match &self.previous {
+                Some(v) => std::env::set_var("CASTOR_STATE_DIR", v),
+                None => std::env::remove_var("CASTOR_STATE_DIR"),
+            }
+        }
+    }
+}
+
+/// Cancel this run's task record when the process exits without reaching a
+/// terminal state (a killed CLI, a panic, or an early return). A record left
+/// `queued`/`executing` after its owner died is a ghost in the Trace UI, so
+/// the reaper must find it terminal, not pending.
+struct CancelOnExit {
+    state: state::StateDir,
+    task_id: String,
+}
+
+impl CancelOnExit {
+    /// Arm the guard, then run `f`. On any path that leaves the task record
+    /// non-terminal, cancel it with `reason`.
+    async fn guard_and_run<F, Fut>(
+        state: &state::StateDir,
+        task_id: &str,
+        reason: &'static str,
+        f: F,
+    ) -> Fut::Output
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future,
+    {
+        let guard = CancelOnExit {
+            state: state.clone(),
+            task_id: task_id.to_string(),
+        };
+        let out = f().await;
+        guard.settle(reason).await;
+        out
+    }
+
+    /// Idempotent: cancel only while the record is still non-terminal.
+    async fn settle(&self, reason: &'static str) {
+        let registry = task::registry::TaskRegistry::new(&self.state);
+        let Some(rec) = registry.get(&self.task_id).await else {
+            return;
+        };
+        if rec.status.is_terminal() {
+            return;
+        }
+        let _ = registry
+            .cancel(&self.task_id, Some(reason.to_string()))
+            .await;
+    }
+}
+
+impl Drop for CancelOnExit {
+    fn drop(&mut self) {
+        // Best-effort synchronous cancel for the paths `settle` cannot cover
+        // (panic unwinding, process abort): a stale `queued` record with a
+        // dead pid is reaped by `TaskRegistry::reap_orphans_disk`, but closing
+        // it here keeps the Trace UI honest immediately.
+        let state = self.state.clone();
+        let task_id = self.task_id.clone();
+        std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            rt.block_on(async move {
+                let registry = task::registry::TaskRegistry::new(&state);
+                if registry
+                    .get(&task_id)
+                    .await
+                    .is_some_and(|r| !r.status.is_terminal())
+                {
+                    let _ = registry
+                        .cancel(
+                            &task_id,
+                            Some("client exited before the task finished".into()),
+                        )
+                        .await;
+                }
+            });
+        })
+        .join()
+        .ok();
+    }
+}
+
+/// Build the job spec for a headless run: config overrides from the CLI
+/// flags, prompt resolution, and task registration.
+async fn build_run_spec(args: &RunArgs) -> Result<(state::StateDir, mcp::worker::JobSpec), String> {
+    let prompt = resolve_run_prompt(args)?;
+    if prompt.trim().is_empty() {
+        return Err("the prompt is empty".to_string());
+    }
+    let cwd = match &args.cwd {
+        Some(c) => crate::platform::to_host_path(c),
+        None => std::env::current_dir().map_err(|e| format!("current dir: {e}"))?,
+    };
+    if !cwd.is_dir() {
+        return Err(format!("cwd '{}' is not a directory", cwd.display()));
+    }
+    if let Some(e) = args.reasoning_effort.as_deref() {
+        mcp::validate_reasoning_effort(Some(e)).map_err(|e| format!("--reasoning-effort: {e}"))?;
+    }
+    let sandbox_level = match args.sandbox.as_deref() {
+        Some("strict") => Some(config::SandboxLevel::Strict),
+        Some("standard") => Some(config::SandboxLevel::Standard),
+        Some("permissive") => Some(config::SandboxLevel::Permissive),
+        Some(other) => return Err(format!("--sandbox: unknown level '{other}'")),
+        None => None,
+    };
+    let loaded = config::load().map_err(|e| format!("config: {e}"))?;
+    let state = state::StateDir::from_config(&loaded.config);
+    state
+        .ensure()
+        .map_err(|e| format!("state dir {}: {e}", state.root().display()))?;
+    let session_id = format!("castor_session_{}", crate::platform::now_epoch_ms());
+    let registry = task::registry::TaskRegistry::new(&state);
+    let task_id = registry
+        .create(&prompt, cwd.display().to_string(), &session_id)
+        .await
+        .map_err(|e| format!("task registration: {e}"))?;
+    let overrides = mcp::worker::ConfigOverrides {
+        model: args.model.clone(),
+        base_url: args.base_url.clone(),
+        api_key: args.api_key.clone(),
+        dgi_enabled: args.no_dgi.then_some(false),
+        sandbox_level,
+    };
+    let spec = mcp::worker::JobSpec {
+        task_id: task_id.clone(),
+        prompt: prompt.clone(),
+        cwd: cwd.display().to_string(),
+        session_id: session_id.clone(),
+        reasoning_effort: args.reasoning_effort.clone(),
+        extensions: None,
+        skills: None,
+        test_command: None,
+        timeout_ms: args.timeout_secs.map(|s| s.saturating_mul(1000)),
+        overrides,
+    };
+    Ok((state, spec))
+}
+
+/// Extract the machine-readable run summary from the session ledger plus the
+/// task record. Token counts are exact engine-reported sums over the
+/// session's `dispatch` events; absent engine metrics are reported as `null`
+/// (never estimated).
+fn ledger_summary(
+    logger: &runner::events::EventLogger,
+    rec: &task::registry::TaskRecord,
+    session_id: &str,
+    task_id: &str,
+    wall_ms: u64,
+    boot_ms: Option<u64>,
+    runner_error: Option<&str>,
+) -> serde_json::Value {
+    let mut turns = 0u64;
+    let mut prompt_tokens: Option<u64> = None;
+    let mut cached_tokens: Option<u64> = None;
+    let mut completion_tokens: Option<u64> = None;
+    let mut reasoning_tokens: Option<u64> = None;
+    let mut tps_sum = 0f64;
+    let mut tps_count = 0u64;
+    let mut tool_calls = 0u64;
+    let mut tool_errors = 0u64;
+    let mut final_status: Option<String> = None;
+    let mut final_text = String::new();
+    for event in logger.read_all() {
+        match event.get("type").and_then(serde_json::Value::as_str) {
+            Some("dispatch") => {
+                turns += 1;
+                let metrics = &event["metrics"];
+                let bump = |slot: &mut Option<u64>, key: &str| {
+                    if let Some(v) = metrics.get(key).and_then(serde_json::Value::as_u64) {
+                        *slot = Some(slot.unwrap_or(0).saturating_add(v));
+                    }
+                };
+                bump(&mut prompt_tokens, "prompt_tokens");
+                bump(&mut cached_tokens, "cached_tokens");
+                bump(&mut completion_tokens, "completion_tokens");
+                bump(&mut reasoning_tokens, "reasoning_tokens");
+                if let Some(t) = metrics
+                    .get("tokens_per_sec")
+                    .and_then(serde_json::Value::as_f64)
+                {
+                    tps_sum += t;
+                    tps_count += 1;
+                }
+                tool_calls += event
+                    .get("tool_calls")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|a| a.len() as u64)
+                    .unwrap_or(0);
+            }
+            Some("tool_result") => {
+                if event
+                    .get("is_error")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    tool_errors += 1;
+                }
+            }
+            Some("final") => {
+                final_status = event
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+                final_text = event
+                    .get("final_text")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+            }
+            _ => {}
+        }
+    }
+    let exit_code = match rec.status {
+        task::registry::TaskStatus::Completed
+        | task::registry::TaskStatus::CompletedWithSalvage => 0,
+        _ => 1,
+    };
+    let output = match &rec.output {
+        Some(o) if !o.is_empty() => o.clone(),
+        _ => final_text,
+    };
+    let error = match &rec.status {
+        task::registry::TaskStatus::Completed
+        | task::registry::TaskStatus::CompletedWithSalvage => rec.reason.clone(),
+        _ => Some(
+            rec.reason
+                .clone()
+                .or_else(|| runner_error.map(str::to_string))
+                .unwrap_or_else(|| format!("task ended with status {}", rec.status)),
+        ),
+    };
+    serde_json::json!({
+        "session_id": session_id,
+        "task_id": task_id,
+        "status": rec.status.to_string(),
+        "output": output,
+        "error": error,
+        "wall_ms": wall_ms,
+        "boot_ms": boot_ms,
+        "turns": turns,
+        "prompt_tokens": prompt_tokens,
+        "cached_tokens": cached_tokens,
+        "completion_tokens": completion_tokens,
+        "reasoning_tokens": reasoning_tokens,
+        "decode_tps": if tps_count > 0 { Some(tps_sum / tps_count as f64) } else { None },
+        "tool_calls": tool_calls,
+        "tool_errors": tool_errors,
+        "exit_code": exit_code,
+        "final_status": final_status,
+    })
+}
+
+/// Execute one headless `castor run` dispatch and print the result. Returns
+/// the process exit code: non-zero when the task failed, errored, was
+/// cancelled, or was rejected.
+async fn run_headless(args: &RunArgs) -> Result<i32, Box<dyn std::error::Error>> {
+    // `--ephemeral`: pin `CASTOR_STATE_DIR` to a throwaway temp dir for the
+    // whole dispatch. Every state-derived path (task registry, session ledger,
+    // `TaskGate` slot files) then lands inside it, so the run never contends
+    // with a host daemon's gate and leaves nothing behind when the guard drops.
+    let ephemeral = args.ephemeral.then(EphemeralState::new).transpose()?;
+    if let Some(e) = &ephemeral {
+        eprintln!("castor: ephemeral state dir {}", e.path().display());
+    }
+    let (state, spec) = build_run_spec(args).await?;
+    let session_id = spec.session_id.clone();
+    let task_id = spec.task_id.clone();
+    let started = std::time::Instant::now();
+    // A killed or panicked run must not leave a `queued`/`executing` ghost:
+    // the guard cancels the record if the dispatch never reached a terminal
+    // state.
+    let result = CancelOnExit::guard_and_run(&state, &task_id, "client run aborted", || async {
+        mcp::worker::run_job(&spec).await
+    })
+    .await;
+    let wall_ms = started.elapsed().as_millis() as u64;
+    let registry = task::registry::TaskRegistry::new(&state);
+    let rec = registry.get(&task_id).await;
+    let logger = runner::events::EventLogger::new(&state, &session_id);
+    let boot_ms = logger
+        .read_all()
+        .iter()
+        .rev()
+        .find(|e| e.get("type").and_then(serde_json::Value::as_str) == Some("dispatch_boot"))
+        .and_then(|e| e.get("total_boot_ms").and_then(serde_json::Value::as_u64));
+    let succeeded = result.is_ok();
+    let runner_error = result.as_ref().err().map(|e| e.to_string());
+    match (&args.format[..], &result) {
+        ("json", _) => {
+            let rec = rec
+                .as_ref()
+                .ok_or_else(|| format!("task record '{task_id}' vanished"))?;
+            let summary = ledger_summary(
+                &logger,
+                rec,
+                &session_id,
+                &task_id,
+                wall_ms,
+                boot_ms,
+                runner_error.as_deref(),
+            );
+            println!("{}", serde_json::to_string(&summary)?);
+        }
+        (_, Ok(text)) => println!("{text}"),
+        (_, Err(_)) => {
+            if let Some(msg) = &runner_error {
+                eprintln!("castor: {msg}");
+            }
+        }
+    }
+    let ok = succeeded
+        && rec.as_ref().is_some_and(|r| {
+            matches!(
+                r.status,
+                task::registry::TaskStatus::Completed
+                    | task::registry::TaskStatus::CompletedWithSalvage
+            )
+        });
+    Ok(i32::from(!ok))
 }
 
 /// Default listen port of the `castor trace` visualizer web server.
@@ -270,6 +704,13 @@ pub async fn run_server(
                 format!("unhealthy: {detail}")
             };
             Ok((line, healthy))
+        }
+        // The CLI start action manages locally-launched engines: a config
+        // carrying BOTH a `launch_command` and a `base_url` is the managed
+        // pattern (the engine is launched locally and serves at `base_url`);
+        // a base_url alone names an external engine and is refused.
+        "start" if config.base_url.is_some() && config.effective_launch_command().is_none() => {
+            Err("server: a configured base_url names an external engine; `server start` manages only locally-launched engines".to_string())
         }
         "start" => match lc.boot().await {
             Ok(()) => Ok(("engine booted".to_string(), true)),
@@ -595,6 +1036,12 @@ pub async fn run_with(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
             res?;
         }
+        Command::Run(args) => {
+            let code = run_headless(&args).await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
         Command::Status { state_dir, port } => {
             let loaded = config::load().map_err(|e| format!("config: {e}"))?;
             let state = match state_dir {
@@ -884,6 +1331,290 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn run_subcommand_parses_full_flag_set() {
+        let cli = Cli::parse_from([
+            "castor",
+            "run",
+            "do the thing",
+            "--cwd",
+            "/tmp",
+            "--model",
+            "m1",
+            "--base-url",
+            "http://127.0.0.1:9/v1",
+            "--api-key",
+            "k",
+            "--no-dgi",
+            "--reasoning-effort",
+            "high",
+            "--timeout-secs",
+            "120",
+            "--sandbox",
+            "strict",
+            "--format",
+            "json",
+            "--ephemeral",
+        ]);
+        let Some(Command::Run(args)) = cli.command else {
+            panic!("run subcommand must parse");
+        };
+        assert_eq!(args.prompt.as_deref(), Some("do the thing"));
+        assert_eq!(args.cwd.as_deref(), Some("/tmp"));
+        assert_eq!(args.model.as_deref(), Some("m1"));
+        assert_eq!(args.base_url.as_deref(), Some("http://127.0.0.1:9/v1"));
+        assert_eq!(args.api_key.as_deref(), Some("k"));
+        assert!(args.no_dgi);
+        assert_eq!(args.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(args.timeout_secs, Some(120));
+        assert_eq!(args.sandbox.as_deref(), Some("strict"));
+        assert_eq!(args.format, "json");
+        assert!(args.ephemeral);
+    }
+
+    #[test]
+    fn run_ephemeral_flag_parses_and_defaults_off() {
+        // Default: the run uses the host state dir (no flag).
+        let cli = Cli::parse_from(["castor", "run", "x"]);
+        let Some(Command::Run(args)) = cli.command else {
+            panic!("run subcommand must parse");
+        };
+        assert!(!args.ephemeral);
+
+        let cli = Cli::parse_from(["castor", "run", "--ephemeral", "x"]);
+        let Some(Command::Run(args)) = cli.command else {
+            panic!("run subcommand must parse");
+        };
+        assert!(args.ephemeral);
+        assert_eq!(args.prompt.as_deref(), Some("x"));
+    }
+
+    #[tokio::test]
+    async fn ephemeral_state_pins_and_restores_the_state_dir_env() {
+        use crate::config::ENV_LOCK as SHARED_ENV_LOCK;
+        let _lock = SHARED_ENV_LOCK.lock().await;
+        let prev = std::env::var_os("CASTOR_STATE_DIR");
+        // SAFETY: the lock above serializes every env-mutating test.
+        unsafe {
+            std::env::remove_var("CASTOR_STATE_DIR");
+        }
+        let root;
+        {
+            let ep = super::EphemeralState::new().expect("temp dir must be creatable");
+            root = ep.path().to_path_buf();
+            assert!(
+                root.exists(),
+                "the ephemeral state dir must exist on creation"
+            );
+            // The env pin is what makes every state-derived path land inside it.
+            assert_eq!(
+                std::env::var_os("CASTOR_STATE_DIR").as_deref(),
+                Some(root.as_os_str())
+            );
+            // A state dir built from the effective config resolves into the
+            // temp dir, never the host `~/.castor`.
+            let loaded = config::load().expect("config must load");
+            assert_eq!(loaded.config.state_dir, root);
+        }
+        // Drop restored the previous (unset) value.
+        assert_eq!(std::env::var_os("CASTOR_STATE_DIR"), None);
+        assert!(
+            !root.exists(),
+            "the ephemeral state dir must be removed on drop"
+        );
+        // SAFETY: still under the lock.
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var("CASTOR_STATE_DIR", v),
+                None => std::env::remove_var("CASTOR_STATE_DIR"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_on_exit_cancels_a_non_terminal_task_record() {
+        let (dir, _guard) = clean_tmp_dir();
+        let state = state::StateDir::new(&dir);
+        state.ensure().unwrap();
+        let registry = task::registry::TaskRegistry::new(&state);
+        let id = registry
+            .create("p", dir.to_str().unwrap(), "s")
+            .await
+            .unwrap();
+        assert_eq!(
+            registry.get(&id).await.unwrap().status,
+            task::registry::TaskStatus::Queued
+        );
+
+        // The guarded future never reaches a terminal state: the guard must
+        // cancel the record on the way out.
+        let out =
+            super::CancelOnExit::guard_and_run(&state, &id, "test abort", || async { "ran" }).await;
+        assert_eq!(out, "ran");
+        let rec = registry.get(&id).await.unwrap();
+        assert_eq!(rec.status, task::registry::TaskStatus::Cancelled);
+        assert_eq!(rec.reason.as_deref(), Some("test abort"));
+    }
+
+    #[tokio::test]
+    async fn cancel_on_exit_leaves_a_terminal_record_untouched() {
+        let (dir, _guard) = clean_tmp_dir();
+        let state = state::StateDir::new(&dir);
+        state.ensure().unwrap();
+        let registry = task::registry::TaskRegistry::new(&state);
+        let id = registry
+            .create("p", dir.to_str().unwrap(), "s")
+            .await
+            .unwrap();
+        registry
+            .transition(&id, task::registry::TaskStatus::Completed, None)
+            .await
+            .unwrap();
+
+        super::CancelOnExit::guard_and_run(&state, &id, "must not apply", || async {}).await;
+        let rec = registry.get(&id).await.unwrap();
+        assert_eq!(rec.status, task::registry::TaskStatus::Completed);
+        assert_eq!(rec.reason, None);
+    }
+
+    #[test]
+    fn run_subcommand_defaults_and_rejects_bad_enums() {
+        let cli = Cli::parse_from(["castor", "run", "-"]);
+        let Some(Command::Run(args)) = cli.command else {
+            panic!("run subcommand must parse");
+        };
+        assert_eq!(args.prompt.as_deref(), Some("-"));
+        assert_eq!(args.format, "text");
+        assert!(!args.no_dgi);
+        assert_eq!(args.timeout_secs, None);
+        // Unknown sandbox / format / effort tiers are rejected at parse time.
+        assert!(Cli::try_parse_from(["castor", "run", "x", "--sandbox", "loose"]).is_err());
+        assert!(Cli::try_parse_from(["castor", "run", "x", "--format", "yaml"]).is_err());
+        assert!(
+            Cli::try_parse_from(["castor", "run", "x", "--reasoning-effort", "maximum"]).is_err()
+        );
+    }
+
+    #[test]
+    fn run_no_dgi_override_disables_the_gate_in_memory() {
+        // `--no-dgi` maps to `dgi_enabled: Some(false)` in the override, and
+        // applying it flips the gate off without touching anything else.
+        let overrides = mcp::worker::ConfigOverrides {
+            model: None,
+            base_url: None,
+            api_key: None,
+            dgi_enabled: Some(false),
+            sandbox_level: None,
+        };
+        let mut config = config::Config {
+            dgi_enabled: true,
+            ..config::load_isolated_defaults()
+                .expect("defaults load")
+                .config
+        };
+        crate::config::remove_isolated_cfg_dir(&config.state_dir);
+        overrides.apply(&mut config);
+        assert!(!config.dgi_enabled);
+        // Without the override nothing changes.
+        let mut config2 = config::Config {
+            dgi_enabled: true,
+            ..config::load_isolated_defaults()
+                .expect("defaults load")
+                .config
+        };
+        crate::config::remove_isolated_cfg_dir(&config2.state_dir);
+        mcp::worker::ConfigOverrides::default().apply(&mut config2);
+        assert!(config2.dgi_enabled);
+    }
+
+    #[test]
+    fn ledger_summary_extracts_token_counts_and_exit_code() {
+        let (state_dir, _guard) = clean_tmp_dir();
+        let state = state::StateDir::new(&state_dir);
+        let logger = runner::events::EventLogger::new(&state, "sess_sum");
+        logger
+            .append(serde_json::json!({"type": "dispatch", "tool_calls": [{"name": "read_file"}], "metrics": {"prompt_tokens": 100, "cached_tokens": 80, "completion_tokens": 20, "reasoning_tokens": 5, "tokens_per_sec": 300.0}}))
+            .unwrap();
+        logger
+            .append(serde_json::json!({"type": "dispatch", "tool_calls": [{"name": "bash"}, {"name": "bash"}], "metrics": {"prompt_tokens": 50, "completion_tokens": 10, "tokens_per_sec": 100.0}}))
+            .unwrap();
+        logger
+            .append(serde_json::json!({"type": "tool_result", "is_error": true}))
+            .unwrap();
+        logger
+            .append(serde_json::json!({"type": "final", "status": "completed", "final_text": "the answer"}))
+            .unwrap();
+        let rec = task::registry::TaskRecord {
+            id: "t1".into(),
+            status: task::registry::TaskStatus::Completed,
+            reason: None,
+            output: Some("the answer".into()),
+            prompt: "p".into(),
+            cwd: ".".into(),
+            session_id: "sess_sum".into(),
+            pid: None,
+            pid_scope: None,
+            heartbeat: 0,
+            created_at: 0,
+            started_at: None,
+            ended_at: None,
+        };
+        let summary = ledger_summary(&logger, &rec, "sess_sum", "t1", 1234, Some(56), None);
+        assert_eq!(summary["session_id"], serde_json::json!("sess_sum"));
+        assert_eq!(summary["task_id"], serde_json::json!("t1"));
+        assert_eq!(summary["status"], serde_json::json!("completed"));
+        assert_eq!(summary["output"], serde_json::json!("the answer"));
+        assert_eq!(summary["wall_ms"], serde_json::json!(1234));
+        assert_eq!(summary["boot_ms"], serde_json::json!(56));
+        assert_eq!(summary["turns"], serde_json::json!(2));
+        assert_eq!(summary["prompt_tokens"], serde_json::json!(150));
+        assert_eq!(summary["cached_tokens"], serde_json::json!(80));
+        assert_eq!(summary["completion_tokens"], serde_json::json!(30));
+        assert_eq!(summary["reasoning_tokens"], serde_json::json!(5));
+        assert_eq!(summary["decode_tps"], serde_json::json!(200.0));
+        assert_eq!(summary["tool_calls"], serde_json::json!(3));
+        assert_eq!(summary["tool_errors"], serde_json::json!(1));
+        assert_eq!(summary["exit_code"], serde_json::json!(0));
+        // A failed record exits non-zero.
+        let failed = task::registry::TaskRecord {
+            status: task::registry::TaskStatus::Failed,
+            output: None,
+            ..rec.clone()
+        };
+        let summary = ledger_summary(&logger, &failed, "sess_sum", "t1", 1, None, None);
+        assert_eq!(summary["exit_code"], serde_json::json!(1));
+        assert!(summary["boot_ms"].is_null());
+        // Clean completed records report `error: null`.
+        assert_eq!(
+            ledger_summary(&logger, &rec, "sess_sum", "t1", 1, None, None)["error"],
+            serde_json::json!(null)
+        );
+        // A failed record with no reason still carries a non-empty `error`
+        // (runner errors or a status fallback) — never a silent "".
+        let failed_err = ledger_summary(&logger, &failed, "sess_sum", "t1", 1, None, None);
+        assert_eq!(
+            failed_err["error"],
+            serde_json::json!("task ended with status failed")
+        );
+        // The task record's terminal reason is surfaced verbatim.
+        let failed_with_reason = task::registry::TaskRecord {
+            reason: Some("connection refused".into()),
+            ..failed.clone()
+        };
+        assert_eq!(
+            ledger_summary(
+                &logger,
+                &failed_with_reason,
+                "sess_sum",
+                "t1",
+                1,
+                None,
+                None
+            )["error"],
+            serde_json::json!("connection refused")
+        );
+    }
+
     static CLEAN_TMP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
     fn clean_tmp_dir() -> (std::path::PathBuf, crate::platform::TempDirGuard) {
@@ -998,6 +1729,23 @@ mod tests {
         assert!(err.contains("unknown action"), "{err}");
 
         let _ = std::fs::remove_dir_all(state.root());
+    }
+
+    /// A `base_url` with no `launch_command` is a typed refusal at the CLI
+    /// boundary: `server start` manages only locally-launched engines.
+    #[tokio::test]
+    async fn run_server_start_refuses_external_base_url_without_launch_command() {
+        let (state_dir, _guard) = clean_tmp_dir();
+        let state = state::StateDir::new(state_dir);
+        let _ = state.ensure();
+        let mut cfg = server_test_config(&state, 1);
+        cfg.base_url = Some("http://127.0.0.1:1/v1".into());
+        let err = run_server("start", &cfg, &state, false).await.unwrap_err();
+        assert!(err.contains("external engine"), "{err}");
+        assert!(
+            !state.root().join("engine.pid").exists(),
+            "a refused start must never record engine ownership"
+        );
     }
 
     #[tokio::test]
@@ -1299,12 +2047,12 @@ mod tests {
         let (dir, _guard) = install_tmp_dir();
         let cfg = dir.join("mcp_config.json");
         let foreign = if cfg!(windows) {
-            r#"{"mcpServers":{"castor":{"command":"/home/apath/castor/target/release/castor","args":["mcp"]}}}"#
+            r#"{"mcpServers":{"castor":{"command":"/home/foreign_other_user/castor/target/release/castor","args":["mcp"]}}}"#
         } else {
             // Backslashes are escaped (`\\`) so the fixture is valid JSON on
             // every platform: the command value is a Windows path, encoded
             // the way any JSON writer would encode it.
-            r#"{"mcpServers":{"castor":{"command":"C:\\usecastor\\castor\\target\\release\\castor.exe","args":["mcp"]}}}"#
+            r#"{"mcpServers":{"castor":{"command":"C:\\Windows\\System32\\not_a_castor.exe","args":["mcp"]}}}"#
         };
         std::fs::write(&cfg, foreign).unwrap();
         run_install("antigravity", Some(&cfg)).unwrap();
@@ -1313,8 +2061,11 @@ mod tests {
         let spec = &parsed["mcpServers"]["castor"];
         assert_eq!(spec["args"], serde_json::json!(["mcp"]));
         let cmd = spec["command"].as_str().unwrap();
+        // The foreign registration is replaced by this host's own binary;
+        // assert on the foreign path itself (never a host-specific path —
+        // test binaries live in many places on every OS).
         assert!(
-            !cmd.contains("apath"),
+            !cmd.contains("foreign_other_user") && !cmd.to_lowercase().contains("not_a_castor"),
             "foreign command must be replaced: {cmd}"
         );
         let _ = std::fs::remove_dir_all(&dir);

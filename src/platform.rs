@@ -224,7 +224,8 @@ pub fn normalize_cmd_command(cmd: &str) -> String {
     let head = parts.next().unwrap_or("");
     let rest = parts.next().map(str::trim_start).unwrap_or("");
     let head_base = head.rsplit(['/', '\\']).next().unwrap_or(head);
-    let head_is_cmd = head_base.eq_ignore_ascii_case("cmd") || head_base.eq_ignore_ascii_case("cmd.exe");
+    let head_is_cmd =
+        head_base.eq_ignore_ascii_case("cmd") || head_base.eq_ignore_ascii_case("cmd.exe");
     if head_is_cmd {
         let mut rest_parts = rest.splitn(2, char::is_whitespace);
         let flag = rest_parts.next().unwrap_or("");
@@ -930,10 +931,7 @@ D:\\Tools\\Git\\bin\\bash.exe\r\n";
             normalize_cmd_command("cmd /c D:\\LLM\\start.bat"),
             "D:\\LLM\\start.bat"
         );
-        assert_eq!(
-            normalize_cmd_command("cmd.exe /c echo hi"),
-            "echo hi"
-        );
+        assert_eq!(normalize_cmd_command("cmd.exe /c echo hi"), "echo hi");
         assert_eq!(normalize_cmd_command("CMD /C x.bat"), "x.bat");
         assert_eq!(normalize_cmd_command("cmd /k stay.exe"), "stay.exe");
         // Bare /c without a cmd head is left untouched.
@@ -1053,7 +1051,9 @@ D:\\Tools\\Git\\bin\\bash.exe\r\n";
         let exe = wsl_exe();
         assert_eq!(exe.file_name().and_then(|s| s.to_str()), Some("wsl.exe"));
         assert_eq!(
-            exe.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()),
+            exe.parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str()),
             Some("System32")
         );
         let root = std::env::var_os("SystemRoot").map(std::path::PathBuf::from);
@@ -1093,7 +1093,10 @@ D:\\Tools\\Git\\bin\\bash.exe\r\n";
         assert_eq!(
             candidates,
             vec![
-                std::path::PathBuf::from("pf").join("Git").join("bin").join("bash.exe"),
+                std::path::PathBuf::from("pf")
+                    .join("Git")
+                    .join("bin")
+                    .join("bash.exe"),
                 std::path::PathBuf::from("pf")
                     .join("Git")
                     .join("usr")

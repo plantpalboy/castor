@@ -528,7 +528,11 @@ async fn gate_http_failure_preserves_status_and_body() {
         PROBE_TIMEOUT,
         castor::mcp::dgi::evaluate_configured_model_probe(
             &fixture.config,
-            fixture.config.model.as_deref().expect("fixture pins a model"),
+            fixture
+                .config
+                .model
+                .as_deref()
+                .expect("fixture pins a model"),
             "task",
             &reqwest::Client::new(),
         ),
@@ -580,7 +584,11 @@ async fn constrained_gate_validates_verdicts_and_request() {
             PROBE_TIMEOUT,
             castor::mcp::dgi::evaluate_configured_model_probe(
                 &fixture.config,
-                fixture.config.model.as_deref().expect("fixture pins a model"),
+                fixture
+                    .config
+                    .model
+                    .as_deref()
+                    .expect("fixture pins a model"),
                 "task",
                 &reqwest::Client::new(),
             ),
@@ -733,7 +741,11 @@ async fn live_existing_engine_tool_round_trip() {
         .unwrap();
     let verdict = castor::mcp::dgi::evaluate_configured_model_probe(
         &fixture.config,
-        fixture.config.model.as_deref().expect("fixture pins a model"),
+        fixture
+            .config
+            .model
+            .as_deref()
+            .expect("fixture pins a model"),
         "Use the get_number tool to retrieve a number and report it.",
         &http,
     )
@@ -821,12 +833,10 @@ async fn test_lifecycle_management_is_launch_command_only() {
     // derives `is_managed` strictly from `Config::effective_launch_command`
     // against a live `/v1/models` endpoint — never from an engine product
     // name or any other field.
-    let base = mock(
-        Router::new().route(
-            "/v1/models",
-            get(|| async { Json(json!({"data":[{"id":"fixture"}]})) }),
-        ),
-    )
+    let base = mock(Router::new().route(
+        "/v1/models",
+        get(|| async { Json(json!({"data":[{"id":"fixture"}]})) }),
+    ))
     .await;
     let mut cfg = Fixture::new(&base).config.clone();
     cfg.launch_command = None;

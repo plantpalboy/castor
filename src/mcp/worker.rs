@@ -45,7 +45,7 @@ use crate::tools::extensions::ExtensionBridge;
 
 /// A dispatched job specification, consumed directly by the in-process
 /// worker task (no serialization round-trip).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct JobSpec {
     pub task_id: String,
     pub prompt: String,
@@ -56,6 +56,60 @@ pub struct JobSpec {
     pub skills: Option<Vec<String>>,
     pub test_command: Option<String>,
     pub timeout_ms: Option<u64>,
+    /// In-memory-only config overrides applied on top of the loaded config
+    /// for this dispatch (never written back to user config). `None` fields
+    /// keep the loaded value.
+    pub overrides: ConfigOverrides,
+}
+
+/// In-memory config overrides for a single dispatch.
+#[derive(Debug, Clone, Default)]
+pub struct ConfigOverrides {
+    pub model: Option<String>,
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+    pub dgi_enabled: Option<bool>,
+    pub sandbox_level: Option<crate::config::SandboxLevel>,
+}
+
+impl ConfigOverrides {
+    /// Apply every set override onto `config` in place.
+    pub fn apply(&self, config: &mut Config) {
+        if let Some(m) = &self.model {
+            config.model = Some(m.clone());
+        }
+        if let Some(b) = &self.base_url {
+            config.base_url = Some(b.clone());
+        }
+        if let Some(k) = &self.api_key {
+            config.api_key = Some(k.clone());
+        }
+        if let Some(d) = self.dgi_enabled {
+            config.dgi_enabled = d;
+        }
+        if let Some(s) = self.sandbox_level {
+            config.sandbox_level = s;
+        }
+    }
+}
+
+/// Per-phase boot timings recorded in the session ledger's `dispatch_boot`
+/// event. Every phase elapsed since the previous one, so the fields sum to
+/// `total_boot_ms` (the span from job start to slot acquisition).
+#[derive(Debug, Default, serde::Serialize)]
+pub struct BootTimings {
+    /// Engine canary/readiness gate (`ensure_running`).
+    pub canary_ms: u64,
+    /// Wedge-heal round (stop + boot + re-verify); zero when no heal ran.
+    pub heal_ms: u64,
+    /// DGI gatekeeper probe + verdict.
+    pub dgi_ms: u64,
+    /// Workspace/skills/system-prompt construction plus user-turn augmentation.
+    pub cpg_ms: u64,
+    /// Waiting on the FIFO execution-slot gate.
+    pub slot_wait_ms: u64,
+    /// Total from job start to slot acquisition.
+    pub total_boot_ms: u64,
 }
 
 fn now_epoch_ms() -> u64 {
@@ -431,8 +485,10 @@ pub fn spawn_in_process_worker(spec: JobSpec) -> tokio::task::JoinHandle<Result<
 /// effective config and state dir for this dispatch (the in-process worker
 /// runs inside the MCP server, so there is no spawner-supplied context).
 pub async fn run_job(spec: &JobSpec) -> Result<String, String> {
+    let job_start = std::time::Instant::now();
     let loaded = crate::config::load().map_err(|e| format!("Config error: {e}"))?;
-    let config = loaded.config;
+    let mut config = loaded.config;
+    spec.overrides.apply(&mut config);
     let state = StateDir::from_config(&config);
     let registry = TaskRegistry::new(&state);
     let now = now_epoch_ms();
@@ -445,8 +501,15 @@ pub async fn run_job(spec: &JobSpec) -> Result<String, String> {
         .await;
     let _heartbeat = HeartbeatGuard::spawn(registry.clone(), spec.task_id.clone());
 
+    // Boot ledger: one `dispatch_boot` event per dispatch with per-phase
+    // timings. Created before the engine gate so even a failed boot lands a
+    // ledger event explaining the phase reached.
+    let boot_logger = EventLogger::new(&state, &spec.session_id);
+    let mut boot = BootTimings::default();
+
     let lc = crate::engine::EngineLifecycle::new(&config, &state);
     if let Err(e) = lc.ensure_running().await {
+        boot.canary_ms = job_start.elapsed().as_millis() as u64;
         // Wedge-heal: the engine failed its readiness gate (dead, or wedged
         // behind a health endpoint that cannot serve the configured model).
         // When Castor owns the engine (`engine.pid` present) attempt exactly
@@ -454,30 +517,38 @@ pub async fn run_job(spec: &JobSpec) -> Result<String, String> {
         // engine Castor does not own is never touched.
         let owned = state.root().join("engine.pid").exists();
         if owned {
-            if let Err(heal_err) = lc.heal().await {
-                let err_msg =
-                    format!("Engine auto-boot failed: {e}; wedge heal failed: {heal_err}");
-                let _ = registry
-                    .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
-                    .await;
-                return Err(err_msg);
-            }
-            // Re-verify after the heal before committing to the dispatch.
-            if let Err(e2) = lc.ensure_running().await {
-                let err_msg =
-                    format!("Engine auto-boot failed: {e}; post-heal readiness failed: {e2}");
-                let _ = registry
-                    .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
-                    .await;
-                return Err(err_msg);
+            let heal_start = std::time::Instant::now();
+            let heal = async {
+                lc.heal().await?;
+                lc.ensure_running().await
+            };
+            match heal.await {
+                Ok(()) => boot.heal_ms = heal_start.elapsed().as_millis() as u64,
+                Err(heal_err) => {
+                    boot.heal_ms = heal_start.elapsed().as_millis() as u64;
+                    let _ = boot_logger.append(dispatch_boot_event(
+                        &boot,
+                        &spec.session_id,
+                        &spec.task_id,
+                    ));
+                    let err_msg =
+                        format!("Engine auto-boot failed: {e}; wedge heal failed: {heal_err}");
+                    let _ = registry
+                        .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
+                        .await;
+                    return Err(err_msg);
+                }
             }
         } else {
+            let _ = boot_logger.append(dispatch_boot_event(&boot, &spec.session_id, &spec.task_id));
             let err_msg = format!("Engine auto-boot failed: {e}");
             let _ = registry
                 .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
                 .await;
             return Err(err_msg);
         }
+    } else {
+        boot.canary_ms = job_start.elapsed().as_millis() as u64;
     }
 
     // Resolve the effective configuration dynamically: when `model` or
@@ -503,26 +574,41 @@ pub async fn run_job(spec: &JobSpec) -> Result<String, String> {
             return Err(err_msg);
         }
     };
-    run_job_with_engine(spec, &state, &effective_config, &engine).await
+    run_job_with_engine(spec, &state, &effective_config, &engine, Some(boot)).await
+}
+
+/// Flatten [`BootTimings`] into the `dispatch_boot` ledger event: identity
+/// fields plus every phase timing.
+fn dispatch_boot_event(boot: &BootTimings, session_id: &str, task_id: &str) -> serde_json::Value {
+    json!({
+        "type": "dispatch_boot",
+        "sessionId": session_id,
+        "taskId": task_id,
+        "canary_ms": boot.canary_ms,
+        "heal_ms": boot.heal_ms,
+        "dgi_ms": boot.dgi_ms,
+        "cpg_ms": boot.cpg_ms,
+        "slot_wait_ms": boot.slot_wait_ms,
+        "total_boot_ms": boot.total_boot_ms,
+    })
 }
 
 /// Process-wide DGI probe client, cached per `(dgi_timeout_secs,
 /// connect_timeout)` pair: connection reuse across probes with no
 /// per-probe construction, and a timeout-config change rebuilds the client
-/// instead of leaving the old timeouts frozen. A builder failure is a typed
-/// error — never a default client with every timeout stripped.
-async fn dgi_http_client(dgi_timeout_secs: u64) -> Result<reqwest::Client, String> {
-    let (_, client) = dgi_http_client_cached(dgi_timeout_secs).await?;
-    Ok(client)
+/// instead of leaving the old timeouts frozen. Client construction cannot
+/// fail (the TLS backend is injected with a guaranteed non-empty root
+/// store), so there is no typed-error path here anymore.
+async fn dgi_http_client(dgi_timeout_secs: u64) -> reqwest::Client {
+    let (_, client) = dgi_http_client_cached(dgi_timeout_secs).await;
+    client
 }
 
 /// The probe-client cache: keyed on `(dgi_timeout_secs, connect_timeout)`;
 /// a config change rebuilds the client, an unchanged config reuses it.
 /// Returns the cached key alongside the client so tests can observe which
 /// client generation the cache is serving.
-async fn dgi_http_client_cached(
-    dgi_timeout_secs: u64,
-) -> Result<(std::time::Duration, reqwest::Client), String> {
+async fn dgi_http_client_cached(dgi_timeout_secs: u64) -> (std::time::Duration, reqwest::Client) {
     use std::time::Duration;
     static CLIENT: OnceLock<tokio::sync::Mutex<Option<(Duration, Duration, reqwest::Client)>>> =
         OnceLock::new();
@@ -533,32 +619,36 @@ async fn dgi_http_client_cached(
     let connect_timeout = Duration::from_millis(150);
     let timeout = Duration::from_secs(dgi_timeout_secs);
     match guard.as_ref() {
-        Some((t, c, client)) if *t == timeout && *c == connect_timeout => {
-            Ok((*t, client.clone()))
-        }
+        Some((t, c, client)) if *t == timeout && *c == connect_timeout => (*t, client.clone()),
         _ => {
-            let client = reqwest::Client::builder()
-                .timeout(timeout)
-                .connect_timeout(connect_timeout)
-                .build()
-                .map_err(|e| format!("DgiProbeError: failed to build probe HTTP client: {e}"))?;
+            let client =
+                crate::engine::tls::build(|b| b.timeout(timeout).connect_timeout(connect_timeout));
             *guard = Some((timeout, connect_timeout, client.clone()));
-            Ok((timeout, client))
+            (timeout, client)
         }
     }
 }
 
 /// Execute a job specification with a provided [`ChatEngine`] (supports mock engines in tests).
+///
+/// `boot` carries the engine-phase timings from [`run_job`] (when the job
+/// went through the real engine gate); they are folded into the ledger's
+/// single `dispatch_boot` event. `None` for direct engine-injection callers.
 pub async fn run_job_with_engine(
     spec: &JobSpec,
     state: &StateDir,
     config: &Config,
     engine: &Arc<dyn ChatEngine>,
+    boot: Option<BootTimings>,
 ) -> Result<String, String> {
     let registry = TaskRegistry::new(state);
     let mut terminal_guard = TerminalTransitionGuard::new(registry.clone(), spec.task_id.clone());
     let max_slots = config.max_concurrent_tasks as usize;
     let max_ctx = config.max_context.unwrap_or(0);
+    // Engine phases already elapsed before this call (canary/heal), folded
+    // into the single `dispatch_boot` ledger event.
+    let mut boot = boot.unwrap_or_default();
+    boot.total_boot_ms += boot.canary_ms + boot.heal_ms;
 
     // 1. DGI gatekeeper: classify the dispatch BEFORE committing to a slot
     //    lease. The gate is strictly binary (ADMIT / REJECT): a rejected or
@@ -572,19 +662,18 @@ pub async fn run_job_with_engine(
     //    rejections.
     let logger = EventLogger::new(state, &spec.session_id);
     let mut dgi_telemetry: Option<crate::mcp::dgi::DgiEvaluation> = None;
+    let dgi_start = std::time::Instant::now();
     if config.dgi_enabled && config.base_url.is_some() {
         // The DGI cache key, warm-bypass check, and probe all pin the
         // *effective* serving model: the pinned config model when set, else
         // the live engine profile's model id.
         let effective_model = match config.model.clone() {
             Some(m) => Some(m),
-            None => {
-                crate::engine::EngineLifecycle::new(config, state)
-                    .profile()
-                    .await
-                    .ok()
-                    .map(|p| p.model_id)
-            }
+            None => crate::engine::EngineLifecycle::new(config, state)
+                .profile()
+                .await
+                .ok()
+                .map(|p| p.model_id),
         };
         let dgi = match effective_model {
             // The serving engine exposes no model id, so there is no probe
@@ -635,7 +724,7 @@ pub async fn run_job_with_engine(
                         source: "warm_session_bypass",
                     }
                 } else {
-                    let http = dgi_http_client(config.dgi_timeout_secs).await?;
+                    let http = dgi_http_client(config.dgi_timeout_secs).await;
                     match crate::mcp::dgi::evaluate_configured_model_probe_with_metrics(
                         config,
                         &model,
@@ -668,7 +757,11 @@ pub async fn run_job_with_engine(
                                 "error": err,
                             }));
                             let _ = registry
-                                .transition(&spec.task_id, TaskStatus::Failed, Some(err_msg.clone()))
+                                .transition(
+                                    &spec.task_id,
+                                    TaskStatus::Failed,
+                                    Some(err_msg.clone()),
+                                )
                                 .await;
                             terminal_guard.write();
                             return Err(err_msg);
@@ -709,6 +802,7 @@ pub async fn run_job_with_engine(
         }
         dgi_telemetry = Some(dgi);
     }
+    boot.dgi_ms = dgi_start.elapsed().as_millis() as u64;
 
     // 2. Build the system prompt BEFORE committing to a slot lease, so the
     //    slot's static per-lease token reserve can be computed from the
@@ -789,6 +883,8 @@ pub async fn run_job_with_engine(
     // 3. Acquire an execution slot from the FIFO gate. If the task reaches a
     //    terminal state (e.g. cancelled) while queued, the wait aborts here
     //    and no slot is ever claimed.
+    boot.cpg_ms = dgi_start.elapsed().as_millis() as u64 - boot.dgi_ms;
+    let slot_start = std::time::Instant::now();
     let gate = TaskGate::new(state, max_slots);
     let guard = match gate.acquire(&spec.task_id).await {
         Ok(guard) => guard,
@@ -798,6 +894,9 @@ pub async fn run_job_with_engine(
             ));
         }
     };
+    boot.slot_wait_ms = slot_start.elapsed().as_millis() as u64;
+    boot.total_boot_ms += boot.slot_wait_ms;
+    let _ = logger.append(dispatch_boot_event(&boot, &spec.session_id, &spec.task_id));
 
     // 4. Transition status to Executing and stamp worker PID — but never
     //    resurrect a cancelled task: a cancel that lands while this worker
@@ -1006,10 +1105,10 @@ pub async fn run_job_with_engine(
                 guard.release();
                 let _ = gate.reap_slots();
                 let stats_root = state.root().to_path_buf();
-            let _ = tokio::task::spawn_blocking(move || {
-                crate::telemetry::rollup::derive_stats(&stats_root, &Default::default())
-            })
-            .await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::telemetry::rollup::derive_stats(&stats_root, &Default::default())
+                })
+                .await;
                 return Err(reason);
             }
         },
@@ -1228,25 +1327,17 @@ mod tests {
         crate::config::remove_isolated_cfg_dir(&loaded.config.state_dir);
         let mut config = loaded.config;
         config.dgi_timeout_secs = 30;
-        let (timeout, _client) = dgi_http_client_cached(config.dgi_timeout_secs)
-            .await
-            .expect("client builds");
+        let (timeout, _client) = dgi_http_client_cached(config.dgi_timeout_secs).await;
         assert_eq!(timeout, std::time::Duration::from_secs(30));
         // Unchanged config: the cached client is reused.
-        let (timeout, _client) = dgi_http_client_cached(config.dgi_timeout_secs)
-            .await
-            .expect("cached client");
+        let (timeout, _client) = dgi_http_client_cached(config.dgi_timeout_secs).await;
         assert_eq!(timeout, std::time::Duration::from_secs(30));
 
         // Changed timeout config: the slot is replaced, not frozen.
         config.dgi_timeout_secs = 90;
-        let (timeout, _client) = dgi_http_client_cached(config.dgi_timeout_secs)
-            .await
-            .expect("rebuilt client");
+        let (timeout, _client) = dgi_http_client_cached(config.dgi_timeout_secs).await;
         assert_eq!(timeout, std::time::Duration::from_secs(90));
-        let (timeout, _client) = dgi_http_client_cached(config.dgi_timeout_secs)
-            .await
-            .expect("cached client");
+        let (timeout, _client) = dgi_http_client_cached(config.dgi_timeout_secs).await;
         assert_eq!(timeout, std::time::Duration::from_secs(90));
     }
 
@@ -1339,6 +1430,7 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
+            overrides: Default::default(),
         };
 
         let engine = ScriptedEngine {
@@ -1354,6 +1446,7 @@ mod tests {
             &state,
             &config,
             &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+            None,
         )
         .await
         .unwrap();
@@ -1420,6 +1513,7 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
+            overrides: Default::default(),
         };
 
         // A session that would complete instantly if the worker ran at all.
@@ -1436,6 +1530,7 @@ mod tests {
             &state,
             &config,
             &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+            None,
         )
         .await
         .expect_err("a cancelled task must not execute");
@@ -1477,6 +1572,7 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
+            overrides: Default::default(),
         };
 
         let engine = ScriptedEngine {
@@ -1492,6 +1588,7 @@ mod tests {
             &state,
             &config,
             &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+            None,
         )
         .await
         .unwrap();
@@ -1535,6 +1632,7 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
+            overrides: Default::default(),
         };
 
         let engine = ScriptedEngine {
@@ -1550,6 +1648,7 @@ mod tests {
             &state,
             &config,
             &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+            None,
         )
         .await
         .unwrap();
@@ -1590,6 +1689,7 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
+            overrides: Default::default(),
         };
 
         let engine = ScriptedEngine {
@@ -1602,6 +1702,7 @@ mod tests {
             &state,
             &config,
             &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+            None,
         )
         .await
         .unwrap();
@@ -1632,6 +1733,7 @@ mod tests {
             &state,
             &config,
             &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+            None,
         )
         .await
         .unwrap();
@@ -1694,6 +1796,7 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
+            overrides: Default::default(),
         };
 
         let res = run_job(&spec).await;
@@ -1798,6 +1901,7 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: Some(10_000),
+            overrides: Default::default(),
         };
 
         let handle = spawn_in_process_worker(spec);
@@ -1862,6 +1966,7 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: Some(10_000),
+            overrides: Default::default(),
         };
 
         let handle = spawn_in_process_worker(spec);
@@ -2061,6 +2166,7 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
+            overrides: Default::default(),
         };
 
         let engine = ScriptedEngine {
@@ -2109,6 +2215,7 @@ mod tests {
             &state,
             &config,
             &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+            None,
         )
         .await
         .unwrap();
@@ -2139,6 +2246,7 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
+            overrides: Default::default(),
         };
 
         // Bind and drop an ephemeral listener so connection refuses immediately.
@@ -2160,6 +2268,7 @@ mod tests {
             &state,
             &config,
             &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+            None,
         )
         .await
         .unwrap_err();
@@ -2198,6 +2307,7 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
+            overrides: Default::default(),
         };
 
         // Stub engine whose probe returns OVERLOADED.
@@ -2244,6 +2354,7 @@ mod tests {
             &state,
             &config,
             &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+            None,
         )
         .await
         .expect_err("a rejected dispatch must fail fast");
@@ -2299,6 +2410,7 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
+            overrides: Default::default(),
         };
 
         // Bind and drop an ephemeral listener so connection refuses immediately.
@@ -2320,6 +2432,7 @@ mod tests {
             &state,
             &config,
             &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+            None,
         )
         .await
         .unwrap_err();
@@ -2357,6 +2470,7 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
+            overrides: Default::default(),
         };
 
         // Bind and drop an ephemeral listener: if the gate probed, it would
@@ -2381,6 +2495,7 @@ mod tests {
             &state,
             &config,
             &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+            None,
         )
         .await
         .expect("dgi_enabled=false must admit without probing");
@@ -2420,6 +2535,7 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
+            overrides: Default::default(),
         };
 
         let mut config = default_test_config(&dir);
@@ -2440,6 +2556,7 @@ mod tests {
             &state,
             &config,
             &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+            None,
         )
         .await
         .expect("dgi_fail_open=true must admit when no serving model resolves");
@@ -2482,6 +2599,7 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
+            overrides: Default::default(),
         };
 
         let mut config = default_test_config(&dir);
@@ -2502,6 +2620,7 @@ mod tests {
             &state,
             &config,
             &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+            None,
         )
         .await
         .expect_err("dgi_fail_open=false must fail the dispatch");
@@ -2701,6 +2820,7 @@ mod tests {
             skills: None,
             test_command: None,
             timeout_ms: None,
+            overrides: Default::default(),
         };
         assert_eq!(resolve_deadline(&spec), None);
         spec.timeout_ms = Some(0);
@@ -2738,6 +2858,7 @@ mod tests {
             // value verbatim into the failure reason, which the assertion
             // below pins exactly.
             timeout_ms: Some(200),
+            overrides: Default::default(),
         };
 
         // An engine that never responds: the timeout must fire first.
@@ -2765,6 +2886,7 @@ mod tests {
                 &state,
                 &config,
                 &(Arc::new(HangingEngine) as Arc<dyn ChatEngine>),
+                None,
             ),
         )
         .await

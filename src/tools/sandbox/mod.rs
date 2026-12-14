@@ -18,10 +18,10 @@ pub mod env;
 pub mod linux;
 pub mod macos;
 pub mod path;
-#[cfg(target_os = "windows")]
-pub mod windows;
 #[cfg(test)]
 mod tests;
+#[cfg(target_os = "windows")]
+pub mod windows;
 
 use std::path::{Component, Path, PathBuf};
 

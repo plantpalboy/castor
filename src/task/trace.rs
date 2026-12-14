@@ -48,10 +48,7 @@ pub async fn loopback_guard(
                 Some((name, port)) => (name, Some(port.parse::<u16>().ok())),
                 None => (h, None),
             };
-            port_ok != Some(None)
-                && LOOPBACK_HOSTS
-                    .iter()
-                    .any(|h| name.eq_ignore_ascii_case(h))
+            port_ok != Some(None) && LOOPBACK_HOSTS.iter().any(|h| name.eq_ignore_ascii_case(h))
         }
     };
     if loopback {
@@ -496,7 +493,8 @@ fn is_safe_segment(s: &str) -> bool {
         && !s.contains('/')
         && !s.contains('\\')
         && !s.contains('.')
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// Find a specific task file in `<state>/tasks`.
@@ -1245,7 +1243,9 @@ mod tests {
             .expect("renderBriefDrawer missing");
         let drawer_window = &TRACE_HTML[drawer_idx..drawer_idx + 1400];
         assert!(
-            drawer_window.contains("drawer.innerHTML = `<div class=\"md-body\">${renderMarkdownSafe(text)}</div>`"),
+            drawer_window.contains(
+                "drawer.innerHTML = `<div class=\"md-body\">${renderMarkdownSafe(text)}</div>`"
+            ),
             "both drawer modes must render through renderMarkdownSafe inside the md-body wrapper"
         );
         assert!(
@@ -1260,10 +1260,7 @@ mod tests {
             "btnToggleRawWrap",
             "btnToggleRawExpand",
         ] {
-            assert!(
-                TRACE_HTML.contains(id),
-                "missing wrap/expand control {id}"
-            );
+            assert!(TRACE_HTML.contains(id), "missing wrap/expand control {id}");
         }
 
         // Manual turn selection always disengages Follow.
@@ -1897,13 +1894,12 @@ mod tests {
             "session_id": "../../../etc",
             "created_at": 1,
         });
-        std::fs::write(
-            state.tasks().join("evil.json"),
-            evil.to_string(),
-        )
-        .unwrap();
+        std::fs::write(state.tasks().join("evil.json"), evil.to_string()).unwrap();
         let trace = parse_task_trace(&state, "evil").expect("task resolves");
-        assert_eq!(trace.total_events, 0, "traversal session must read no events");
+        assert_eq!(
+            trace.total_events, 0,
+            "traversal session must read no events"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -2381,7 +2377,11 @@ mod tests {
             enc.finish().unwrap()
         })
         .unwrap();
-        std::fs::rename(sess.join("events.jsonl.zst.tmp"), sess.join("events.jsonl.zst")).unwrap();
+        std::fs::rename(
+            sess.join("events.jsonl.zst.tmp"),
+            sess.join("events.jsonl.zst"),
+        )
+        .unwrap();
         std::fs::remove_file(sess.join("events.jsonl")).unwrap();
 
         let zst_trace = parse_task_trace(&state, "zst").expect("archived trace");

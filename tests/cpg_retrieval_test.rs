@@ -128,7 +128,8 @@ fn test_cpg_explicit_file_path_beats_evals_and_proxy_hubs() {
     )
     .unwrap();
 
-    let ctx_wait = build_prompt_retrieved_context(root, "Fix timeout bug in src/task/wait.rs", true);
+    let ctx_wait =
+        build_prompt_retrieved_context(root, "Fix timeout bug in src/task/wait.rs", true);
     assert!(ctx_wait.contains("src/task/wait.rs#"));
     assert!(!ctx_wait.contains("evals/"));
     assert!(!ctx_wait.contains("mock_upstream_handler"));

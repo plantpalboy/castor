@@ -600,9 +600,17 @@ async fn tool_schemas_are_sent_last() {
     let executor = MockExecutor::new(Vec::new());
 
     let tools = vec![tool_schema("bash"), tool_schema("read")];
-    let res = run_session(&(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>), &executor, &logger, "sys", "work", &tools, None)
-        .await
-        .unwrap();
+    let res = run_session(
+        &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
+        &executor,
+        &logger,
+        "sys",
+        "work",
+        &tools,
+        None,
+    )
+    .await
+    .unwrap();
 
     assert_eq!(res.final_text, "Done.");
     assert_eq!(res.status, "completed");
@@ -834,7 +842,10 @@ async fn reasoning_ceiling_salvage_executes_tool_call_and_synthesizes() {
         vec![
             comp("", vec![tc("c1", "bash", r#"{"command":"cargo test"}"#)]),
             comp_finish("thinking... reached ceiling", "length"),
-            comp("", vec![tc("c2", "read", r#"{"path":".scratch/audit.log"}"#)]),
+            comp(
+                "",
+                vec![tc("c2", "read", r#"{"path":".scratch/audit.log"}"#)],
+            ),
             comp_finish(
                 "Findings: scratchpad log verified 100% pass rate across all suites.",
                 "stop",
@@ -1338,8 +1349,13 @@ fn spill_tool_output_respects_custom_threshold() {
     let payload = "y".repeat(300);
     assert!(payload.len() > custom && payload.len() < SPILL_THRESHOLD_BYTES);
 
-    let (pointer, spilled) =
-        spill_tool_output(&payload, "sess", "custom_1", Some(state.root()), Some(custom));
+    let (pointer, spilled) = spill_tool_output(
+        &payload,
+        "sess",
+        "custom_1",
+        Some(state.root()),
+        Some(custom),
+    );
     assert!(
         spilled.is_some(),
         "a custom threshold below the payload length must trigger a spill"
@@ -1775,11 +1791,20 @@ async fn watchdog_disabled_returns_first_completion_untouched() {
     };
     // `turn_timeout_secs = 0` disables the timeout; `max = 0` disables the
     // token-budget trigger.
-    let res = chat_with_watchdog(&engine, &[], &[], None,
-        &TurnBudget { timeout: Duration::from_secs(0), reasoning_tokens: 0 },
-        &logger, 1)
-        .await
-        .unwrap();
+    let res = chat_with_watchdog(
+        &engine,
+        &[],
+        &[],
+        None,
+        &TurnBudget {
+            timeout: Duration::from_secs(0),
+            reasoning_tokens: 0,
+        },
+        &logger,
+        1,
+    )
+    .await
+    .unwrap();
     // The primary (stalling) completion was returned as-is; the retry was
     // never issued.
     assert_eq!(res.finish_reason.as_deref(), Some("length"));
@@ -1802,11 +1827,20 @@ async fn watchdog_reasoning_budget_retry_preserves_prefix_and_effort() {
         efforts: tokio::sync::Mutex::new(Vec::new()),
         messages: tokio::sync::Mutex::new(Vec::new()),
     };
-    let res = chat_with_watchdog(&engine, &[], &[], Some("high"),
-        &TurnBudget { timeout: Duration::from_secs(0), reasoning_tokens: 16_384 },
-        &logger, 1)
-        .await
-        .unwrap();
+    let res = chat_with_watchdog(
+        &engine,
+        &[],
+        &[],
+        Some("high"),
+        &TurnBudget {
+            timeout: Duration::from_secs(0),
+            reasoning_tokens: 16_384,
+        },
+        &logger,
+        1,
+    )
+    .await
+    .unwrap();
     // The retry's (non-stalling) completion is what comes back.
     assert_eq!(res.finish_reason.as_deref(), Some("stop"));
     let efforts = engine.efforts.lock().await;
@@ -1851,11 +1885,20 @@ async fn watchdog_below_budget_does_not_retry() {
         efforts: tokio::sync::Mutex::new(Vec::new()),
         messages: tokio::sync::Mutex::new(Vec::new()),
     };
-    let res = chat_with_watchdog(&engine, &[], &[], Some("high"),
-        &TurnBudget { timeout: Duration::from_secs(0), reasoning_tokens: 16_384 },
-        &logger, 1)
-        .await
-        .unwrap();
+    let res = chat_with_watchdog(
+        &engine,
+        &[],
+        &[],
+        Some("high"),
+        &TurnBudget {
+            timeout: Duration::from_secs(0),
+            reasoning_tokens: 16_384,
+        },
+        &logger,
+        1,
+    )
+    .await
+    .unwrap();
     assert_eq!(res.finish_reason.as_deref(), Some("length"));
     let efforts = engine.efforts.lock().await;
     assert_eq!(
@@ -1915,11 +1958,20 @@ async fn watchdog_timeout_retry_preserves_prefix_and_effort() {
         messages: tokio::sync::Mutex::new(Vec::new()),
     };
     let engine = SlowThenOkEngine { inner };
-    let res = chat_with_watchdog(&engine, &[], &[], Some("high"),
-        &TurnBudget { timeout: Duration::from_secs(1), reasoning_tokens: 0 },
-        &logger, 1)
-        .await
-        .unwrap();
+    let res = chat_with_watchdog(
+        &engine,
+        &[],
+        &[],
+        Some("high"),
+        &TurnBudget {
+            timeout: Duration::from_secs(1),
+            reasoning_tokens: 0,
+        },
+        &logger,
+        1,
+    )
+    .await
+    .unwrap();
     assert_eq!(res.finish_reason.as_deref(), Some("stop"));
     // The timed-out primary recorded its effort up-front before being
     // dropped, and the retry reuses the *same* effort (never "low").
@@ -1988,11 +2040,20 @@ async fn watchdog_repetition_loop_retry_preserves_prefix_and_effort() {
         efforts: tokio::sync::Mutex::new(Vec::new()),
         messages: tokio::sync::Mutex::new(Vec::new()),
     };
-    let res = chat_with_watchdog(&engine, &[], &[], Some("xhigh"),
-        &TurnBudget { timeout: Duration::from_secs(0), reasoning_tokens: 0 },
-        &logger, 1)
-        .await
-        .unwrap();
+    let res = chat_with_watchdog(
+        &engine,
+        &[],
+        &[],
+        Some("xhigh"),
+        &TurnBudget {
+            timeout: Duration::from_secs(0),
+            reasoning_tokens: 0,
+        },
+        &logger,
+        1,
+    )
+    .await
+    .unwrap();
     assert_eq!(res.finish_reason.as_deref(), Some("stop"));
     let events = logger.read_all();
     assert!(
@@ -2038,11 +2099,20 @@ async fn watchdog_repetition_loop_persistent_failure_does_not_infinite_loop() {
     let engine = AlwaysLoopEngine {
         calls: std::sync::atomic::AtomicUsize::new(0),
     };
-    let err = chat_with_watchdog(&engine, &[], &[], Some("xhigh"),
-        &TurnBudget { timeout: Duration::from_secs(0), reasoning_tokens: 0 },
-        &logger, 1)
-        .await
-        .unwrap_err();
+    let err = chat_with_watchdog(
+        &engine,
+        &[],
+        &[],
+        Some("xhigh"),
+        &TurnBudget {
+            timeout: Duration::from_secs(0),
+            reasoning_tokens: 0,
+        },
+        &logger,
+        1,
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(err, EngineError::RepetitionLoop { .. }));
     assert_eq!(
         engine.calls.load(std::sync::atomic::Ordering::SeqCst),
@@ -2876,7 +2946,6 @@ async fn sse_retry_is_bounded_by_turn_timeout() {
     );
 }
 
-
 #[tokio::test]
 async fn invalid_tool_call_arguments_are_normalized_and_answered_with_retry_error() {
     let (state, _guard) = tmp_state();
@@ -2928,7 +2997,9 @@ async fn invalid_tool_call_arguments_are_normalized_and_answered_with_retry_erro
         "stored arguments must be a JSON object, got {args}"
     );
     assert_eq!(
-        parsed.get(crate::engine::RAW_ARGUMENTS_KEY).and_then(|v| v.as_str()),
+        parsed
+            .get(crate::engine::RAW_ARGUMENTS_KEY)
+            .and_then(|v| v.as_str()),
         Some(r#"{"command": "ls"#)
     );
     let tool_msg = second_call_msgs
@@ -3046,11 +3117,20 @@ async fn watchdog_retry_timeout_surfaces_http_408() {
     let engine = HangOnRetryEngine {
         calls: std::sync::atomic::AtomicUsize::new(0),
     };
-    let err = chat_with_watchdog(&engine, &[], &[], None,
-        &TurnBudget { timeout: Duration::from_secs(1), reasoning_tokens: 0 },
-        &logger, 1)
-        .await
-        .unwrap_err();
+    let err = chat_with_watchdog(
+        &engine,
+        &[],
+        &[],
+        None,
+        &TurnBudget {
+            timeout: Duration::from_secs(1),
+            reasoning_tokens: 0,
+        },
+        &logger,
+        1,
+    )
+    .await
+    .unwrap_err();
     match err {
         EngineError::Http { status, body } => {
             assert_eq!(status, 408);
@@ -3118,11 +3198,20 @@ async fn watchdog_reasoning_budget_double_exhaustion_lands_gracefully() {
     let engine = AlwaysOverBudgetEngine {
         calls: std::sync::atomic::AtomicUsize::new(0),
     };
-    let res = chat_with_watchdog(&engine, &[], &[], None,
-        &TurnBudget { timeout: Duration::from_secs(0), reasoning_tokens: 512 },
-        &logger, 1)
-        .await
-        .expect("double exhaustion must land as a graceful length completion");
+    let res = chat_with_watchdog(
+        &engine,
+        &[],
+        &[],
+        None,
+        &TurnBudget {
+            timeout: Duration::from_secs(0),
+            reasoning_tokens: 512,
+        },
+        &logger,
+        1,
+    )
+    .await
+    .expect("double exhaustion must land as a graceful length completion");
     assert_eq!(res.finish_reason.as_deref(), Some("length"));
     assert!(res.content.is_empty());
     assert_eq!(
@@ -3197,11 +3286,20 @@ async fn watchdog_reasoning_budget_retry_other_error_propagates() {
     let engine = BudgetThenLoopEngine {
         calls: std::sync::atomic::AtomicUsize::new(0),
     };
-    let err = chat_with_watchdog(&engine, &[], &[], None,
-        &TurnBudget { timeout: Duration::from_secs(0), reasoning_tokens: 512 },
-        &logger, 1)
-        .await
-        .unwrap_err();
+    let err = chat_with_watchdog(
+        &engine,
+        &[],
+        &[],
+        None,
+        &TurnBudget {
+            timeout: Duration::from_secs(0),
+            reasoning_tokens: 512,
+        },
+        &logger,
+        1,
+    )
+    .await
+    .unwrap_err();
     assert!(
         matches!(err, EngineError::RepetitionLoop { .. }),
         "the retry's repetition loop must propagate: {err:?}"
@@ -3258,20 +3356,14 @@ impl PrecomputeEngine {
         let mut engine = Self::new(Vec::new());
         let mut main = Vec::new();
         for (completion, reported) in responses {
-            if completion
-                .content
-                .contains("PRECOMPUTED SUMMARY")
-            {
+            if completion.content.contains("PRECOMPUTED SUMMARY") {
                 *engine.precompute_response.get_mut() = Some(completion);
             } else {
                 main.push((completion, reported));
             }
         }
-        engine.responses = tokio::sync::Mutex::new(
-            main.iter()
-                .map(|(c, _)| Ok(clone_completion(c)))
-                .collect(),
-        );
+        engine.responses =
+            tokio::sync::Mutex::new(main.iter().map(|(c, _)| Ok(clone_completion(c))).collect());
         engine.scripted_pairs = tokio::sync::Mutex::new(main.into());
         engine
     }
@@ -3302,9 +3394,7 @@ impl ChatEngine for PrecomputeEngine {
                 .lock()
                 .await
                 .take()
-                .ok_or_else(|| {
-                    EngineError::Malformed("no scripted precompute response".into())
-                });
+                .ok_or_else(|| EngineError::Malformed("no scripted precompute response".into()));
         }
         // Advance the reported-token script: the next turn's tier check
         // observes this turn's scripted watermark position.
@@ -3364,15 +3454,23 @@ async fn precompute_spawns_when_crossing_lead_window() {
     // spawns); turn 3 reports 13_300 (handle already held -> no second
     // spawn); turn 4 reports 13_500 and lands.
     let engine = Arc::new(PrecomputeEngine::scripted(vec![
-        (comp_metrics("", vec![tc("t1", "bash", r#"{"cmd":"t1"}"#)], 10_000), 10_000),
-        (comp_metrics("", vec![tc("t2", "bash", r#"{"cmd":"t2"}"#)], 13_100), 13_100),
-        (comp_metrics("", vec![tc("t3", "bash", r#"{"cmd":"t3"}"#)], 13_300), 13_300),
+        (
+            comp_metrics("", vec![tc("t1", "bash", r#"{"cmd":"t1"}"#)], 10_000),
+            10_000,
+        ),
+        (
+            comp_metrics("", vec![tc("t2", "bash", r#"{"cmd":"t2"}"#)], 13_100),
+            13_100,
+        ),
+        (
+            comp_metrics("", vec![tc("t3", "bash", r#"{"cmd":"t3"}"#)], 13_300),
+            13_300,
+        ),
         (comp_metrics("done", Vec::new(), 13_500), 13_500),
         (comp_metrics("precomputed checkpoint", Vec::new(), 0), 0),
     ]));
     let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
-    let executor =
-        MockExecutor::new(vec!["ok1".into(), "ok2".into(), "ok3".into()]);
+    let executor = MockExecutor::new(vec!["ok1".into(), "ok2".into(), "ok3".into()]);
 
     let mut options = SessionOptions::with_state(state.clone());
     options.max_context = 20_000;
@@ -3438,10 +3536,22 @@ async fn ceiling_swap_reuses_precomputed_summary_with_verbatim_tail() {
             ),
             200,
         ),
-        (comp_metrics("", vec![tc("t2", "bash", r#"{"cmd":"t2"}"#)], 13_100), 13_100),
-        (comp_metrics("", vec![tc("t3", "bash", r#"{"cmd":"t3"}"#)], 13_300), 13_300),
-        (comp_metrics("", vec![tc("t4", "bash", r#"{"cmd":"t4"}"#)], 13_500), 13_500),
-        (comp_metrics("", vec![tc("t5", "bash", r#"{"cmd":"t5"}"#)], 17_100), 17_100),
+        (
+            comp_metrics("", vec![tc("t2", "bash", r#"{"cmd":"t2"}"#)], 13_100),
+            13_100,
+        ),
+        (
+            comp_metrics("", vec![tc("t3", "bash", r#"{"cmd":"t3"}"#)], 13_300),
+            13_300,
+        ),
+        (
+            comp_metrics("", vec![tc("t4", "bash", r#"{"cmd":"t4"}"#)], 13_500),
+            13_500,
+        ),
+        (
+            comp_metrics("", vec![tc("t5", "bash", r#"{"cmd":"t5"}"#)], 17_100),
+            17_100,
+        ),
         // The background precompute result, consumed by the zero-pause swap.
         (comp_metrics("PRECOMPUTED SUMMARY", Vec::new(), 0), 0),
         (comp_metrics("final answer", Vec::new(), 0), 0),
@@ -3480,7 +3590,8 @@ async fn ceiling_swap_reuses_precomputed_summary_with_verbatim_tail() {
         .iter()
         .filter(|m| {
             m.last().is_some_and(|last| {
-                last.content.contains("Working context budget has reached 85%")
+                last.content
+                    .contains("Working context budget has reached 85%")
             })
         })
         .collect();
@@ -3500,11 +3611,17 @@ async fn ceiling_swap_reuses_precomputed_summary_with_verbatim_tail() {
         })
         .expect("post-compaction turn");
     let checkpoint = &turn6[1].content;
-    assert!(checkpoint.contains("Mutated files: src/lib.rs"), "{checkpoint}");
+    assert!(
+        checkpoint.contains("Mutated files: src/lib.rs"),
+        "{checkpoint}"
+    );
     assert!(checkpoint.contains("PRECOMPUTED SUMMARY"), "{checkpoint}");
     // The envelope carries only a compact tail-count note: the tail itself
     // lives exactly once, as the verbatim messages that follow.
-    assert!(checkpoint.contains("retained verbatim below"), "{checkpoint}");
+    assert!(
+        checkpoint.contains("retained verbatim below"),
+        "{checkpoint}"
+    );
     assert!(!checkpoint.contains("ok5"), "{checkpoint}");
     let tail_roles: Vec<&str> = turn6[2..].iter().map(|m| m.role.as_str()).collect();
     assert!(
@@ -3544,10 +3661,22 @@ async fn failed_precompute_degrades_to_fresh_compaction() {
             ),
             200,
         ),
-        (comp_metrics("", vec![tc("t2", "bash", r#"{"cmd":"t2"}"#)], 13_100), 13_100),
-        (comp_metrics("", vec![tc("t3", "bash", r#"{"cmd":"t3"}"#)], 13_300), 13_300),
-        (comp_metrics("", vec![tc("t4", "bash", r#"{"cmd":"t4"}"#)], 13_500), 13_500),
-        (comp_metrics("", vec![tc("t5", "bash", r#"{"cmd":"t5"}"#)], 17_100), 17_100),
+        (
+            comp_metrics("", vec![tc("t2", "bash", r#"{"cmd":"t2"}"#)], 13_100),
+            13_100,
+        ),
+        (
+            comp_metrics("", vec![tc("t3", "bash", r#"{"cmd":"t3"}"#)], 13_300),
+            13_300,
+        ),
+        (
+            comp_metrics("", vec![tc("t4", "bash", r#"{"cmd":"t4"}"#)], 13_500),
+            13_500,
+        ),
+        (
+            comp_metrics("", vec![tc("t5", "bash", r#"{"cmd":"t5"}"#)], 17_100),
+            17_100,
+        ),
         // The fresh inline compaction call succeeds.
         (comp_metrics("FRESH CHECKPOINT", Vec::new(), 0), 0),
         (comp_metrics("final answer", Vec::new(), 0), 0),
@@ -3588,7 +3717,8 @@ async fn failed_precompute_degrades_to_fresh_compaction() {
         .iter()
         .find(|m| {
             m.last().is_some_and(|last| {
-                last.content.contains("Working context budget has reached 85%")
+                last.content
+                    .contains("Working context budget has reached 85%")
             })
         })
         .expect("the degraded path runs the fresh inline compaction call");
@@ -3603,9 +3733,15 @@ async fn failed_precompute_degrades_to_fresh_compaction() {
         })
         .expect("post-compaction turn");
     let checkpoint = &turn6[1].content;
-    assert!(checkpoint.contains("Mutated files: src/lib.rs"), "{checkpoint}");
+    assert!(
+        checkpoint.contains("Mutated files: src/lib.rs"),
+        "{checkpoint}"
+    );
     assert!(checkpoint.contains("FRESH CHECKPOINT"), "{checkpoint}");
-    assert!(turn6.len() == 2, "degraded path resets to the clean shape: {turn6:?}");
+    assert!(
+        turn6.len() == 2,
+        "degraded path resets to the clean shape: {turn6:?}"
+    );
 
     let events = logger.read_all();
     let compactions: Vec<_> = events
@@ -3672,7 +3808,11 @@ async fn session_exit_aborts_inflight_precompute() {
 
         /// The session's tier gates read the engine-reported prompt tokens;
         /// report the in-window count so the lead window opens on turn 1.
-        async fn count_tokens(&self, _messages: &[Message], _tools: &[ToolSchema]) -> Option<usize> {
+        async fn count_tokens(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolSchema],
+        ) -> Option<usize> {
             Some(13_100)
         }
     }
@@ -3703,12 +3843,18 @@ async fn session_exit_aborts_inflight_precompute() {
     .unwrap();
     assert_eq!(res.status, "completed");
     assert!(
-        engine.precompute_started.load(std::sync::atomic::Ordering::SeqCst),
+        engine
+            .precompute_started
+            .load(std::sync::atomic::Ordering::SeqCst),
         "the in-window turn must have spawned the precompute"
     );
     // The exit abort cancelled the parked precompute: releasing the barrier
     // cannot resurrect it.
     let _ = tokio::time::timeout(std::time::Duration::from_millis(50), barrier.wait()).await;
-    assert!(!engine.precompute_done.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        !engine
+            .precompute_done
+            .load(std::sync::atomic::Ordering::SeqCst)
+    );
     let _ = std::fs::remove_dir_all(state.root());
 }

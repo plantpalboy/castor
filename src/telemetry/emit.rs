@@ -229,16 +229,24 @@ mod tests {
         let events = state.join("telemetry").join("events.jsonl");
         fs::create_dir_all(state.join("telemetry")).expect("create dir");
         let sink = FileSink::new(events.clone());
-        for line in [b"{\"n\":1}
-", b"{\"n\":2}
-", b"{\"n\":3}
-"] {
+        for line in [
+            b"{\"n\":1}
+",
+            b"{\"n\":2}
+",
+            b"{\"n\":3}
+",
+        ] {
             let mut w = sink.make_writer();
             w.write_all(line).expect("write");
             w.flush().expect("flush");
         }
         let raw = fs::read_to_string(&events).expect("events.jsonl exists");
         let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
-        assert_eq!(lines.len(), 3, "all three writes append via one handle, got {lines:?}");
+        assert_eq!(
+            lines.len(),
+            3,
+            "all three writes append via one handle, got {lines:?}"
+        );
     }
 }

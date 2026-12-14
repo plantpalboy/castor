@@ -455,7 +455,8 @@ mod tests {
     #[test]
     fn mutated_retry_storm_trips_fuzzy_stagnation() {
         let mut d = LoopDetector::new(6, 3);
-        let base = "fn handle_cli(args: Vec<String>) -> Result<(), CliError> { parse(args)?; run() }";
+        let base =
+            "fn handle_cli(args: Vec<String>) -> Result<(), CliError> { parse(args)?; run() }";
         let mut tripped_at: Option<usize> = None;
         for i in 2..=8 {
             let args = format!(
@@ -466,7 +467,11 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(tripped_at, Some(5), "storm trips on the fourth failing call");
+        assert_eq!(
+            tripped_at,
+            Some(5),
+            "storm trips on the fourth failing call"
+        );
     }
 
     /// Healthy successful mutating calls never trip the signal, no matter how
@@ -474,11 +479,11 @@ mod tests {
     #[test]
     fn successful_mutating_calls_never_trip() {
         let mut d = LoopDetector::new(6, 3);
-        let base = "fn handle_cli(args: Vec<String>) -> Result<(), CliError> { parse(args)?; run() }";
+        let base =
+            "fn handle_cli(args: Vec<String>) -> Result<(), CliError> { parse(args)?; run() }";
         for i in 0..10 {
-            let args = format!(
-                r#"{{"path":"src/patch_cli.py","content":"{base} // patch number {i}"}}"#
-            );
+            let args =
+                format!(r#"{{"path":"src/patch_cli.py","content":"{base} // patch number {i}"}}"#);
             assert!(!d.record_failed_mutating_call("edit_file", &args, false));
         }
     }
@@ -510,7 +515,8 @@ mod tests {
     #[test]
     fn success_resets_fuzzy_error_streak() {
         let mut d = LoopDetector::new(6, 3);
-        let args = r#"{"path":"src/a.py","content":"fn main() { println!(\"hi\"); } retry variant"}"#;
+        let args =
+            r#"{"path":"src/a.py","content":"fn main() { println!(\"hi\"); } retry variant"}"#;
         assert!(!d.record_failed_mutating_call("edit_file", args, true));
         assert!(!d.record_failed_mutating_call("edit_file", args, true));
         assert!(!d.record_failed_mutating_call("edit_file", args, false));
@@ -576,7 +582,10 @@ mod tests {
     fn healthy_reads_same_file_never_trip() {
         let mut d = LoopDetector::new(6, 3);
         for _ in 0..10 {
-            assert_eq!(d.record_file_error("read_file", r#"{"path":"a.rs"}"#, false), 0);
+            assert_eq!(
+                d.record_file_error("read_file", r#"{"path":"a.rs"}"#, false),
+                0
+            );
         }
         assert!(d.error_streaks.is_empty());
     }
@@ -591,4 +600,3 @@ mod tests {
         assert!(d.error_streaks.is_empty());
     }
 }
-
