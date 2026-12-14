@@ -14,7 +14,7 @@ Castor is written in Rust (2024 edition) as an in-process agent microkernel. It 
 **A**: The reference single-workstation deployment runs **Qwen4-35B-A3B (`UD-IQ4_XS`)** on native Windows **Strata** with causal `DFlash2` speculative decoding:
 1. **Configuration**: `qwen4-opt` engine, `int8` KV with `65K` resident, `--no-prefill-borrow`, `temp=1.0`, `reasoning_effort=high`, zero SSD KV writes, `N=1`, and a `262,144` daily context window (Qwen4 is natively `1,048,576` context; `seppia --quant kv=seal2 --ctx 1048576` is available as a specialty 1M engine).
 2. **Verified throughput**: 259.3 tok/s @ 41K, 250.3 tok/s @ 96K, 240.0 tok/s @ 129K, 202.6 tok/s @ 249K; 0.577s TTFT / 270.3 tok/s on cached 41K → +1.7K Castor turns; 5/5 multi-needle recall at both 131K and 245K.
-3. **Prefix caching**: The warm Turn-1 workspace skeleton and byte-stable system prompt keep KV prefix reuse at 97–99.6% under observation masking; across the 92-day ledger (4 Sep – 5 Dec 2026), the cache hit rate was 94.2% (3.41B cached tokens).
+3. **Prefix caching**: The warm Turn-1 workspace skeleton and byte-stable system prompt keep KV prefix reuse at 97-99.6% under observation masking; across the 101-day ledger (4 Sep – 14 Dec 2026), the cache hit rate was 96.8% (8.49B cached tokens).
 
 Castor itself is backend-agnostic: Strata, Seppia, llama.cpp, vLLM, SGLang, Ollama, or any OpenAI-compatible API plug into the same wire contract with zero engine-specific switches.
 
