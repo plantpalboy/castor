@@ -1648,28 +1648,48 @@ fn home_dir() -> Option<PathBuf> {
     }
 }
 
-/// Hermetic builtin-default config for tests: resolves to the built-in
-/// defaults with the state dir pinned to an empty temp dir, so a live user
-/// `~/.castor/config.json` is never read (and its keys never leak in).
-/// `pub` so integration tests and other modules' test suites share one seam.
-pub fn load_isolated_defaults() -> Result<LoadedConfig, ConfigError> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static COUNTER: AtomicUsize = AtomicUsize::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let dir =
-        std::env::temp_dir().join(format!("castor-isolated-cfg-{}-{}", std::process::id(), n));
-    std::fs::create_dir_all(&dir).map_err(|e| ConfigError::Read {
-        path: dir.clone(),
-        source: e,
-    })?;
-    #[cfg(test)]
-    {
-        if let Ok(mut dirs) = ISOLATED_CFG_TMP_DIRS.lock() {
-            dirs.push(dir.clone());
+    /// Hermetic builtin-default config for tests: resolves to the built-in
+    /// defaults with the state dir pinned to an empty temp dir, so a live user
+    /// `~/.castor/config.json` is never read (and its keys never leak in).
+    /// Every other `CASTOR_*` env override the loader reads is masked out for
+    /// the load, so a developer shell (or a test that set one) can never bend
+    /// the "defaults" — an inherited `CASTOR_BASE_URL` leaking in once
+    /// produced a 1-in-8 `DgiProbeError: connection to
+    /// http://127.0.0.1:18020/...` flake when the masked value still resolved
+    /// to the default engine port. `pub` so integration tests and other
+    /// modules' test suites share one seam.
+    pub fn load_isolated_defaults() -> Result<LoadedConfig, ConfigError> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("castor-isolated-cfg-{}-{}", std::process::id(), n));
+        std::fs::create_dir_all(&dir).map_err(|e| ConfigError::Read {
+            path: dir.clone(),
+            source: e,
+        })?;
+        #[cfg(test)]
+        {
+            if let Ok(mut dirs) = ISOLATED_CFG_TMP_DIRS.lock() {
+                dirs.push(dir.clone());
+            }
         }
+        // Mask EVERY `CASTOR_*` override except the pinned state dir: an
+        // inherited `CASTOR_BASE_URL` / `CASTOR_MODEL` / `CASTOR_PORT_ENGINE`
+        // would otherwise leak into the "isolated" config and point tests at
+        // a live endpoint. A masked key resolves to `None`, which the loader
+        // reads as "unset": the file layer wins, else the built-in default.
+        let pinned = dir.to_string_lossy().into_owned();
+        load_with(|key| {
+            if key == "CASTOR_STATE_DIR" {
+                Some(pinned.clone())
+            } else if key.starts_with("CASTOR_") {
+                None
+            } else {
+                std::env::var(key).ok()
+            }
+        })
     }
-    load_with(|key| (key == "CASTOR_STATE_DIR").then(|| dir.to_string_lossy().into_owned()))
-}
 
 /// Test-only: remove one `castor-isolated-cfg-*` temp dir recorded by
 /// [`load_isolated_defaults`]. Called from the test's own scope exit (or a
@@ -2610,7 +2630,7 @@ mod tests {
         #[cfg(target_os = "linux")]
         assert_eq!(l.config.effective_launch_command(), Some("bash start.sh"));
         #[cfg(target_os = "linux")]
-        // No linux stop override in this file? there is one: stop.sh.
+        // The linux stop override is present in this file (`stop_command_linux`).
         assert_eq!(l.config.effective_stop_command(), Some("bash stop.sh"));
         #[cfg(target_os = "windows")]
         assert_eq!(l.config.effective_launch_command(), Some("cmd /c win.bat"));

@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::io::AsyncReadExt;
@@ -56,28 +56,29 @@ struct JobState {
 }
 
 impl JobState {
-    /// Terminate the child's whole process tree: POSIX `killpg` on the child's
-    /// process group, Windows `TerminateJobObject` on the child's job falling
-    /// back to `kill_process_tree` on the pid. Safe on an already-exited
-    /// child; a killed child makes its exit waiter's `wait()` complete, which
-    /// records the exit code and wakes every parked waiter.
+    /// Terminate the child's whole process tree: POSIX process-group kill on
+    /// the child's group, Windows `TerminateJobObject` on the child's job,
+    /// falling back to `kill_process_tree` on the pid. Safe on an already-
+    /// exited child; a killed child makes its exit waiter's `wait()` complete,
+    /// which records the exit code and wakes every parked waiter.
+    ///
+    /// Every raw signal syscall lives behind
+    /// [`crate::platform::kill_process_tree`], so this module carries zero
+    /// raw syscalls and zero raw pointers.
     fn terminate_tree(&self) {
-        #[cfg(unix)]
-        {
-            let pid = self.pid as i32;
-            if pid > 0 {
-                unsafe {
-                    libc::killpg(pid, libc::SIGKILL);
-                }
-            }
-        }
         #[cfg(windows)]
-        {
-            if let Some(job) = self.job.as_ref() {
-                job.terminate(137);
-            } else if self.pid > 0 {
-                crate::platform::kill_process_tree(self.pid);
-            }
+        if let Some(job) = self.job.as_ref() {
+            job.terminate(137);
+        } else if self.pid > 0 {
+            crate::platform::kill_process_tree(self.pid);
+        }
+        #[cfg(unix)]
+        if self.pid > 0 {
+            // `kill_process_tree` signals the `-pid` process group first (the
+            // child leads its own group via `process_group(0)`, so the group
+            // id equals the child pid) and then the pid itself: the whole
+            // tree dies through one safe wrapper.
+            crate::platform::kill_process_tree(self.pid);
         }
     }
 }
@@ -222,22 +223,13 @@ impl BackgroundJob {
         if let Some(job) = self.state.job.as_ref() {
             job.terminate(137);
         }
+        // Safe-Rust kill funnel (see `terminate_tree`): the platform wrapper
+        // signals the pid directly and sweeps its process group when the
+        // child leads one. Only a positive pid is ever signalled — never a
+        // recycled or unknown pid.
         #[cfg(unix)]
-        {
-            let pid = self.state.pid as i32;
-            // Signal the child pid directly: `kill(pid, SIGKILL)` always
-            // works (same-session permission) and unblocks the exit waiter's
-            // `wait()`. A whole-tree sweep (killpg on the child's process
-            // group) can leave the child alive when the group is shared or
-            // the kernel refuses the group signal, so the tree sweep is a
-            // best-effort follow-up, never the primary kill.
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
-            }
-            #[cfg(target_os = "linux")]
-            unsafe {
-                libc::killpg(pid, libc::SIGKILL);
-            }
+        if self.state.pid > 0 {
+            crate::platform::kill_process_tree(self.state.pid);
         }
         #[cfg(not(any(unix, windows)))]
         if self.state.pid > 0 {
@@ -258,15 +250,24 @@ pub enum Stream {
 /// so a long session cannot grow the registry without bound.
 pub const MAX_RETAINED_EXITED_JOBS: usize = 32;
 
-/// The per-session background job registry.
+/// The registry's mutable maps, shared behind an `Arc` so the exit-watcher
+/// task can run the exited-job cap check through a `Weak` handle (100% safe
+/// Rust: no raw pointers, no raw syscalls). The exit-watcher holds only a
+/// `Weak`, so it can never keep the registry alive past its owner.
 #[derive(Default)]
-pub struct BackgroundJobRegistry {
+struct RegistryInner {
     jobs: Mutex<HashMap<String, Arc<JobState>>>,
     commands: Mutex<HashMap<String, String>>,
     /// Job ids in registration order; only exited ids are ever removed from
     /// it, so it doubles as the eviction order for the exited-job cap.
     order: Mutex<Vec<String>>,
     next_id: AtomicUsize,
+}
+
+/// The per-session background job registry.
+#[derive(Default)]
+pub struct BackgroundJobRegistry {
+    inner: Arc<RegistryInner>,
 }
 impl BackgroundJobRegistry {
     pub fn new() -> Self {
@@ -313,7 +314,8 @@ impl BackgroundJobRegistry {
 
         {
             let state = Arc::clone(&state);
-            tokio::spawn(wait_for_exit(state));
+            let registry = Arc::downgrade(&self.inner);
+            tokio::spawn(wait_for_exit(state, registry));
         }
 
         let id = self.next_id();
@@ -322,16 +324,18 @@ impl BackgroundJobRegistry {
             command: command.to_string(),
             state: Arc::clone(&state),
         };
-        self.jobs
+        self.inner
+            .jobs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.clone(), Arc::clone(&state));
-        self.commands
+        self.inner
+            .commands
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.clone(), command.to_string());
-        self.order.lock().unwrap_or_else(|e| e.into_inner()).push(id);
-        self.evict_excess_exited();
+        self.inner.order.lock().unwrap_or_else(|e| e.into_inner()).push(id);
+        evict_excess_exited(&self.inner);
         job_handle
     }
 
@@ -370,7 +374,8 @@ impl BackgroundJobRegistry {
 
         {
             let state = Arc::clone(&state);
-            tokio::spawn(wait_for_exit(state));
+            let registry = Arc::downgrade(&self.inner);
+            tokio::spawn(wait_for_exit(state, registry));
         }
 
         let id = self.next_id();
@@ -379,67 +384,25 @@ impl BackgroundJobRegistry {
             command: command.to_string(),
             state: Arc::clone(&state),
         };
-        self.jobs
+        self.inner
+            .jobs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.clone(), Arc::clone(&state));
-        self.commands
+        self.inner
+            .commands
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.clone(), command.to_string());
-        self.order.lock().unwrap_or_else(|e| e.into_inner()).push(id);
-        self.evict_excess_exited();
+        self.inner.order.lock().unwrap_or_else(|e| e.into_inner()).push(id);
+        evict_excess_exited(&self.inner);
         job_handle
-    }
-
-    /// Evict the oldest exited jobs beyond [`MAX_RETAINED_EXITED_JOBS`].
-    /// Running jobs are never evicted; a job still held by a caller through
-    /// its `BackgroundJob` handle simply stops being addressable by id.
-    fn evict_excess_exited(&self) {
-        let exited: Vec<String> = {
-            let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-            self.order
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .filter(|id| {
-                    jobs.get(*id).is_some_and(|state| {
-                        state
-                            .exit_code
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .is_some()
-                    })
-                })
-                .cloned()
-                .collect()
-        };
-        let excess = exited.len().saturating_sub(MAX_RETAINED_EXITED_JOBS);
-        if excess == 0 {
-            return;
-        }
-        let evicted: std::collections::HashSet<String> =
-            exited[..excess].iter().cloned().collect();
-        {
-            let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-            for id in &evicted {
-                jobs.remove(id);
-            }
-        }
-        {
-            let mut commands = self.commands.lock().unwrap_or_else(|e| e.into_inner());
-            for id in &evicted {
-                commands.remove(id);
-            }
-        }
-        let mut order = self.order.lock().unwrap_or_else(|e| e.into_inner());
-        order.retain(|id| !evicted.contains(id));
     }
 
     /// `(job_id, command)` for every live (not yet exited) job, insertion order.
     pub fn active_jobs(&self) -> Vec<(String, String)> {
-        let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        let commands = self.commands.lock().unwrap_or_else(|e| e.into_inner());
+        let jobs = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let commands = self.inner.commands.lock().unwrap_or_else(|e| e.into_inner());
         jobs.iter()
             .filter(|(_, state)| {
                 state
@@ -461,6 +424,7 @@ impl BackgroundJobRegistry {
         Some(BackgroundJob {
             id: id.to_string(),
             command: self
+                .inner
                 .commands
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -473,7 +437,8 @@ impl BackgroundJobRegistry {
 
     /// The shared state behind a registered job id.
     fn job_state(&self, id: &str) -> Option<Arc<JobState>> {
-        self.jobs
+        self.inner
+            .jobs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(id)
@@ -490,6 +455,7 @@ impl BackgroundJobRegistry {
     /// close with KILL_ON_JOB_CLOSE firing tree-wide.
     pub fn shutdown_all(&self) {
         let jobs: Vec<Arc<JobState>> = self
+            .inner
             .jobs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -507,9 +473,10 @@ impl BackgroundJobRegistry {
 
     fn next_id(&self) -> String {
         loop {
-            let n = self.next_id.fetch_add(1, Ordering::SeqCst);
+            let n = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
             // Retry past an id already claimed (only possible on overflow).
             if self
+                .inner
                 .jobs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -522,6 +489,53 @@ impl BackgroundJobRegistry {
     }
 }
 
+/// Evict the oldest exited jobs beyond [`MAX_RETAINED_EXITED_JOBS`]. Running
+/// jobs are never evicted; a job still held by a caller through its
+/// `BackgroundJob` handle simply stops being addressable by id. Free
+/// function so both the registration path and the exit-watcher task (holding
+/// a `Weak<RegistryInner>`) can run the cap check.
+fn evict_excess_exited(inner: &RegistryInner) {
+    let exited: Vec<String> = {
+        let jobs = inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .order
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|id| {
+                jobs.get(*id).is_some_and(|state| {
+                    state
+                        .exit_code
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_some()
+                })
+            })
+            .cloned()
+            .collect()
+    };
+    let excess = exited.len().saturating_sub(MAX_RETAINED_EXITED_JOBS);
+    if excess == 0 {
+        return;
+    }
+    let evicted: std::collections::HashSet<String> =
+        exited[..excess].iter().cloned().collect();
+    {
+        let mut jobs = inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        for id in &evicted {
+            jobs.remove(id);
+        }
+    }
+    {
+        let mut commands = inner.commands.lock().unwrap_or_else(|e| e.into_inner());
+        for id in &evicted {
+            commands.remove(id);
+        }
+    }
+    let mut order = inner.order.lock().unwrap_or_else(|e| e.into_inner());
+    order.retain(|id| !evicted.contains(id));
+}
+
 impl Drop for BackgroundJobRegistry {
     fn drop(&mut self) {
         self.shutdown_all();
@@ -529,9 +543,12 @@ impl Drop for BackgroundJobRegistry {
 }
 
 /// Exit waiter: takes the child handle exactly once, records its exit code
-/// (or a non-zero fallback when the handle was lost), and wakes every waiter.
+/// (or a non-zero fallback when the handle was lost), runs the exited-job cap
+/// check through the registry's `Weak` handle (a dead or absent registry is a
+/// no-op), and only then wakes every waiter — so a caller returning from
+/// `wait_exit` observes the post-exit eviction state deterministically.
 /// Killing the process tree through the job state releases the `wait()` call.
-async fn wait_for_exit(state: Arc<JobState>) {
+async fn wait_for_exit(state: Arc<JobState>, registry: Weak<RegistryInner>) {
     let child = state.child.lock().await.take();
     let Some(mut child) = child else {
         return;
@@ -546,6 +563,9 @@ async fn wait_for_exit(state: Arc<JobState>) {
         Err(_) => {
             *state.exit_code.lock().unwrap_or_else(|e| e.into_inner()) = Some(1);
         }
+    }
+    if let Some(inner) = registry.upgrade() {
+        evict_excess_exited(&inner);
     }
     state.done.notify_waiters();
 }
@@ -732,7 +752,10 @@ mod tests {
 
     /// Retained exited jobs are capped: a long session that spawns many
     /// short-lived background jobs must not grow the registry without bound.
-    /// Running jobs are never evicted.
+    /// Running jobs are never evicted. Each job's exit waiter runs the cap
+    /// check before waking `wait_exit`, so once every spawn has been awaited
+    /// the registry holds exactly [`MAX_RETAINED_EXITED_JOBS`] of the newest
+    /// exited jobs — no polling, no sleep, fully deterministic.
     #[cfg(unix)]
     #[tokio::test]
     async fn registry_evicts_oldest_exited_jobs_beyond_the_cap() {
