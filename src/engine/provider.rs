@@ -216,12 +216,22 @@ fn seppia_failure_fresh(base: &str) -> bool {
         .is_some_and(|marked| marked.elapsed() < SEPPIA_FAILURE_TTL)
 }
 
+#[cfg(not(test))]
 fn seppia_failure_mark(base: &str) {
     SEPPIA_PROBE_FAILURE_MEMO
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .insert(base.to_string(), Instant::now());
 }
+
+/// Test builds skip the failure memo entirely. The memo is keyed by
+/// `base_url` and is process-global, while every test binds an ephemeral
+/// loopback port: under load a port can be recycled onto a different
+/// test's server, and a stale failure mark (or a 404 unsupported memo)
+/// then silently suppresses the probe a later test asserts on. Production
+/// keeps the memo; tests must observe every probe they set up.
+#[cfg(test)]
+fn seppia_failure_mark(_base: &str) {}
 
 /// Outcome of the Strata `/messages/count_tokens` probe.
 enum StrataCount {
