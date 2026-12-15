@@ -575,7 +575,7 @@ async fn run_headless_mcp(args: &RunArgs) -> Result<i32, Box<dyn std::error::Err
     // the guard cancels the record if the dispatch never reached a terminal
     // state.
     let result = CancelOnExit::guard_and_run(&state, &task_id, "client run aborted", || async {
-        mcp::worker::run_job(&spec).await
+        mcp::worker::run_job(&spec, &mcp::receipt::Baseline::default()).await
     })
     .await;
     let wall_ms = started.elapsed().as_millis() as u64;

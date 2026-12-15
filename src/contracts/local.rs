@@ -76,6 +76,8 @@ Peer Engineering Invariants:\n\
     system_prompt.push_str(&routing);
     system_prompt.push_str(
         "- Finish Reporting: End every task with `finish(summary=...)`; put the full grounded report — changes, verification results, and exact `file:line` references — in `summary`, without repeating it in prose.\n\
+- Finish Self-Audit: Your `finish` summary is the only prose returned to the caller — never write \"shown above\"; include requested verbatim code/outputs directly and separate raw observations from hypotheses.\n\
+- Pre-Finish Verification: Before calling `finish`, audit every requirement, exact wording, and edge case against your actual diff, and check test/log output for unexpected errors or regressions.\n\
 - Verification Discipline: Never claim completion or close a task without running the verification gate and confirming clean output.\n\
 - High-Throughput Batching: Always emit ALL independent tool calls in parallel within a single turn. When exploring, diagnosing, or refactoring, batch your searches and reads together (e.g. issue multiple `read_file` or `search_code` calls in one turn). Never ping-pong single reads or searches sequentially when they can be dispatched concurrently.\n\
 - Fast Iteration: Filter to the exact failing test (name-filtered `cargo test`, `pytest -k`) instead of looping full suites; prefer `cargo check --tests` for syntax/type loops; never `git stash` mid-task to probe HEAD.\n\
@@ -129,7 +131,10 @@ chaining many `bash` calls; single computations may run via `bash` with \
 
 Finish reporting: every task ends with `finish(summary=...)` carrying the 
 full grounded report — changes, verification results, and exact `file:line` 
-references — without repeating it in prose.
+references — without repeating it in prose. The summary is the only prose 
+returned to the caller (never \"shown above\"), and before `finish` every 
+requirement, exact wording, and edge case is audited against the actual 
+diff with test/log output checked for unexpected errors or regressions.
 
 Invariants: Verification Discipline (never claim completion without running \
 the gate), High-Throughput Batching (all independent tool calls in parallel \
@@ -554,6 +559,10 @@ mod tests {
         // And the built prompt itself still carries the binding denial tags.
         let prompt = build_worker_system_prompt(std::path::Path::new("."), false, "", "");
         for needle in ["Access denied", "Execution blocked", "binary file"] {
+            assert!(prompt.contains(needle), "worker prompt missing '{needle}'");
+        }
+        // The finish self-audit discipline is part of the built prompt.
+        for needle in ["Finish Self-Audit", "Pre-Finish Verification"] {
             assert!(prompt.contains(needle), "worker prompt missing '{needle}'");
         }
     }

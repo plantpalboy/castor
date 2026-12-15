@@ -6,7 +6,10 @@
 //! All logging goes to stderr; stdout is reserved for JSON-RPC frames.
 
 pub mod dgi;
+pub mod receipt;
 pub mod worker;
+
+use std::path::PathBuf;
 
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
@@ -62,6 +65,10 @@ pub struct CoworkerParams {
     /// Task timeout in ms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    /// Pre-dispatch git baseline for the completion receipt (populated by
+    /// `handle_coworker` before the worker spawns; not client input).
+    #[serde(default, skip)]
+    pub(crate) baseline: Option<receipt::Baseline>,
 }
 
 /// Input schema for the `task` tool.
@@ -70,12 +77,16 @@ pub struct TaskParams {
     /// Task ID (required for `status`, `cancel`, and `kill`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
-    /// Action to perform (status, cancel, cancel_all, list, kill, stats).
+    /// Action to perform (wait, status, cancel, cancel_all, list, kill, stats).
     #[schemars(with = "TaskActionKind")]
     pub action: String,
     /// Number of terminal (finished) tasks `list` shows, newest first (default 10, clamped to 1..=100).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
+    /// Seconds to block for `wait` before returning an in-progress status
+    /// (default `sync_timeout_secs()`, clamped to 1..=SYNC_TIMEOUT_MAX_SECS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
 }
 
 /// Input schema for the `server` tool.
@@ -91,7 +102,15 @@ pub struct ServerParams {
 
 /// Valid `task` actions. The JSON Schema carries this as an explicit enum
 /// (`TaskActionKind`) so MCP clients can self-validate before dispatch.
-pub const TASK_ACTIONS: [&str; 6] = ["status", "cancel", "cancel_all", "list", "kill", "stats"];
+pub const TASK_ACTIONS: [&str; 7] = [
+    "wait",
+    "status",
+    "cancel",
+    "cancel_all",
+    "list",
+    "kill",
+    "stats",
+];
 
 /// Valid `server` lifecycle actions (explicit JSON Schema enum via
 /// [`ServerActionKind`]).
@@ -104,6 +123,8 @@ pub const SERVER_ACTIONS: [&str; 3] = ["status", "start", "stop"];
 #[serde(rename_all = "snake_case")]
 #[allow(dead_code)]
 pub enum TaskActionKind {
+    /// Block in-process until the task completes or `timeout_secs` elapses.
+    Wait,
     /// Inspect a live task's status, turn metrics, and output.
     Status,
     /// Cancel one task by id.
@@ -401,8 +422,75 @@ impl CastorMcpServer {
         rec
     }
 
+    /// Wait for a task's terminal transition via the registry's broadcast
+    /// channel (no busy-polling), falling back to a bounded periodic check
+    /// of the disk mirror so cross-instance terminal records still wake the
+    /// wait. Returns when terminal or when `timeout` elapses.
+    async fn wait_terminal(
+        registry: &crate::task::registry::TaskRegistry,
+        task_id: &str,
+        timeout: std::time::Duration,
+    ) {
+        let mut rx = registry.subscribe_terminal(task_id).await;
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            // Broadcast wake or a bounded disk-mirror check, whichever first.
+            let wait = remaining.min(std::time::Duration::from_millis(500));
+            tokio::select! {
+                _ = rx.recv() => {}
+                _ = tokio::time::sleep(wait) => {
+                    let registry = registry.clone();
+                    let id = task_id.to_string();
+                    let terminal = tokio::task::spawn_blocking(move || {
+                        matches!(registry.read_disk(&id), crate::task::registry::DiskRead::Ok(r) if r.status.is_terminal())
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if terminal {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Compose the Ground-Truth Receipt for a completed task: sanitized
+    /// final text, the `## Workspace Diff` section (only when workspace
+    /// files changed), and the `## Commands Executed` ledger (only when
+    /// commands ran). Shared by the sync `castor_coworker` completion and
+    /// `castor_task(action="wait")`.
+    async fn format_receipt_text(
+        state: &StateDir,
+        params: &CoworkerParams,
+        cwd: &str,
+        session_id: &str,
+        final_text: &str,
+    ) -> String {
+        let baseline = params.baseline.clone().unwrap_or_default();
+        let diff = tokio::task::spawn_blocking({
+            let cwd = PathBuf::from(cwd);
+            move || receipt::build_workspace_diff_section(&cwd, &baseline)
+        })
+        .await
+        .unwrap_or_default();
+        let commands = tokio::task::spawn_blocking({
+            let state = state.clone();
+            let session_id = session_id.to_string();
+            let test_command = params.test_command.clone();
+            move || receipt::collect_commands(&state, &session_id, test_command.as_deref())
+        })
+        .await
+        .unwrap_or_default();
+        let commands = receipt::format_commands_section(&commands);
+        receipt::format_completion(final_text, &diff, &commands)
+    }
+
     async fn handle_coworker(&self, args: Option<Value>) -> CallToolResult {
-        let params = match Self::parse_coworker_args(args) {
+        let mut params = match Self::parse_coworker_args(args) {
             Ok(p) => p,
             Err(e) => return CallToolResult::error(vec![ContentBlock::text(e)]),
         };
@@ -436,6 +524,7 @@ impl CastorMcpServer {
         // dispatches in the same millisecond never collide.
         let session_id = params
             .session_id
+            .clone()
             .unwrap_or_else(generate_default_session_id);
 
         let registry = crate::task::registry::TaskRegistry::new(&state);
@@ -448,15 +537,26 @@ impl CastorMcpServer {
             }
         };
 
+        // Pre-dispatch baseline for the Ground-Truth Receipt: the untracked
+        // set (and repo flag) before the worker touches anything, so the
+        // completion receipt can tell what the task itself changed.
+        let baseline = tokio::task::spawn_blocking({
+            let cwd = PathBuf::from(&cwd);
+            move || receipt::Baseline::capture(&cwd)
+        })
+        .await
+        .unwrap_or_default();
+        params.baseline = Some(baseline.clone());
+
         let spec = worker::JobSpec {
             task_id: task_id.clone(),
-            prompt: params.prompt,
+            prompt: params.prompt.clone(),
             cwd: cwd.clone(),
             session_id: session_id.clone(),
-            reasoning_effort: params.reasoning_effort,
-            extensions: params.extensions,
-            skills: params.skills,
-            test_command: params.test_command,
+            reasoning_effort: params.reasoning_effort.clone(),
+            extensions: params.extensions.take(),
+            skills: params.skills.take(),
+            test_command: params.test_command.clone(),
             timeout_ms: params.timeout_ms,
             overrides: Default::default(),
         };
@@ -465,7 +565,7 @@ impl CastorMcpServer {
         // no spec-file round-trip. The spawn registers the task's abort
         // handle under its task id (cancel paths abort it by id), and the
         // registry entry is removed when the task finishes.
-        let mut child = worker::spawn_in_process_worker(spec);
+        let mut child = worker::spawn_in_process_worker(spec, baseline);
 
         // Stamp the task with this process's pid and namespace: an in-process
         // worker has no child pid, and the pid/scope pair tells every reader
@@ -507,7 +607,12 @@ impl CastorMcpServer {
                                     .clone()
                                     .unwrap_or_else(|| "Task completed successfully.".to_string()),
                             };
-                            return CallToolResult::success(vec![ContentBlock::text(out)]);
+                            // Ground-Truth Receipt: same formatter for the
+                            // sync completion and `castor_task(wait)`.
+                            let text =
+                                Self::format_receipt_text(&state, &params, &cwd, &session_id, &out)
+                                    .await;
+                            return CallToolResult::success(vec![ContentBlock::text(text)]);
                         }
                         crate::task::registry::TaskStatus::RejectedDecomposition => {
                             let err = r.reason.unwrap_or_else(|| {
@@ -593,18 +698,21 @@ impl CastorMcpServer {
             "{}_task(action: \"status\", task_id: \"{task_id}\")",
             self.prefix
         );
+        let self_prefix = self.prefix.clone();
 
         // Honest background ack: the task is queued for a worker slot, not
         // "actively executing" — the ack must not contradict its own status
         // line with a false live-execution claim. The task id appears once
-        // as a field; the wait curl and CLI fallback name it by construction.
+        // as a field; the in-process wait and CLI fallback name it by
+        // construction.
         let text = format!(
             "### Castor Task Queued (Background)\n\
              - task_id: {task_id} | session: {session_id} | status: queued\n\
              - cwd: {cwd}\n\
              The task starts when an execution slot is available.\n\
-             - Wait: {wait_cmd}\n\
+             - Wait: `{self_prefix}_task(action: \"wait\", task_id: \"{task_id}\")`\n\
              - CLI fallback: `castor wait <task_id>`\n\
+             - HTTP wait (optional): {wait_cmd}\n\
              - Status: `{status_cmd}`"
         );
 
@@ -642,6 +750,104 @@ impl CastorMcpServer {
         let gate = TaskGate::new(&state, loaded.config.max_concurrent_tasks as usize);
 
         match params.action.as_str() {
+            "wait" => {
+                let task_id = match params.task_id.as_deref() {
+                    Some(id) if !id.trim().is_empty() => id,
+                    _ => {
+                        return CallToolResult::error(vec![ContentBlock::text(
+                            "Error: 'task_id' parameter is required for wait.",
+                        )]);
+                    }
+                };
+                // `timeout_secs: 0` is a valid non-blocking status probe;
+                // clamp only the upper bound.
+                // A 0-second override (explicit or `CASTOR_SYNC_TIMEOUT_SECS=0`)
+                // still gets the 1 s floor: one disk-mirror probe before
+                // answering, so a task that just reached its terminal
+                // transition never reads as still running.
+                let timeout = params
+                    .timeout_secs
+                    .unwrap_or_else(Self::sync_timeout_secs)
+                    .clamp(1, SYNC_TIMEOUT_MAX_SECS);
+                let started = std::time::Instant::now();
+                Self::wait_terminal(&registry, task_id, std::time::Duration::from_secs(timeout))
+                    .await;
+                // Re-resolve through the flush-grace helper: a task that
+                // reached its terminal transition microseconds ago may not
+                // have flushed its disk record yet, and a raw `get` would
+                // then report the stale non-terminal (or missing) record.
+                let rec = match Self::resolve_sync_window_record(&registry, task_id).await {
+                    Some(r) => r,
+                    None => {
+                        return CallToolResult::error(vec![ContentBlock::text(format!(
+                            "Task '{task_id}' not found."
+                        ))]);
+                    }
+                };
+                use crate::task::registry::TaskStatus;
+                match rec.status {
+                    TaskStatus::Completed | TaskStatus::CompletedWithSalvage => {
+                        let body = rec
+                            .output
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| rec.reason.as_deref().unwrap_or("Task completed."));
+                        // Ground-Truth Receipt, same formatter as the sync
+                        // `castor_coworker` completion. The dispatch baseline
+                        // lives in the dispatching process; here we only have
+                        // the record, so the diff section is best-effort and
+                        // the command ledger always renders.
+                        let baseline = receipt::Baseline::default();
+                        let params = CoworkerParams {
+                            prompt: rec.prompt.clone(),
+                            cwd: rec.cwd.clone(),
+                            session_id: Some(rec.session_id.clone()),
+                            reasoning_effort: None,
+                            extensions: None,
+                            skills: None,
+                            test_command: None,
+                            timeout_ms: None,
+                            baseline: Some(baseline),
+                        };
+                        let text = Self::format_receipt_text(
+                            &state,
+                            &params,
+                            &rec.cwd,
+                            &rec.session_id,
+                            body,
+                        )
+                        .await;
+                        CallToolResult::success(vec![ContentBlock::text(text)])
+                    }
+                    TaskStatus::Cancelled => CallToolResult::success(vec![ContentBlock::text(
+                        format!("Task '{task_id}' was cancelled."),
+                    )]),
+                    TaskStatus::RejectedDecomposition | TaskStatus::Failed => {
+                        let reason = rec
+                            .reason
+                            .as_deref()
+                            .unwrap_or("Task ended without a recorded reason.");
+                        CallToolResult::error(vec![ContentBlock::text(format!(
+                            "Task '{task_id}' {status}: {reason}",
+                            status = rec.status
+                        ))])
+                    }
+                    // Still running when the window elapsed: honest
+                    // in-progress status with a retry hint.
+                    TaskStatus::Queued | TaskStatus::Executing => {
+                        let elapsed_s = started.elapsed().as_secs();
+                        let live = format_live_turn_status(&state, &rec)
+                            .unwrap_or_else(|| "-".to_string());
+                        CallToolResult::success(vec![ContentBlock::text(format!(
+                            "Task '{task_id}' is still {status} after {elapsed_s}s.\
+                             Call `{prefix}_task(action: \"wait\", task_id: \"{task_id}\")` again to keep waiting.\
+                             {live}",
+                            status = rec.status,
+                            prefix = self.prefix
+                        ))])
+                    }
+                }
+            }
             "list" => {
                 let tasks = registry.list().await;
                 let limit = clamp_task_list_limit(params.limit.unwrap_or(TASK_LIST_LIMIT_DEFAULT));
@@ -1969,10 +2175,7 @@ mod tests {
         assert_eq!(CastorMcpServer::sync_timeout_secs(), 600);
 
         unsafe { std::env::set_var("CASTOR_SYNC_TIMEOUT_SECS", "999999") };
-        assert_eq!(
-            CastorMcpServer::sync_timeout_secs(),
-            SYNC_TIMEOUT_MAX_SECS
-        );
+        assert_eq!(CastorMcpServer::sync_timeout_secs(), SYNC_TIMEOUT_MAX_SECS);
     }
 
     /// `handle_task` argument-validation and action surface: missing
@@ -2512,5 +2715,169 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------------------
+    // `castor_task(action="wait")`: terminal records return immediately
+    // with the Ground-Truth Receipt; a still-running task returns an
+    // honest in-progress status within the timeout window.
+    // ------------------------------------------------------------------
+
+    /// Seed an isolated state dir + registry record under the env pins every
+    /// `handle_task` test needs (state dir, daemon suppression, sync window).
+    async fn seed_wait_env(
+        _lock: &tokio::sync::MutexGuard<'_, ()>,
+    ) -> (
+        tempfile::TempDir,
+        crate::task::registry::TaskRegistry,
+        String,
+    ) {
+        unsafe {
+            std::env::set_var("CASTOR_DISABLE_DAEMONS", "1");
+            std::env::set_var("CASTOR_SYNC_TIMEOUT_SECS", "1");
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        unsafe { std::env::set_var("CASTOR_STATE_DIR", dir.path()) };
+        let state = StateDir::new(dir.path().to_path_buf());
+        let registry = crate::task::registry::TaskRegistry::new(&state);
+        let task_id = registry
+            .create("wait probe", "/tmp", "sess_wait")
+            .await
+            .unwrap();
+        (dir, registry, task_id)
+    }
+
+    #[tokio::test]
+    async fn task_wait_returns_terminal_record_with_receipt() {
+        use crate::config::ENV_LOCK;
+        let _lock = ENV_LOCK.lock().await;
+        let (_dir, registry, task_id) = seed_wait_env(&_lock).await;
+        registry
+            .transition_with_output(
+                &task_id,
+                crate::task::registry::TaskStatus::Completed,
+                Some("done".into()),
+                Some("the full final report".into()),
+            )
+            .await
+            .unwrap();
+
+        let server = CastorMcpServer::new(DEFAULT_TOOL_PREFIX);
+        let res = server
+            .handle_task(Some(json!({"action": "wait", "task_id": task_id})))
+            .await;
+        let text = res
+            .content
+            .iter()
+            .filter_map(|c| c.as_text())
+            .map(|t| t.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("the full final report"),
+            "completed wait must return the full output: {text}"
+        );
+        // No workspace changes and no command ledger for this record: both
+        // receipt sections stay omitted.
+        assert!(!text.contains("## Workspace Diff"), "{text}");
+        assert!(!text.contains("## Commands Executed"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn task_wait_reports_in_progress_status_after_timeout() {
+        use crate::config::ENV_LOCK;
+        let _lock = ENV_LOCK.lock().await;
+        let (_dir, registry, task_id) = seed_wait_env(&_lock).await;
+        registry
+            .transition(&task_id, crate::task::registry::TaskStatus::Executing, None)
+            .await
+            .unwrap();
+
+        let server = CastorMcpServer::new(DEFAULT_TOOL_PREFIX);
+        let started = std::time::Instant::now();
+        let res = server
+            .handle_task(Some(json!({
+                "action": "wait",
+                "task_id": task_id,
+                "timeout_secs": 1,
+            })))
+            .await;
+        let elapsed = started.elapsed();
+        let text = res
+            .content
+            .iter()
+            .filter_map(|c| c.as_text())
+            .map(|t| t.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("still executing"), "{text}");
+        assert!(text.contains(&task_id), "status must name the task: {text}");
+        assert!(text.contains("again to keep waiting"), "{text}");
+        // The wait honored its window without busy-spinning past it.
+        assert!(
+            elapsed >= std::time::Duration::from_millis(900),
+            "{elapsed:?}"
+        );
+        assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn task_wait_requires_a_task_id() {
+        use crate::config::ENV_LOCK;
+        let _lock = ENV_LOCK.lock().await;
+        let (_dir, _registry, _task_id) = seed_wait_env(&_lock).await;
+        let server = CastorMcpServer::new(DEFAULT_TOOL_PREFIX);
+        let res = server.handle_task(Some(json!({"action": "wait"}))).await;
+        assert!(res.is_error.unwrap_or(false), "missing task_id must error");
+    }
+
+    #[tokio::test]
+    async fn task_wait_reports_unknown_task_id() {
+        use crate::config::ENV_LOCK;
+        let _lock = ENV_LOCK.lock().await;
+        let (_dir, _registry, _task_id) = seed_wait_env(&_lock).await;
+        let server = CastorMcpServer::new(DEFAULT_TOOL_PREFIX);
+        let res = server
+            .handle_task(Some(
+                json!({"action": "wait", "task_id": "task_missing_probe"}),
+            ))
+            .await;
+        assert!(res.is_error.unwrap_or(false), "unknown task must error");
+        let text = res
+            .content
+            .iter()
+            .filter_map(|c| c.as_text())
+            .map(|t| t.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("not found"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn task_wait_reports_failed_task_with_reason() {
+        use crate::config::ENV_LOCK;
+        let _lock = ENV_LOCK.lock().await;
+        let (_dir, registry, task_id) = seed_wait_env(&_lock).await;
+        registry
+            .transition(
+                &task_id,
+                crate::task::registry::TaskStatus::Failed,
+                Some("boom".into()),
+            )
+            .await
+            .unwrap();
+        let server = CastorMcpServer::new(DEFAULT_TOOL_PREFIX);
+        let res = server
+            .handle_task(Some(json!({"action": "wait", "task_id": task_id})))
+            .await;
+        assert!(res.is_error.unwrap_or(false), "failed task must error");
+        let text = res
+            .content
+            .iter()
+            .filter_map(|c| c.as_text())
+            .map(|t| t.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("boom"), "{text}");
     }
 }

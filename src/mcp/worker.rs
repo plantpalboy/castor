@@ -43,6 +43,8 @@ use crate::task::semaphore::{GateError, TaskGate};
 use crate::tools::CompositeExecutor;
 use crate::tools::extensions::ExtensionBridge;
 
+use super::receipt;
+
 /// A dispatched job specification, consumed directly by the in-process
 /// worker task (no serialization round-trip).
 #[derive(Debug, Clone, Default)]
@@ -457,16 +459,22 @@ impl Drop for TerminalTransitionGuard {
 /// Execute a job specification as an in-process worker task. The caller must
 /// have registered this task's abort handle under its task id
 /// (`register_in_process_worker`) BEFORE spawning, so cancel paths can abort
-/// it by id from the moment it is in flight.
+/// it by id from the moment it is in flight. The returned string is the
+/// worker's final text with the Ground-Truth Receipt (workspace diff +
+/// executed-command ledger) appended for completed tasks.
 pub async fn run_job_spec(spec: JobSpec) -> Result<String, String> {
-    run_job(&spec).await
+    run_job(&spec, &receipt::Baseline::default()).await
 }
 
 /// Spawn a [`JobSpec`] as an in-process worker task. The task's own abort
 /// handle is registered under its task id synchronously — before this function
 /// returns — so a cancel racing the spawn aborts the task, and the entry is
-/// removed by a guard even when the task is aborted mid-flight.
-pub fn spawn_in_process_worker(spec: JobSpec) -> tokio::task::JoinHandle<Result<String, String>> {
+/// removed by a guard even when the task is aborted mid-flight. The
+/// completion value carries the Ground-Truth Receipt.
+pub fn spawn_in_process_worker(
+    spec: JobSpec,
+    baseline: receipt::Baseline,
+) -> tokio::task::JoinHandle<Result<String, String>> {
     let task_id = spec.task_id.clone();
     let guard_id = task_id.clone();
     // `spawn` is synchronous: the handle exists before this function returns,
@@ -481,7 +489,7 @@ pub fn spawn_in_process_worker(spec: JobSpec) -> tokio::task::JoinHandle<Result<
             }
         }
         let _registry_entry = RemoveOnDrop { task_id: guard_id };
-        run_job(&spec).await
+        run_job(&spec, &baseline).await
     });
     register_in_process_worker(&task_id, handle.abort_handle());
     handle
@@ -490,7 +498,7 @@ pub fn spawn_in_process_worker(spec: JobSpec) -> tokio::task::JoinHandle<Result<
 /// Execute a job specification against the real local engine, loading the
 /// effective config and state dir for this dispatch (the in-process worker
 /// runs inside the MCP server, so there is no spawner-supplied context).
-pub async fn run_job(spec: &JobSpec) -> Result<String, String> {
+pub async fn run_job(spec: &JobSpec, baseline: &receipt::Baseline) -> Result<String, String> {
     let job_start = std::time::Instant::now();
     let loaded = crate::config::load().map_err(|e| format!("Config error: {e}"))?;
     let mut config = loaded.config;
@@ -580,7 +588,15 @@ pub async fn run_job(spec: &JobSpec) -> Result<String, String> {
             return Err(err_msg);
         }
     };
-    run_job_with_engine(spec, &state, &effective_config, &engine, Some(boot)).await
+    run_job_with_engine(
+        spec,
+        &state,
+        &effective_config,
+        &engine,
+        Some(boot),
+        baseline,
+    )
+    .await
 }
 
 /// Flatten [`BootTimings`] into the `dispatch_boot` ledger event: identity
@@ -646,6 +662,7 @@ pub async fn run_job_with_engine(
     config: &Config,
     engine: &Arc<dyn ChatEngine>,
     boot: Option<BootTimings>,
+    baseline: &receipt::Baseline,
 ) -> Result<String, String> {
     let registry = TaskRegistry::new(state);
     let mut terminal_guard = TerminalTransitionGuard::new(registry.clone(), spec.task_id.clone());
@@ -1188,6 +1205,34 @@ pub async fn run_job_with_engine(
             // The RAII guard releases the slot on scope exit; sweep any
             // other stale slot this worker left behind.
             let _ = gate.reap_slots();
+            // Ground-Truth Receipt: workspace diff (only when files changed)
+            // + executed-command ledger, appended to the final text.
+            let receipt_text = {
+                let state_for_diff = state.clone();
+                let cwd = spec.cwd.clone();
+                let session_id = spec.session_id.clone();
+                let test_command = spec.test_command.clone();
+                let baseline = baseline.clone();
+                let final_text = session_res.final_text.clone();
+                tokio::task::spawn_blocking(move || {
+                    let diff = receipt::build_workspace_diff_section(
+                        std::path::Path::new(&cwd),
+                        &baseline,
+                    );
+                    let commands = receipt::collect_commands(
+                        &state_for_diff,
+                        &session_id,
+                        test_command.as_deref(),
+                    );
+                    receipt::format_completion(
+                        &final_text,
+                        &diff,
+                        &receipt::format_commands_section(&commands),
+                    )
+                })
+                .await
+                .unwrap_or(session_res.final_text.clone())
+            };
             // Refresh `telemetry/stats.json` from the final session ledger so
             // the stats file stays current after every completed or failed
             // session (best-effort: a write failure never breaks the worker).
@@ -1196,7 +1241,7 @@ pub async fn run_job_with_engine(
                 crate::telemetry::rollup::derive_stats(&stats_root, &Default::default())
             })
             .await;
-            Ok(session_res.final_text)
+            Ok(receipt_text)
         }
         Err(e) => {
             let err_msg = e.to_string();
@@ -1462,6 +1507,7 @@ mod tests {
             &config,
             &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
             None,
+            &receipt::Baseline::default(),
         )
         .await
         .unwrap();
@@ -1546,6 +1592,7 @@ mod tests {
             &config,
             &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
             None,
+            &receipt::Baseline::default(),
         )
         .await
         .expect_err("a cancelled task must not execute");
@@ -1604,6 +1651,7 @@ mod tests {
             &config,
             &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
             None,
+            &receipt::Baseline::default(),
         )
         .await
         .unwrap();
@@ -1664,6 +1712,7 @@ mod tests {
             &config,
             &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
             None,
+            &receipt::Baseline::default(),
         )
         .await
         .unwrap();
@@ -1718,6 +1767,7 @@ mod tests {
             &config,
             &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
             None,
+            &receipt::Baseline::default(),
         )
         .await
         .unwrap();
@@ -1749,6 +1799,7 @@ mod tests {
             &config,
             &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
             None,
+            &receipt::Baseline::default(),
         )
         .await
         .unwrap();
@@ -1814,7 +1865,7 @@ mod tests {
             overrides: Default::default(),
         };
 
-        let res = run_job(&spec).await;
+        let res = run_job(&spec, &receipt::Baseline::default()).await;
 
         match prev {
             Some(v) => unsafe { std::env::set_var("CASTOR_STATE_DIR", v) },
@@ -1919,7 +1970,7 @@ mod tests {
             overrides: Default::default(),
         };
 
-        let handle = spawn_in_process_worker(spec);
+        let handle = spawn_in_process_worker(spec, receipt::Baseline::default());
         let res = tokio::time::timeout(std::time::Duration::from_secs(30), handle)
             .await
             .expect("the in-process worker must finish within the test budget");
@@ -1984,7 +2035,7 @@ mod tests {
             overrides: Default::default(),
         };
 
-        let handle = spawn_in_process_worker(spec);
+        let handle = spawn_in_process_worker(spec, receipt::Baseline::default());
         // The registration is live the instant `spawn_in_process_worker`
         // returns: cancelling by id aborts the in-flight worker.
         assert!(
@@ -2231,6 +2282,7 @@ mod tests {
             &config,
             &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
             None,
+            &receipt::Baseline::default(),
         )
         .await
         .unwrap();
@@ -2284,6 +2336,7 @@ mod tests {
             &config,
             &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
             None,
+            &receipt::Baseline::default(),
         )
         .await
         .unwrap_err();
@@ -2370,6 +2423,7 @@ mod tests {
             &config,
             &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
             None,
+            &receipt::Baseline::default(),
         )
         .await
         .expect_err("a rejected dispatch must fail fast");
@@ -2448,6 +2502,7 @@ mod tests {
             &config,
             &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
             None,
+            &receipt::Baseline::default(),
         )
         .await
         .unwrap_err();
@@ -2511,6 +2566,7 @@ mod tests {
             &config,
             &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
             None,
+            &receipt::Baseline::default(),
         )
         .await
         .expect("dgi_enabled=false must admit without probing");
@@ -2572,6 +2628,7 @@ mod tests {
             &config,
             &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
             None,
+            &receipt::Baseline::default(),
         )
         .await
         .expect("dgi_fail_open=true must admit when no serving model resolves");
@@ -2636,6 +2693,7 @@ mod tests {
             &config,
             &(Arc::new(engine) as Arc<dyn crate::runner::ChatEngine>),
             None,
+            &receipt::Baseline::default(),
         )
         .await
         .expect_err("dgi_fail_open=false must fail the dispatch");
@@ -2902,6 +2960,7 @@ mod tests {
                 &config,
                 &(Arc::new(HangingEngine) as Arc<dyn ChatEngine>),
                 None,
+                &receipt::Baseline::default(),
             ),
         )
         .await

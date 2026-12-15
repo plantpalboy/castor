@@ -39,7 +39,7 @@ premises, flags architectural risks, and surfaces ambiguities instead of \
 silently guessing; treat its objections as review input, not noise. \
 Short tasks return their result directly; longer tasks return a task ID and \
 a wait command — run the wait command and wait, don't poll status in a loop. \
-Manage tasks with castor_task (status, list, stats, cancel, \
+Manage tasks with castor_task (wait, status, list, stats, cancel, \
 cancel_all, kill) and the local serving engine with castor_server (status, \
 start, stop); the peer boots the engine automatically, so start it with \
 castor_server when it is offline instead of falling back to cloud tools. \
@@ -165,15 +165,23 @@ Parameters (CoworkerParams):
 - timeout_ms (optional): wall-clock session ceiling, clamped into
   [mcp::TIMEOUT_MS_MIN, mcp::TIMEOUT_MS_MAX] (10 s ..= 1 h).
 
-Return contract: tasks finishing inside the sync window (default 15 s,
-CASTOR_SYNC_TIMEOUT_SECS) return their result directly; longer tasks return an
-honest `queued` background ack carrying the task ID, the CLI wait command
-(`castor wait {task_id}`), the long-poll wait curl, and the status command.";
+Return contract: tasks finishing inside the sync window (default 3 s,
+CASTOR_SYNC_TIMEOUT_SECS) return their result directly; longer tasks return
+an honest `queued` background ack carrying the task ID, the in-process wait
+(`castor_task` action `wait` with the task id), the CLI wait command
+(`castor wait {task_id}`), the long-poll wait curl, and the status command.
+On completion the peer automatically attaches a workspace git diff (when
+files changed) and an executed-command ledger, so no follow-up call is ever
+needed just to request diffs.";
 
 /// Contract for the `castor_task` MCP tool: lifecycle and telemetry actions.
 const TASK_TOOL_CONTRACT: &str = "\
 castor_task manages coworker tasks and telemetry. Actions (explicit JSON
 Schema enum TaskActionKind):
+- wait (task_id required): block in-process until the task completes or
+  `timeout_secs` (default sync window, clamped 1..=3600) elapses; returns
+  the full completion with its workspace-diff/command receipt, or an honest
+  in-progress status to retry.
 - status (task_id required): live status line for queued/executing tasks
   (surfaces turn number, token metrics, and the last tool from the session
   ledger), plus terminal results, reasons, and wait commands.
@@ -220,7 +228,8 @@ search_code), Git & Python via isolated bash, and web research (web_search, \
 web_fetch).";
 
 pub const TASK_TOOL_DESCRIPTION: &str = "\
-Manage coworker tasks and telemetry: live metrics and output (status), \
+Manage coworker tasks and telemetry: block until a task finishes with \
+its receipt (wait), live metrics and output (status), \
 list tasks (list), telemetry (stats), or cancel (cancel, cancel_all, kill). \
 The cloud peer dispatches work to the local peer and observes it here.";
 
@@ -246,10 +255,13 @@ bypass the probe entirely (warm_session_bypass).";
 /// Status/wait-surface contract: how the Cloud client observes a backgrounded
 /// dispatch.
 const STATUS_WAIT_CONTRACT: &str = "\
-Wait, don't poll. A backgrounded dispatch ack carries a long-poll wait
-command (`curl ... /task/{id}/wait?timeout_s=3600`, bounded by
-mcp::TIMEOUT_MS_MAX at the 1-hour cap) and the CLI fallback
-`castor wait {task_id}`. Running that wait command is one of the only two
+Wait, don't poll. A backgrounded dispatch ack carries three wait surfaces:
+the in-process `castor_task` action `wait` (blocks up to `timeout_secs`,
+default the sync window, clamped 1..=3600, and returns the full completion
+with its workspace-diff/command receipt), a long-poll HTTP wait command
+(`curl ... /task/{id}/wait?timeout_s=3600`, bounded by
+mcp::TIMEOUT_MS_MAX at the 1-hour cap), and the CLI fallback
+`castor wait {task_id}`. Running the curl wait command is one of the only two
 cloud-direct shell actions allowed (the other: host actions strictly outside
 the coworker sandbox). Run the wait command in the background and wait for
 its completion; do not poll castor_task status in a loop. The status surface
