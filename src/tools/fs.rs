@@ -549,24 +549,41 @@ impl FsExecutor {
             }
         }
 
-        // AST gate: when the `ast` feature is enabled, parse the candidate
-        // content in memory before committing it to disk. If the resolved
-        // grammar flags an ERROR/UNDEFINED/MISSING node, the write is refused
-        // and the file is not created or modified. Without the feature,
-        // `write_file` performs a direct write.
+        // AST gate: with the `ast` feature enabled, parse the candidate
+        // content in memory before committing it. Under `Strict` a grammar
+        // ERROR/UNDEFINED/MISSING node refuses the write; under the default
+        // modes the file is written cleanly and the result carries a concise
+        // warning instead, so polyglot / mixed-language files (a `.py.c`
+        // pair, header/impl splits) are never false-rejected.
         #[cfg(feature = "ast")]
-        if let Err(e) = super::ast::validate_file_syntax(&resolved, content) {
-            let detail = match e {
-                super::ast::AstError::SyntaxFailure(detail) => detail,
-                other => other.to_string(),
-            };
-            return Err(FsError::EditError(format!(
-                "SyntaxValidationError: write introduces syntax errors in {path}. No write performed. {detail}"
-            )));
+        let mut warning = String::new();
+        #[cfg(feature = "ast")]
+        if super::ast::validate_file_syntax(&resolved, content).is_err() {
+            if self.ast_gate_mode == crate::config::AstGateMode::Strict {
+                return Err(FsError::EditError(format!(
+                    "SyntaxValidationError: write introduces syntax errors in {path}. No write performed. Verify the file with its compiler/linter."
+                )));
+            }
+            let count = super::ast::count_syntax_errors(&resolved, content)
+                .unwrap_or_default()
+                .max(1);
+            let label = super::ast::infer_lang_by_extension(&resolved)
+                .map(|l| l.to_string())
+                .unwrap_or_else(|| "grammar".to_string());
+            warning = format!(
+                "\n[AST warning: tree-sitter reported {count} syntax issue(s) in the {label} parse of this file — verify with compiler/linter]"
+            );
         }
 
         self.atomic_write(&resolved, content)?;
         let lines = content.lines().count();
+        #[cfg(feature = "ast")]
+        return Ok(format!(
+            "Successfully wrote {} ({} lines){warning}",
+            resolved.display(),
+            lines
+        ));
+        #[cfg(not(feature = "ast"))]
         Ok(format!(
             "Successfully wrote {} ({} lines)",
             resolved.display(),
@@ -2535,13 +2552,39 @@ mod tests {
 
     #[cfg(feature = "ast")]
     #[test]
-    fn write_file_rejects_syntax_errors_without_creating_file() {
+    fn write_file_syntax_gate_writes_with_warning_by_default_and_rejects_under_strict() {
         let (root, _guard) = test_root("write_syntax_gate");
         let ex = executor(&root);
+        let strict = FsExecutor::new(&root)
+            .unwrap()
+            .with_ast_gate_mode(crate::config::AstGateMode::Strict);
 
-        // 1. Python with broken syntax
-        let py_err = ex
-            .write_file("bad.py", "def broken(x y):\n    pass\n", true)
+        // 1. Python with broken syntax: the default gate writes cleanly and
+        // appends the AST warning instead of refusing.
+        let py_out = ex
+            .write_file(
+                "bad.py",
+                "def broken(x y):
+    pass
+",
+                true,
+            )
+            .expect("default gate writes with a warning, never refuses");
+        assert!(
+            py_out.contains("[AST warning:"),
+            "expected an AST warning note, got: {py_out}"
+        );
+        assert!(root.join("bad.py").exists(), "file is written on disk");
+
+        // Strict mode hard-rejects and creates nothing.
+        let py_err = strict
+            .write_file(
+                "bad_strict.py",
+                "def broken(x y):
+    pass
+",
+                true,
+            )
             .unwrap_err();
         assert!(
             py_err.to_string().contains("SyntaxValidationError"),
@@ -2552,31 +2595,87 @@ mod tests {
             "expected 'No write performed', got: {py_err}"
         );
         assert!(
-            !root.join("bad.py").exists(),
+            !root.join("bad_strict.py").exists(),
             "file must not be created on disk"
         );
 
-        // 2. TypeScript with broken syntax
-        let ts_err = ex
+        // 2. TypeScript with broken syntax: warning under default, refusal
+        // under strict.
+        let ts_out = ex
             .write_file(
                 "bad.ts",
                 "interface User { name: string age: number; }",
                 true,
             )
-            .unwrap_err();
-        assert!(ts_err.to_string().contains("SyntaxValidationError"));
+            .expect("default gate writes with a warning");
+        assert!(ts_out.contains("[AST warning:"), "{ts_out}");
         assert!(
-            !root.join("bad.ts").exists(),
-            "file must not be created on disk"
+            strict
+                .write_file(
+                    "bad_strict.ts",
+                    "interface User { name: string age: number; }",
+                    true
+                )
+                .is_err()
         );
+        assert!(!root.join("bad_strict.ts").exists());
 
-        // 3. JSON with broken syntax
-        let json_err = ex.write_file("bad.json", "{\"key\": ,}", true).unwrap_err();
-        assert!(json_err.to_string().contains("SyntaxValidationError"));
+        // 3. JSON with broken syntax: warning under default, refusal under
+        // strict.
+        let json_out = ex
+            .write_file("bad.json", "{\"key\": ,}", true)
+            .expect("default gate writes with a warning");
+        assert!(json_out.contains("[AST warning:"), "{json_out}");
         assert!(
-            !root.join("bad.json").exists(),
-            "file must not be created on disk"
+            strict
+                .write_file("bad_strict.json", "{\"key\": ,}", true)
+                .is_err()
         );
+        assert!(!root.join("bad_strict.json").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "ast")]
+    #[test]
+    fn write_file_polyglot_pair_written_with_warning_under_default_gate() {
+        // A polyglot C/Python pair: each half is malformed under the other's
+        // grammar view, so the default gate must write both cleanly and only
+        // warn, never refuse.
+        let (root, _guard) = test_root("write_polyglot_gate");
+        let ex = executor(&root);
+
+        let main_py_c = ex
+            .write_file(
+                "main.py.c",
+                "/* Polyglot bridge */
+#include <stdio.h>
+#if PY_MAJOR_VERSION >= 3
+def bridge(x):
+    return x
+#endif
+",
+                true,
+            )
+            .expect("polyglot .py.c must be written, not refused");
+        assert!(main_py_c.contains("[AST warning:"), "{main_py_c}");
+        assert!(root.join("main.py.c").exists());
+
+        let main_rs = ex
+            .write_file(
+                "main.rs",
+                "fn bridge(x: i32) -> i32 {
+    x
+}
+fn main() {
+    println!(\"{}\", bridge(1));
+}
+",
+                true,
+            )
+            .expect("valid Rust must be written without warning noise");
+        assert!(!main_rs.contains("[AST warning:"), "{main_rs}");
+        assert!(root.join("main.rs").exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }

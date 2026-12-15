@@ -340,7 +340,7 @@ pub fn builtin_tool_schemas() -> Vec<ToolSchema> {
     const EDIT_FILE_DESC: &str = "Replace an exact substring in a file. Target must match uniquely unless replace_all is true.";
 
     #[cfg(feature = "ast")]
-    const WRITE_FILE_DESC: &str = "Create or overwrite a file on disk, validating code syntax with an in-memory AST gate before committing (creates parent directories automatically). Prefer edit_file for surgical changes to existing files.";
+    const WRITE_FILE_DESC: &str = "Create or overwrite a file on disk, checking code syntax with an in-memory AST gate: malformed content is written with an appended AST warning unless the gate is configured Strict (creates parent directories automatically). Prefer edit_file for surgical changes to existing files.";
     #[cfg(not(feature = "ast"))]
     const WRITE_FILE_DESC: &str = "Create or overwrite a file on disk (creates parent directories automatically). Prefer edit_file for surgical changes to existing files.";
 
@@ -855,7 +855,15 @@ impl ToolExecutor for CompositeExecutor {
             // Code-Mode REPL: the per-session persistent Python worker.
             // Nested `tools.<name>` calls route back through `self.execute`,
             // preserving full sandbox / AST gate / shell scanner enforcement.
-            codemode::TOOL_NAME => self.codemode.run(self, args_json).await,
+            codemode::TOOL_NAME => {
+                if !codemode::python3_available() {
+                    return Err(ToolError::Execute {
+                        name: codemode::TOOL_NAME.to_string(),
+                        message: "no Python 3 interpreter (python3 / python >= 3) found on PATH; the execute tool is unavailable on this host".to_string(),
+                    });
+                }
+                self.codemode.run(self, args_json).await
+            }
 
             // Explicit termination: a control-flow tool, never a workspace
             // action. Normal sessions intercept `finish` in

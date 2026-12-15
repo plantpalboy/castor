@@ -40,15 +40,22 @@ impl Source {
     }
 }
 
-/// How the AST gate scores a proposed `edit_file` span.
+/// How the AST gate scores a proposed `edit_file` span, and how hard the
+/// `write_file` syntax gate is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AstGateMode {
-    /// Reject edits that widen the matched span (default).
+    /// Reject edits that widen the matched span (default). `write_file`
+    /// writes cleanly and appends a warning when tree-sitter reports syntax
+    /// issues, so polyglot / mixed-language files are never false-rejected.
     #[default]
     SpanWorsening,
-    /// Never score spans; every edit passes the gate.
+    /// Never score spans; every edit passes the gate, and `write_file`
+    /// refuses content the grammar flags as malformed.
     Off,
+    /// Hard-reject `write_file` content with ERROR/UNDEFINED/MISSING nodes
+    /// (span scoring still applies to `edit_file`).
+    Strict,
 }
 
 impl AstGateMode {
@@ -57,6 +64,7 @@ impl AstGateMode {
         match self {
             AstGateMode::SpanWorsening => "span_worsening",
             AstGateMode::Off => "off",
+            AstGateMode::Strict => "strict",
         }
     }
 }
@@ -252,8 +260,9 @@ pub struct Config {
     pub turn_timeout_secs: u64,
     /// Per-turn watchdog: maximum reasoning tokens before a "stall" is
     /// declared (used with `finish_reason == "length"` and empty
-    /// `tool_calls`). Default 16384. `0` disables the token-budget trigger.
-    /// Env: `CASTOR_MAX_TURN_REASONING_TOKENS`.
+    /// `tool_calls`). Default 32768 — matching the native `high` reasoning
+    /// ceiling while still bounding runaway loops. `0` disables the
+    /// token-budget trigger. Env: `CASTOR_MAX_TURN_REASONING_TOKENS`.
     pub max_turn_reasoning_tokens: u32,
     /// Maximum bytes of a single tool output before it is spilled to disk
     /// (keeping only a head/tail preview in the conversation). Default 16384.
@@ -698,7 +707,8 @@ fn parse_ast_gate_mode(v: &str) -> Result<AstGateMode, String> {
     match v {
         "span_worsening" => Ok(AstGateMode::SpanWorsening),
         "off" => Ok(AstGateMode::Off),
-        _ => Err("expected `span_worsening` or `off`".to_string()),
+        "strict" => Ok(AstGateMode::Strict),
+        _ => Err("expected `span_worsening`, `off`, or `strict`".to_string()),
     }
 }
 
@@ -978,7 +988,7 @@ fn load_with_rest(get_env: &dyn Fn(&str) -> Option<String>) -> Result<LoadedConf
         env_u32("CASTOR_MAX_TURN_REASONING_TOKENS")?,
         file.and_then(|f| f.max_turn_reasoning_tokens),
         auto.and_then(|f| f.max_turn_reasoning_tokens),
-        16384,
+        32768,
     );
 
     // KV prefix-caching efficiency knobs.
@@ -3313,7 +3323,7 @@ mod tests {
     fn defaults_for_runtime_tuning_knobs() {
         let l = load_case3(&[], None, None);
         assert_eq!(l.config.turn_timeout_secs, 600);
-        assert_eq!(l.config.max_turn_reasoning_tokens, 16384);
+        assert_eq!(l.config.max_turn_reasoning_tokens, 32768);
         assert_eq!(l.config.tool_spill_bytes, 16_384);
         assert!(l.config.workspace_skeleton_prefix);
         assert_eq!(l.config.dgi_admit_cache_size, 256);

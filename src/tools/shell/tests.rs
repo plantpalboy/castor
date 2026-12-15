@@ -1871,3 +1871,132 @@ mod sandbox_target_guard_tests {
         ));
     }
 }
+
+mod permissive_tests {
+    use super::*;
+
+    type FootgunCheck = fn(&ShellPolicyError) -> bool;
+
+    fn is_protected_root(e: &ShellPolicyError) -> bool {
+        matches!(e, ShellPolicyError::ProtectedRoot(_, _))
+    }
+
+    fn is_prohibited_pattern(e: &ShellPolicyError) -> bool {
+        matches!(e, ShellPolicyError::ProhibitedPattern(_))
+    }
+
+    fn validate(cmd: &str, level: SandboxLevel) -> Result<(), ShellPolicyError> {
+        validate_with_context(cmd, Path::new(DEFAULT_CWD), Path::new(DEFAULT_HOME), level)
+    }
+
+    /// Routine container/install commands: blocked under `Strict`/`Standard`
+    /// (host protection unchanged), allowed under `Permissive`.
+    const ROUTINE_CONTAINER_CMDS: &[&str] = &[
+        "cp foo /usr/local/bin/foo",
+        "rm -f /var/www/html/a.html",
+        "rm -f /etc/nginx/sites-enabled/default",
+        "nohup python3 -m http.server",
+        "setsid nohup povray -b test.pov",
+    ];
+
+    #[test]
+    fn routine_container_commands_blocked_at_strict_and_standard() {
+        for level in [SandboxLevel::Strict, SandboxLevel::Standard] {
+            for cmd in ROUTINE_CONTAINER_CMDS {
+                let err = validate(cmd, level)
+                    .expect_err("must stay blocked as the default host protection");
+                assert!(
+                    matches!(
+                        err,
+                        ShellPolicyError::ProtectedRoot(_, _)
+                            | ShellPolicyError::DetachedProcess(_)
+                    ),
+                    "'{cmd}' under {level:?} must be refused with a root/detachment refusal, got {err:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn routine_container_commands_allowed_under_permissive() {
+        for cmd in ROUTINE_CONTAINER_CMDS {
+            assert!(
+                validate(cmd, SandboxLevel::Permissive).is_ok(),
+                "'{cmd}' must be allowed under Permissive"
+            );
+        }
+    }
+
+    /// Catastrophic footguns stay blocked at every level, `Permissive`
+    /// included. (`chmod -R 777 /` rewrites the filesystem root's own
+    /// permission bits, so it rides the root protection.)
+    #[test]
+    fn catastrophic_footguns_blocked_at_every_level() {
+        let footguns: &[(&str, FootgunCheck)] = &[
+            ("rm -rf /", is_protected_root),
+            ("rm -rf /*", is_protected_root),
+            ("chmod -R 777 /", is_protected_root),
+            ("mkfs.ext4 /dev/sda1", is_prohibited_pattern),
+            ("dd if=/dev/zero of=/dev/sda", is_prohibited_pattern),
+            (":(){ :|:& };:", is_prohibited_pattern),
+        ];
+        for level in [
+            SandboxLevel::Strict,
+            SandboxLevel::Standard,
+            SandboxLevel::Permissive,
+        ] {
+            for (cmd, matches) in footguns {
+                match validate(cmd, level) {
+                    Ok(()) => panic!("'{cmd}' under {level:?} must stay blocked, but passed"),
+                    Err(err) => assert!(
+                        matches(&err),
+                        "'{cmd}' under {level:?} must be refused with the policy error, got {err:?}"
+                    ),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn permissive_keeps_root_home_and_dev_protection() {
+        for cmd in [
+            "rm -rf /home/user",
+            "rm -rf /root",
+            "rm -rf ~",
+            "rm -rf /dev/sda",
+            "rm -rf /c",
+            "rm -rf ~alice",
+        ] {
+            assert!(
+                matches!(
+                    validate(cmd, SandboxLevel::Permissive),
+                    Err(ShellPolicyError::ProtectedRoot(_, _))
+                        | Err(ShellPolicyError::ProhibitedPattern(_))
+                ),
+                "'{cmd}' must stay protected under Permissive"
+            );
+        }
+        // Raw block-device writes stay refused by the pattern gate.
+        for cmd in [
+            "dd if=/dev/zero of=/dev/nvme0n1",
+            "dd if=/dev/urandom of=/dev/sda",
+        ] {
+            assert!(
+                matches!(
+                    validate(cmd, SandboxLevel::Permissive),
+                    Err(ShellPolicyError::ProhibitedPattern(_))
+                ),
+                "'{cmd}' must stay refused under Permissive"
+            );
+        }
+    }
+
+    #[test]
+    fn permissive_opt_app_tree_is_writable() {
+        assert!(validate("cp app /opt/myapp/bin/myapp", SandboxLevel::Permissive).is_ok());
+        assert!(matches!(
+            validate("cp app /opt/myapp/bin/myapp", SandboxLevel::Standard),
+            Err(ShellPolicyError::ProtectedRoot(_, _))
+        ));
+    }
+}

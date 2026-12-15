@@ -1731,7 +1731,7 @@ mod tests {
             reasoning_open_tag: concat!("<th", "ink>").to_string(),
             reasoning_close_tag: concat!("</th", "ink>").to_string(),
             turn_timeout_secs: 600,
-            max_turn_reasoning_tokens: 16384,
+            max_turn_reasoning_tokens: 32768,
             tool_spill_bytes: 16384,
             workspace_skeleton_prefix: true,
             dgi_admit_cache_size: 256,

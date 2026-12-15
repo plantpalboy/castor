@@ -41,8 +41,10 @@ const MAX_NO_TOOL_NUDGES: u32 = 2;
 
 /// Character cap for the `reasoning_content` field persisted on a `dispatch`
 /// event: the model's rationale is recorded for the Trace UI, trimmed of
-/// surrounding whitespace and capped at 16 KiB on a char boundary.
-const REASONING_CONTENT_CHAR_CAP: usize = 16 * 1024;
+/// surrounding whitespace and capped at 65,536 chars (64 KiB — sized for
+/// deep reasoning turns well past the 32,768-token per-turn budget) on a
+/// char boundary.
+const REASONING_CONTENT_CHAR_CAP: usize = 64 * 1024;
 
 /// The `reasoning_content` field for a `dispatch` event: the engine's
 /// rationale trimmed and capped at [`REASONING_CONTENT_CHAR_CAP`] chars on a
@@ -53,7 +55,12 @@ fn dispatch_reasoning_content(reasoning: Option<&str>) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    Some(trimmed.chars().take(REASONING_CONTENT_CHAR_CAP).collect())
+    // Only materialize the prefix when the rationale actually exceeds the
+    // cap: deep reasoning turns stay allocation-free.
+    match trimmed.char_indices().nth(REASONING_CONTENT_CHAR_CAP) {
+        Some((byte_idx, _)) => Some(trimmed[..byte_idx].to_string()),
+        None => Some(trimmed.to_string()),
+    }
 }
 
 /// A live background precompute compaction: the message-list index the
@@ -4595,14 +4602,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(state.root());
     }
 
-    /// A rationale longer than the 16 KiB cap is trimmed and cut at the cap
+    /// A rationale longer than the char cap is trimmed and cut at the cap
     /// on a char boundary (never mid-codepoint), and the cut stays exact.
     #[tokio::test]
-    async fn dispatch_reasoning_content_caps_at_16kib_on_char_boundary() {
+    async fn dispatch_reasoning_content_caps_at_char_cap_on_char_boundary() {
         let (state, _guard) = tmp_state();
         let logger = EventLogger::new(&state, "sess_cap");
-        // 20,000 three-byte chars: a byte-slice cap would split a codepoint.
-        let rationale = "\u{4e2d}".repeat(20_000);
+        // Cap + 1,000 three-byte chars: a byte-slice cap would split a codepoint.
+        let rationale = "\u{4e2d}".repeat(REASONING_CONTENT_CHAR_CAP + 1_000);
         let mut c = comp("", vec![tc("c1", "read_file", r#"{"path":"a.txt"}"#)], None);
         c.reasoning_content = Some(rationale);
         let engine = Arc::new(RecordingEngine::new(vec![

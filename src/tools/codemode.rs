@@ -78,6 +78,45 @@ sandbox, AST gate, and shell scanner as a direct tool call. Recursive \
 tools.execute is refused. Output is capped at 16 KiB; failures list the \
 already-executed ran_calls so retries never duplicate side effects.";
 
+/// Whether a Python 3 interpreter is resolvable on `PATH` (`python3` or
+/// `python` >= 3), probed once per process. When no interpreter exists, the
+/// `execute` tool is omitted from the advertised schemas instead of failing
+/// at first spawn with `No such file or directory`.
+pub(crate) fn python3_available() -> bool {
+    use std::sync::OnceLock;
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        // Cheap synchronous probe: `--version` exits immediately, so the
+        // answer is cached for the process lifetime (<1 ms after the first
+        // call; the first call pays one interpreter spawn).
+        const VERSION_PROBE: &str = "import sys; sys.stdout.write('%d.%d' % sys.version_info[:2])";
+        let candidates = if cfg!(windows) {
+            ["python", "python3"]
+        } else {
+            ["python3", "python"]
+        };
+        for name in candidates {
+            let Ok(out) = std::process::Command::new(name)
+                .args(["-c", VERSION_PROBE])
+                .output()
+            else {
+                continue;
+            };
+            if !out.status.success() {
+                continue;
+            }
+            let version = String::from_utf8_lossy(&out.stdout);
+            // Only a real Python 3 counts: a `python` that is Python 2 (or a
+            // non-interpreter shim printing something else) must not
+            // advertise the tool.
+            if version.trim().starts_with('3') {
+                return true;
+            }
+        }
+        false
+    })
+}
+
 /// The built-in tools the worker's `tools` proxy exposes. Recursive `execute`
 /// and every name outside this list are refused by the worker.
 pub const PROXY_TOOLS: [&str; 10] = [
@@ -1342,6 +1381,33 @@ mod tests {
             out.contains("os-error:"),
             "allowed network must reach the OS, not the policy: {out}"
         );
+    }
+
+    /// The Python 3 availability probe resolves a real interpreter on any
+    /// host whose PATH carries `python3` / `python` >= 3 (the worker spawn
+    /// depends on it), and the probe result stays stable across calls.
+    #[test]
+    fn python3_availability_probe_is_stable_and_true_on_interpreter_hosts() {
+        let first = super::python3_available();
+        assert_eq!(
+            first,
+            super::python3_available(),
+            "probe must be cached and stable"
+        );
+        // When a Python 3 exists on PATH the probe must find it; when it does
+        // not (a minimal container) it must honestly report false so the
+        // `execute` schema is omitted.
+        let found_on_path = std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if found_on_path {
+            assert!(
+                first,
+                "python3 --version succeeds but the probe reports absent"
+            );
+        }
     }
 
     #[test]

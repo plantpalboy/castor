@@ -4148,6 +4148,14 @@ data: [DONE]
         assert_eq!(out.metrics.reasoning_tokens, Some(42));
     }
 
+    /// The client carries the configured per-turn reasoning budget: the
+    /// shared test config's default is the production 32,768 ceiling.
+    #[test]
+    fn engine_client_carries_configured_reasoning_budget() {
+        let client = EngineClient::from_config(&test_config("http://127.0.0.1:1")).unwrap();
+        assert_eq!(client.max_turn_reasoning_tokens, 32768);
+    }
+
     /// The reasoning-budget gate applies to the non-streaming path exactly
     /// like the streaming one: an engine-reported reasoning count over the
     /// per-turn limit fails the completion instead of being delivered.

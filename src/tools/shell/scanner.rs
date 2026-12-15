@@ -132,11 +132,13 @@ const DESTRUCTIVE: &[&str] = &[
 /// `KEY=VAL` prefix tokens before the real command) and is intentionally
 /// absent here.
 const TRANSPARENT: &[&str] = &["sudo", "doas", "nice", "xargs"];
-/// Process-detachment utilities that are refused outright: a child wrapped in
-/// any of these (or backgrounded alongside one) can survive the tool call,
-/// hold output pipes open, and escape process-tree termination.
+/// Process-detachment utilities refused at `Strict`/`Standard`: a child
+/// wrapped in any of these (or backgrounded alongside one) can survive the
+/// tool call, hold output pipes open, and escape process-tree termination.
+/// Under `Permissive` (explicit container/admin opt-in) detachment is
+/// permitted; only the catastrophic pattern-level blocks stay in force.
 const DETACHED: &[&str] = &["nohup", "setsid", "disown"];
-const WIN_FLAGS: &[&str] = &["/f", "/s", "/q", "/p", "/a", "/c", "/e", "/t", "/y", "/i"];
+const WIN_FLAGS: &[&str] = &["/f", "/s", "/q", "/p", "/a", "/e", "/t", "/y", "/i"];
 
 // ---------------------------------------------------------------------------
 // Pattern-level blocks (verbatim, not path-aware).
@@ -895,20 +897,21 @@ fn normalize_operand(operand: &str, cwd: &str, home: &str, is_win: bool) -> Stri
 // Protected roots
 // ---------------------------------------------------------------------------
 
-fn protected_roots() -> &'static [String] {
-    static ROOTS: OnceLock<Vec<String>> = OnceLock::new();
-    ROOTS.get_or_init(|| {
-        vec![
-            "/".to_string(),
-            "/root".to_string(),
-            "/home".to_string(),
-            // Native Windows drive roots (the policy runs on Windows too):
-            // `C:` / `D:` normalize to `/c/` / `/d/` and are protected as a
-            // whole root; deeper project subpaths stay allowed.
-            "/c".to_string(),
-            "/d".to_string(),
-        ]
-    })
+/// The protected roots common to every sandbox level: the filesystem root,
+/// the `root` and `home` account areas, and the native Windows drive roots
+/// (`C:` / `D:` normalize to `/c/` / `/d/` and are protected as whole roots;
+/// deeper project subpaths stay allowed).
+const PROTECTED_ROOTS: &[&str] = &["/", "/root", "/home", "/c", "/d"];
+
+fn protected_roots(level: SandboxLevel) -> Vec<&'static str> {
+    // `/opt` is an application-installation tree, not a system tree:
+    // `Strict`/`Standard` protect it; `Permissive` (the explicit
+    // container/admin opt-in) installs into it freely.
+    let mut roots: Vec<&'static str> = PROTECTED_ROOTS.to_vec();
+    if level != SandboxLevel::Permissive {
+        roots.push("/opt");
+    }
+    roots
 }
 
 fn is_home_user(p: &str) -> bool {
@@ -987,20 +990,25 @@ fn is_protected_system_dir(p: &str) -> bool {
 }
 
 /// Returns true if `p` is a protected root (whole filesystem, `/root`, or a
-/// `/home/<user>` account) or a critical system directory.
-fn is_protected_root(p: &str) -> bool {
+/// `/home/<user>` account) or a critical system directory. Under
+/// [`SandboxLevel::Permissive`] the `SYSTEM_DIRS` tree and the Windows
+/// account-root rule stand down (the explicit container/admin opt-in allows
+/// installs into `/usr/local/bin`, `/var/www`, `/etc/nginx`, …) while every
+/// catastrophic target — the filesystem root, `/root`, `/home`, drive
+/// roots, raw block devices — stays protected.
+fn is_protected_root(p: &str, level: SandboxLevel) -> bool {
     let p = p.to_ascii_lowercase();
     if is_dev_target(&p) {
         return true;
     }
-    if is_protected_system_dir(&p) {
+    if level != SandboxLevel::Permissive && is_protected_system_dir(&p) {
         return true;
     }
-    for root in protected_roots() {
+    for root in protected_roots(level) {
         if p == *root {
             return true;
         }
-        let w = if *root == "/" {
+        let w = if root == "/" {
             "/*"
         } else {
             &format!("{root}/*")
@@ -1019,7 +1027,7 @@ fn is_protected_root(p: &str) -> bool {
         || p == "/d/*"
         || p == "/c/users"
         || p == "/c/users/*"
-        || is_win_user_account(&p)
+        || (level != SandboxLevel::Permissive && is_win_user_account(&p))
         || p == "/root"
         || is_home_user(&p)
 }
@@ -1091,6 +1099,7 @@ fn scan_tokens_fail_closed(
     from: usize,
     cwd: &str,
     home: &str,
+    level: SandboxLevel,
 ) -> Result<(), ShellPolicyError> {
     // Re-tokenize the tail so a quoted payload (`bash --rcfile x -c 'rm -rf /'`)
     // is split into words again, then check every non-flag token as a
@@ -1103,7 +1112,7 @@ fn scan_tokens_fail_closed(
             continue;
         }
         let name = command_name(&tok);
-        if DETACHED.contains(&name.as_str()) {
+        if level != SandboxLevel::Permissive && DETACHED.contains(&name.as_str()) {
             return Err(ShellPolicyError::DetachedProcess(name));
         }
         if DESTRUCTIVE.contains(&name.as_str()) {
@@ -1113,7 +1122,7 @@ fn scan_tokens_fail_closed(
         if saw_verb {
             let is_win = is_windows_context(&name, cwd, home);
             let normalized = normalize_operand(&tok, cwd, home, is_win);
-            if is_protected_root(&normalized) {
+            if is_protected_root(&normalized, level) {
                 return Err(ShellPolicyError::ProtectedRoot(tok.clone(), normalized));
             }
         }
@@ -1554,7 +1563,7 @@ fn analyze_segment(
         }
         if expect_command {
             let name = command_name(tok);
-            if DETACHED.contains(&name.as_str()) {
+            if level != SandboxLevel::Permissive && DETACHED.contains(&name.as_str()) {
                 return Err(ShellPolicyError::DetachedProcess(name));
             }
             expect_command = false;
@@ -1567,7 +1576,7 @@ fn analyze_segment(
             // exactly `nohup`/`setsid`/`disown` with a path is indistinguishable
             // from invoking it — refusing is the safe projection).
             let name = command_name(tok);
-            if DETACHED.contains(&name.as_str()) {
+            if level != SandboxLevel::Permissive && DETACHED.contains(&name.as_str()) {
                 return Err(ShellPolicyError::DetachedProcess(name));
             }
         }
@@ -1592,7 +1601,7 @@ fn analyze_segment(
             WrapperUnwrap::FailClosed => {
                 // Re-scan every token as a command position: quoting and
                 // flag-shaped tokens cannot hide a destructive invocation.
-                scan_tokens_fail_closed(&tokens, i, cwd, home)?;
+                scan_tokens_fail_closed(&tokens, i, cwd, home, level)?;
                 // The wrapper's payload could not be inspected (no `-c`
                 // token, encoded payload, unrecognizable flags): refuse the
                 // segment outright rather than letting an un-inspectable
@@ -1627,9 +1636,29 @@ fn analyze_segment(
                 return Err(ShellPolicyError::UnexpandedReference(operand.clone()));
             }
             let normalized = normalize_operand(operand, cwd, home, is_win);
-            if is_protected_root(&normalized) {
+            if is_protected_root(&normalized, level) {
                 return Err(ShellPolicyError::ProtectedRoot(operand.clone(), normalized));
             }
+        }
+    }
+
+    // Permission rewrites (`chmod`/`chown`/`icacls`) that touch the
+    // filesystem or drive root itself (`chmod -R 777 /`, `chmod 777 C:\`)
+    // are catastrophic at every sandbox level; deeper targets stay allowed.
+    if matches!(name.as_str(), "chmod" | "chown" | "icacls") {
+        let is_win = is_windows_context(&name, cwd, home);
+        let hits_root = tokens.iter().skip(i + 1).any(|tok| {
+            if is_flag(tok) {
+                return false;
+            }
+            let normalized = normalize_operand(tok, cwd, home, is_win);
+            normalized == "/" || normalized == "/c" || normalized == "/d"
+        });
+        if hits_root {
+            return Err(ShellPolicyError::ProtectedRoot(
+                name.clone(),
+                "/".to_string(),
+            ));
         }
     }
 
@@ -1703,7 +1732,7 @@ fn analyze_segment(
         }
         let is_win = is_windows_context(&name, cwd, home);
         let normalized = normalize_operand(&target, cwd, home, is_win);
-        if is_protected_root(&normalized) {
+        if is_protected_root(&normalized, level) {
             return Err(ShellPolicyError::ProtectedRoot(target, normalized));
         }
     }
