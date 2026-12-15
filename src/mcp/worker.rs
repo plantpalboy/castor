@@ -124,12 +124,14 @@ fn now_epoch_ms() -> u64 {
     crate::platform::now_epoch_ms()
 }
 
-/// Serializes every test that mutates `CASTOR_STATE_DIR` (the process
-/// environment is global, and the config load memoizes on it).
+/// The one process-wide lock serializing every `CASTOR_STATE_DIR` env pin in
+/// the test suite: the worker tests below AND the `mcp`/`cli`/`config`
+/// env-mutating tests all take THIS mutex (via `config::ENV_LOCK`), so a
+/// worker-test pin can never flip the state dir out from under a concurrently
+/// running `handle_task` test (or vice versa).
 #[cfg(test)]
 fn state_dir_env_lock() -> &'static tokio::sync::Mutex<()> {
-    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    &LOCK
+    &crate::config::ENV_LOCK
 }
 
 /// Process-local registry of the in-flight in-process worker tasks, keyed by

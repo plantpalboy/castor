@@ -30,7 +30,7 @@ const CACHE_DIRS: [&str; 5] = [
 
 /// Pre-dispatch workspace baseline: whether git answered, plus the baseline
 /// untracked set. `None` (or `untracked == None`) means "skip git cleanly".
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Baseline {
     /// `Some` only when git is available and `cwd` sits inside a repo.
     pub repo: bool,
@@ -179,6 +179,10 @@ pub struct CommandEntry {
     /// Bounded output tail (<= 600 chars) for failed calls and the final
     /// verification command.
     pub tail: String,
+    /// Up to 6 unique diagnostic lines (ERROR/Traceback/FAILED/
+    /// AssertionError/RuntimeError/panicked) found anywhere in the full
+    /// captured output — surfaced even for calls that exited cleanly.
+    pub diagnostics: Vec<String>,
 }
 
 /// Read the executed-command ledger from the session's event file: the last
@@ -270,17 +274,60 @@ pub fn collect_commands(
         } else {
             String::new()
         };
+        // Diagnostics are scanned over the FULL captured output so hidden
+        // ERROR/Traceback lines surface even when the call exited cleanly
+        // (is_error == false) and outside the tail window.
+        let diagnostics = collect_diagnostics(output, &tail);
         entries.push(CommandEntry {
             snippet: truncate_to_chars(snippet.trim(), LEDGER_MAX_SNIPPET_CHARS, "…"),
             status,
             failed,
             tail,
+            diagnostics,
         });
     }
     if entries.len() > LEDGER_MAX_COMMANDS {
         entries.drain(..entries.len() - LEDGER_MAX_COMMANDS);
     }
     entries
+}
+
+/// Markers of embedded diagnostics: an exited-cleanly `bash`/`execute` call
+/// can still carry swallowed errors in its full output (a failing assertion
+/// inside a passing wrapper, a logged exception, a panic recovered by the
+/// harness). Matching is case-sensitive to keep false positives down.
+const DIAGNOSTIC_MARKERS: [&str; 6] = [
+    "ERROR",
+    "Traceback",
+    "FAILED",
+    "AssertionError",
+    "RuntimeError",
+    "panicked at",
+];
+
+/// Diagnostic-line cap per command and the per-line render cap.
+const DIAGNOSTIC_MAX_LINES: usize = 6;
+const DIAGNOSTIC_MAX_LINE_CHARS: usize = 160;
+
+/// Up to `DIAGNOSTIC_MAX_LINES` unique diagnostic lines from `output` that
+/// are not already visible in `tail` (each rendered to <= 160 chars).
+fn collect_diagnostics(output: &str, tail: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in output.lines() {
+        let t = line.trim();
+        if t.is_empty()
+            || !DIAGNOSTIC_MARKERS.iter().any(|m| t.contains(m))
+            || tail.contains(t)
+            || out.iter().any(|e| e == t)
+        {
+            continue;
+        }
+        out.push(truncate_to_chars(t, DIAGNOSTIC_MAX_LINE_CHARS, "…"));
+        if out.len() == DIAGNOSTIC_MAX_LINES {
+            break;
+        }
+    }
+    out
 }
 
 fn first_line(s: &str) -> String {
@@ -304,6 +351,12 @@ pub fn format_commands_section(entries: &[CommandEntry]) -> String {
         if !e.tail.is_empty() {
             out.push_str(&format!("  ```\n{}\n  ```\n", e.tail));
         }
+        if !e.diagnostics.is_empty() {
+            out.push_str("  diagnostics:\n");
+            for d in &e.diagnostics {
+                out.push_str(&format!("  - {d}\n"));
+            }
+        }
     }
     if out.len() > LEDGER_SECTION_MAX_BYTES {
         out = truncate_to_bytes(&out, LEDGER_SECTION_MAX_BYTES, "\n[... truncated ...]");
@@ -313,8 +366,11 @@ pub fn format_commands_section(entries: &[CommandEntry]) -> String {
 
 /// Build the `## Workspace Diff` section for a completed task in the git repo
 /// at `cwd`, compared against the pre-dispatch baseline. Returns an empty
-/// string when nothing changed (read-only task) or git is unavailable — the
-/// section is then omitted entirely so zero tokens are spent on it.
+/// string only when the working tree is genuinely read-only — no tracked
+/// changes and no new untracked files — or git is unavailable, so zero tokens
+/// are spent on the section. A follow-up or correction slice over an already
+/// dirty repo still reports the ground-truth `git diff HEAD` state so the
+/// orchestrator can verify what remains modified after any edit or revert.
 pub fn build_workspace_diff_section(cwd: &Path, baseline: &Baseline) -> String {
     if !baseline.repo {
         return String::new();
@@ -323,7 +379,10 @@ pub fn build_workspace_diff_section(cwd: &Path, baseline: &Baseline) -> String {
         Some(s) => s,
         None => return String::new(),
     };
-    // Changed set = current status minus the pristine baseline snapshot.
+    // Changed set = current status minus the pristine baseline snapshot:
+    // files this task touched that were not already dirty/untracked at
+    // dispatch. New untracked files (outside cache dirs) count even when the
+    // task did not create them, so a fresh file is never invisible.
     let changed: Vec<String> = status
         .lines()
         .filter(|l| !is_cache_path(Path::new(l.get(3..).unwrap_or(""))))
@@ -335,16 +394,40 @@ pub fn build_workspace_diff_section(cwd: &Path, baseline: &Baseline) -> String {
         })
         .map(|l| l.to_string())
         .collect();
-    if changed.is_empty() {
+    // Ground truth of the whole working tree: tracked changes against HEAD
+    // (not just this task's own writes) plus any new untracked file. This is
+    // what makes a follow-up slice over an already-dirty repo still report
+    // the real workspace state; the section is omitted only when BOTH are
+    // empty (genuinely read-only).
+    let head_diff = git(
+        cwd,
+        &["--no-pager", "diff", "--no-color", "--no-ext-diff", "HEAD"],
+    )
+    .unwrap_or_default();
+    let has_new_untracked = changed.iter().any(|l| l.starts_with("??"));
+    if head_diff.trim().is_empty() && !has_new_untracked {
         return String::new();
     }
 
     let mut body = String::from("## Workspace Diff\n```\n");
     // Compact filtered status (cap the line count; the diff carries detail).
+    // When nothing new changed but the tree carries pre-existing tracked
+    // diffs, list the full tracked-change set instead of an empty list.
     const STATUS_LINE_CAP: usize = 40;
-    for (i, l) in changed.iter().enumerate() {
+    let status_lines: Vec<&str> = if changed.is_empty() && !head_diff.trim().is_empty() {
+        status
+            .lines()
+            .filter(|l| !is_cache_path(Path::new(l.get(3..).unwrap_or(""))))
+            .collect()
+    } else {
+        changed.iter().map(String::as_str).collect()
+    };
+    for (i, l) in status_lines.iter().enumerate() {
         if i >= STATUS_LINE_CAP {
-            body.push_str(&format!("... ({} more changed paths)\n", changed.len() - i));
+            body.push_str(&format!(
+                "... ({} more changed paths)\n",
+                status_lines.len() - i
+            ));
             break;
         }
         body.push_str(l);
@@ -352,26 +435,10 @@ pub fn build_workspace_diff_section(cwd: &Path, baseline: &Baseline) -> String {
     }
     body.push_str("```\n\n");
 
-    // Tracked-file diff (worktree vs index, then staged).
-    let mut diff =
-        git(cwd, &["--no-pager", "diff", "--no-color", "--no-ext-diff"]).unwrap_or_default();
-    let staged = git(
-        cwd,
-        &[
-            "--no-pager",
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--cached",
-        ],
-    )
-    .unwrap_or_default();
-    if !staged.trim().is_empty() {
-        if !diff.is_empty() {
-            diff.push('\n');
-        }
-        diff.push_str(&staged);
-    }
+    // Tracked-file diff: the ground-truth worktree-vs-HEAD diff (covers
+    // staged and unstaged changes in one pass, and pre-existing changes the
+    // baseline could not know about).
+    let mut diff = head_diff;
     // No-index preview of each newly created untracked text file.
     for l in &changed {
         let path = l.get(3..).unwrap_or("");
@@ -609,6 +676,7 @@ mod tests {
                 status: "ok".into(),
                 failed: false,
                 tail: "y".repeat(600),
+                diagnostics: Vec::new(),
             })
             .collect();
         let s = format_commands_section(&entries);
@@ -640,5 +708,96 @@ mod tests {
         let failed = entries.iter().find(|e| e.failed).expect("failed kept");
         assert!(failed.tail.contains("out 3"));
         assert!(entries.last().unwrap().tail.contains("out 7"));
+    }
+
+    #[test]
+    fn followup_slice_over_dirty_repo_still_reports_head_diff() {
+        // A follow-up/correction slice dispatches into a repo that was
+        // ALREADY dirty before its baseline was captured: the task itself
+        // changed nothing, yet the receipt must still carry the ground-truth
+        // `git diff HEAD` so the orchestrator can verify what remains
+        // modified after any edit or revert.
+        let (_dir, root) = init_repo();
+        std::fs::write(root.join("base.txt"), "pre-existing change\n").unwrap();
+        let baseline = Baseline::capture(&root);
+        // No new writes after the baseline: still not read-only.
+        let section = build_workspace_diff_section(&root, &baseline);
+        assert!(
+            section.starts_with("## Workspace Diff"),
+            "dirty-tree follow-up must render: {section}"
+        );
+        assert!(section.contains("pre-existing change"), "{section}");
+        assert!(section.contains("base.txt"), "{section}");
+    }
+
+    #[test]
+    fn diagnostics_surface_from_clean_exit_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::StateDir::new(dir.path().join("state"));
+        let sess = state.sessions().join("s1");
+        std::fs::create_dir_all(&sess).unwrap();
+        // Exit-0 command whose long stdout hides an ERROR line and a
+        // Traceback in the middle (outside any tail window).
+        let mut output = String::new();
+        for i in 0..80 {
+            output.push_str(&format!("noise line {i}\n"));
+        }
+        output.push_str("ERROR: connection refused upstream\n");
+        for i in 0..80 {
+            output.push_str(&format!("more noise {i}\n"));
+        }
+        output.push_str("Traceback (most recent call last):\n");
+        output.push_str("RuntimeError: boom\n");
+        let escaped = serde_json::to_string(&output).unwrap();
+        std::fs::write(
+            sess.join("events.jsonl"),
+            format!(
+                "{{\"type\":\"dispatch\",\"tool_calls\":[{{\"id\":\"c0\",\"name\":\"bash\",\"arguments\":\"{{\\\"command\\\":\\\"make test\\\"}}\"}}]}}\n{{\"type\":\"tool_result\",\"tool_call_id\":\"c0\",\"name\":\"bash\",\"is_error\":false,\"output\":{escaped}}}\n"
+            ),
+        )
+        .unwrap();
+        let entries = collect_commands(&state, "s1", None);
+        assert_eq!(entries.len(), 1);
+        let e = &entries[0];
+        assert!(!e.failed, "command exited cleanly");
+        assert!(
+            e.diagnostics
+                .iter()
+                .any(|d| d.contains("ERROR: connection refused")),
+            "{:#?}",
+            e.diagnostics
+        );
+        assert!(
+            e.diagnostics.iter().any(|d| d.contains("Traceback")),
+            "{:#?}",
+            e.diagnostics
+        );
+        assert!(
+            e.diagnostics
+                .iter()
+                .any(|d| d.contains("RuntimeError: boom")),
+            "{:#?}",
+            e.diagnostics
+        );
+        // The rendered section carries the diagnostics block within the cap.
+        let section = format_commands_section(&entries);
+        assert!(section.contains("diagnostics:"), "{section}");
+        assert!(section.len() <= LEDGER_SECTION_MAX_BYTES);
+    }
+
+    #[test]
+    fn diagnostics_dedupe_and_cap_at_six_lines() {
+        let output = (0..10)
+            .map(|i| format!("ERROR: repeated failure {i}\n"))
+            .collect::<String>();
+        let got = collect_diagnostics(&output, "");
+        assert_eq!(got.len(), DIAGNOSTIC_MAX_LINES);
+        // Lines already visible in the tail are not repeated, so the cap
+        // is consumed by the next distinct lines instead.
+        let tail = "ERROR: repeated failure 3".to_string();
+        let got = collect_diagnostics(&output, &tail);
+        assert!(!got.iter().any(|d| d == "ERROR: repeated failure 3"));
+        assert_eq!(got.len(), DIAGNOSTIC_MAX_LINES);
+        assert!(got.iter().all(|d| d != "ERROR: repeated failure 3"));
     }
 }

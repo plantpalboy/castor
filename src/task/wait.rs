@@ -1209,6 +1209,7 @@ mod tests {
             created_at: 0,
             started_at: None,
             ended_at: None,
+            baseline: None,
         };
         let (_, body) = task_response(&rec);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -1240,6 +1241,7 @@ mod tests {
             created_at: 0,
             started_at: None,
             ended_at: None,
+            baseline: None,
         };
         let (_, body) = task_response(&rec);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();

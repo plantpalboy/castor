@@ -108,6 +108,15 @@ pub struct TaskRecord {
     pub started_at: Option<u64>,
     #[serde(alias = "completed_at", skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<u64>,
+    /// Pre-dispatch git baseline snapshot (`repo` flag + baseline untracked
+    /// set) captured when the task was dispatched. Persisted on the record so
+    /// ANY terminal reader — sync completion, `wait`, or `status` — renders
+    /// the Ground-Truth Receipt against the same baseline the worker used,
+    /// instead of the default (empty) baseline a reader without dispatch
+    /// context would otherwise fall back to.
+    #[cfg(feature = "mcp")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<crate::mcp::receipt::Baseline>,
 }
 
 /// Errors from registry operations.
@@ -329,6 +338,8 @@ impl TaskRegistry {
             created_at: now,
             started_at: None,
             ended_at: None,
+            #[cfg(feature = "mcp")]
+            baseline: None,
         };
         self.save_to_disk(&rec)?;
         self.inner
@@ -1181,6 +1192,7 @@ mod tests {
                 created_at: old,
                 started_at: None,
                 ended_at: None,
+                baseline: None,
             },
         );
         assert_eq!(reg.reap_orphans_disk().await, 1);
@@ -1221,6 +1233,7 @@ mod tests {
                 created_at: now,
                 started_at: None,
                 ended_at: None,
+                baseline: None,
             },
         );
 
@@ -1267,6 +1280,7 @@ mod tests {
                 created_at: now - 10 * 60_000,
                 started_at: None,
                 ended_at: None,
+                baseline: None,
             },
         );
         let n = reg.reap_orphans_disk().await;
@@ -1319,6 +1333,7 @@ mod tests {
                 created_at: old,
                 started_at: Some(old),
                 ended_at: None,
+                baseline: None,
             },
         );
         write_raw_task(
@@ -1338,6 +1353,7 @@ mod tests {
                 created_at: old,
                 started_at: None,
                 ended_at: None,
+                baseline: None,
             },
         );
         write_raw_task(
@@ -1357,6 +1373,7 @@ mod tests {
                 created_at: now,
                 started_at: None,
                 ended_at: None,
+                baseline: None,
             },
         );
         write_raw_task(
@@ -1376,6 +1393,7 @@ mod tests {
                 created_at: now,
                 started_at: Some(now),
                 ended_at: None,
+                baseline: None,
             },
         );
         write_raw_task(
@@ -1395,6 +1413,7 @@ mod tests {
                 created_at: old,
                 started_at: Some(old),
                 ended_at: Some(old),
+                baseline: None,
             },
         );
 
@@ -1468,6 +1487,7 @@ mod tests {
                 created_at: now,
                 started_at: Some(now),
                 ended_at: None,
+                baseline: None,
             },
         );
 
@@ -1495,6 +1515,7 @@ mod tests {
                 created_at: stale,
                 started_at: Some(stale),
                 ended_at: None,
+                baseline: None,
             },
         );
 

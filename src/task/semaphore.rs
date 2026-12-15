@@ -637,6 +637,7 @@ mod tests {
             created_at: now_ms(),
             started_at: None,
             ended_at: None,
+            baseline: None,
         };
         fs::write(
             state.tasks().join("waiter.json"),

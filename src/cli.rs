@@ -1609,6 +1609,8 @@ mod tests {
             created_at: 0,
             started_at: None,
             ended_at: None,
+            #[cfg(feature = "mcp")]
+            baseline: None,
         };
         let summary = ledger_summary(&logger, &rec, "sess_sum", "t1", 1234, Some(56), None);
         assert_eq!(summary["session_id"], serde_json::json!("sess_sum"));
@@ -2243,6 +2245,8 @@ mod tests {
             created_at: now,
             started_at: Some(now),
             ended_at: Some(now),
+            #[cfg(feature = "mcp")]
+            baseline: None,
         };
         std::fs::create_dir_all(state.tasks()).unwrap();
         std::fs::write(
@@ -2609,6 +2613,8 @@ mod tests {
             created_at: now,
             started_at: Some(now),
             ended_at: Some(now),
+            #[cfg(feature = "mcp")]
+            baseline: None,
         };
         std::fs::create_dir_all(state.tasks()).unwrap();
         std::fs::write(

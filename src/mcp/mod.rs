@@ -364,6 +364,16 @@ impl CastorMcpServer {
             .min(SYNC_TIMEOUT_MAX_SECS)
     }
 
+    /// Process-wide config for the MCP handlers. The memoized
+    /// `config::load` cache is fingerprinted on the `CASTOR_*` environment,
+    /// so a handler racing a concurrent `CASTOR_STATE_DIR` mutation (a test
+    /// pin, a sibling process) would otherwise deserialize a stale cached
+    /// `Config` pointing at the wrong state dir. `load_fresh` bypasses the
+    /// cache and always resolves the environment as it is right now.
+    fn load_config_fresh() -> Result<crate::config::LoadedConfig, crate::config::ConfigError> {
+        crate::config::load_with(|key| std::env::var(key).ok())
+    }
+
     /// Parse and validate the `coworker` tool's JSON arguments.
     fn parse_coworker_args(args: Option<Value>) -> Result<CoworkerParams, String> {
         let Some(v) = args else {
@@ -418,6 +428,15 @@ impl CastorMcpServer {
                     }
                 }
             }
+        }
+        // Last-resort direct mirror read: a sibling test thread (or a
+        // concurrently finishing worker) may have renamed the record file
+        // between this registry's reads, and the mirror is the source of
+        // truth for terminal records.
+        if rec.is_none()
+            && let crate::task::registry::DiskRead::Ok(r) = registry.read_disk(task_id)
+        {
+            rec = Some(*r);
         }
         rec
     }
@@ -495,7 +514,7 @@ impl CastorMcpServer {
             Err(e) => return CallToolResult::error(vec![ContentBlock::text(e)]),
         };
 
-        let loaded = match crate::config::load() {
+        let loaded = match Self::load_config_fresh() {
             Ok(c) => c,
             Err(e) => {
                 return CallToolResult::error(vec![ContentBlock::text(format!(
@@ -565,19 +584,24 @@ impl CastorMcpServer {
         // no spec-file round-trip. The spawn registers the task's abort
         // handle under its task id (cancel paths abort it by id), and the
         // registry entry is removed when the task finishes.
-        let mut child = worker::spawn_in_process_worker(spec, baseline);
+        let mut child = worker::spawn_in_process_worker(spec, baseline.clone());
 
         // Stamp the task with this process's pid and namespace: an in-process
         // worker has no child pid, and the pid/scope pair tells every reader
         // (including a status server across the Windows/WSL boundary sharing
-        // this state dir) that this task lives in this process.
+        // this state dir) that this task lives in this process. The dispatch
+        // baseline rides along on the record so ANY terminal reader — sync
+        // completion, `wait`, or `status` — renders the receipt against the
+        // same pre-dispatch snapshot the worker used.
         {
             let pid = std::process::id();
             let scope = crate::platform::host_scope().to_string();
+            let baseline = baseline.clone();
             let _ = registry
                 .update(&task_id, |r| {
                     r.pid = Some(pid);
                     r.pid_scope = Some(scope);
+                    r.baseline = Some(baseline);
                 })
                 .await;
         }
@@ -736,7 +760,7 @@ impl CastorMcpServer {
             }
         };
 
-        let loaded = match crate::config::load() {
+        let loaded = match Self::load_config_fresh() {
             Ok(c) => c,
             Err(e) => {
                 return CallToolResult::error(vec![ContentBlock::text(format!(
@@ -792,12 +816,13 @@ impl CastorMcpServer {
                             .as_deref()
                             .filter(|s| !s.trim().is_empty())
                             .unwrap_or_else(|| rec.reason.as_deref().unwrap_or("Task completed."));
-                        // Ground-Truth Receipt, same formatter as the sync
-                        // `castor_coworker` completion. The dispatch baseline
-                        // lives in the dispatching process; here we only have
-                        // the record, so the diff section is best-effort and
-                        // the command ledger always renders.
-                        let baseline = receipt::Baseline::default();
+                        // Ground-Truth Receipt through the ONE shared
+                        // rendering path (`format_receipt_text`): the
+                        // dispatch baseline persisted on the record makes
+                        // `## Workspace Diff` exact for cross-process /
+                        // async readers, and the command ledger always
+                        // renders.
+                        let baseline = rec.baseline.clone().unwrap_or_default();
                         let params = CoworkerParams {
                             prompt: rec.prompt.clone(),
                             cwd: rec.cwd.clone(),
@@ -907,7 +932,7 @@ impl CastorMcpServer {
                 };
                 let status_port =
                     crate::task::wait::active_status_port(&state, loaded.config.ports.status);
-                let text = status_text(&state, status_port, &rec);
+                let text = status_text(&state, status_port, &rec).await;
                 CallToolResult::success(vec![ContentBlock::text(text)])
             }
             "cancel" | "kill" => {
@@ -1043,7 +1068,7 @@ impl CastorMcpServer {
         let state_dir = std::env::var("CASTOR_STATE_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|_| crate::config::default_state_dir());
-        let loaded = match crate::config::load() {
+        let loaded = match Self::load_config_fresh() {
             Ok(c) => c,
             Err(e) => {
                 // Name the file the failure came from: a shared Windows/WSL
@@ -1254,8 +1279,11 @@ fn ledger_tail(path: &std::path::Path, tail_bytes: u64) -> Option<Vec<u8>> {
 /// terminal states print their recorded reason (or a canned one), while
 /// queued/executing tasks get the live turn status plus the CLI/HTTP wait
 /// commands. Shared by the `status` action arm so the sync-window path and
-/// the status path can never drift apart.
-fn status_text(
+/// the status path can never drift apart. Completed records go through the
+/// exact same Ground-Truth Receipt path (`format_receipt_text`) as
+/// `castor_coworker` and `castor_task(action="wait")`, so `## Workspace
+/// Diff` and `## Commands Executed` never drop on any terminal read.
+async fn status_text(
     state: &crate::state::StateDir,
     status_port: u16,
     rec: &crate::task::registry::TaskRecord,
@@ -1270,7 +1298,29 @@ fn status_text(
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| rec.reason.as_deref().unwrap_or("Task completed."));
-            format!("[task] id={} status={}\n{}", rec.id, rec.status, body)
+            // Single receipt-rendering path: same baseline, diff, and
+            // command-ledger rendering as the sync completion and `wait`.
+            let baseline = rec.baseline.clone().unwrap_or_default();
+            let params = CoworkerParams {
+                prompt: rec.prompt.clone(),
+                cwd: rec.cwd.clone(),
+                session_id: Some(rec.session_id.clone()),
+                reasoning_effort: None,
+                extensions: None,
+                skills: None,
+                test_command: None,
+                timeout_ms: None,
+                baseline: Some(baseline),
+            };
+            let text = CastorMcpServer::format_receipt_text(
+                state,
+                &params,
+                &rec.cwd,
+                &rec.session_id,
+                body,
+            )
+            .await;
+            format!("[task] id={} status={}\n{}", rec.id, rec.status, text)
         }
         TaskStatus::Failed | TaskStatus::RejectedDecomposition => format!(
             "[task] id={} status={}\nReason: {}",
@@ -1438,8 +1488,8 @@ mod tests {
     /// A completed task's full final report (`output`) is returned intact
     /// by `status_text`, taking precedence over the short `reason` line so
     /// a >sync-window task never truncates its answer.
-    #[test]
-    fn status_text_returns_full_output_for_completed_tasks() {
+    #[tokio::test]
+    async fn status_text_returns_full_output_for_completed_tasks() {
         let rec = crate::task::registry::TaskRecord {
             id: "task_full".into(),
             status: crate::task::registry::TaskStatus::Completed,
@@ -1454,13 +1504,14 @@ mod tests {
             created_at: 0,
             started_at: None,
             ended_at: None,
+            baseline: None,
         };
         // `status_text` only touches the record for terminal statuses; a
         // throwaway state dir is never read.
         let dir = std::env::temp_dir().join("castor_status_text_test");
         let _ = std::fs::remove_dir_all(&dir);
         let state = crate::state::StateDir::new(dir);
-        let text = status_text(&state, 18021, &rec);
+        let text = status_text(&state, 18021, &rec).await;
         assert!(
             text.contains("the full multi-paragraph final report"),
             "got: {text}"
@@ -1472,7 +1523,7 @@ mod tests {
         // With no `output`, the reason line remains the fallback.
         let mut no_output = rec.clone();
         no_output.output = None;
-        let text2 = status_text(&state, 18021, &no_output);
+        let text2 = status_text(&state, 18021, &no_output).await;
         assert!(text2.contains("short reason"), "got: {text2}");
     }
 
@@ -1628,6 +1679,7 @@ mod tests {
             created_at,
             started_at: None,
             ended_at: None,
+            baseline: None,
         }
     }
 
@@ -1934,6 +1986,7 @@ mod tests {
             created_at: 0,
             started_at: Some(0),
             ended_at: None,
+            baseline: None,
         };
 
         let line = format_live_turn_status(&state, &rec).expect("live status line");
@@ -2067,6 +2120,7 @@ mod tests {
                     created_at: 0,
                     started_at: None,
                     ended_at: Some(crate::platform::now_epoch_ms()),
+                    baseline: None,
                 };
                 std::fs::write(&path, serde_json::to_string_pretty(&rec).unwrap()).unwrap();
             })
@@ -2290,8 +2344,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn status_text_includes_live_block_for_queued_task() {
+    #[tokio::test]
+    async fn status_text_includes_live_block_for_queued_task() {
         let dir = std::env::temp_dir().join(format!(
             "castor_status_live_{}_{}",
             std::process::id(),
@@ -2324,8 +2378,9 @@ mod tests {
             created_at: crate::platform::now_epoch_ms(),
             started_at: None,
             ended_at: None,
+            baseline: None,
         };
-        let text = status_text(&state, 18021, &rec);
+        let text = status_text(&state, 18021, &rec).await;
         assert!(text.contains("status=queued"), "{text}");
         assert!(text.contains("turn=3"), "{text}");
         assert!(text.contains("prompt_tokens=1200"), "{text}");
@@ -2366,6 +2421,7 @@ mod tests {
             created_at: crate::platform::now_epoch_ms(),
             started_at: Some(crate::platform::now_epoch_ms()),
             ended_at: None,
+            baseline: None,
         };
 
         let sess = state.sessions().join("sess_tail");
@@ -2423,6 +2479,7 @@ mod tests {
             created_at: crate::platform::now_epoch_ms(),
             started_at: Some(crate::platform::now_epoch_ms()),
             ended_at: None,
+            baseline: None,
         };
         let sess = state.sessions().join("sess_zst");
         std::fs::create_dir_all(&sess).unwrap();
@@ -2480,6 +2537,7 @@ mod tests {
             created_at: crate::platform::now_epoch_ms(),
             started_at: Some(crate::platform::now_epoch_ms()),
             ended_at: None,
+            baseline: None,
         };
         let sess = state.sessions().join("sess_zst_tail");
         std::fs::create_dir_all(&sess).unwrap();
@@ -2545,6 +2603,7 @@ mod tests {
             created_at: crate::platform::now_epoch_ms(),
             started_at: Some(crate::platform::now_epoch_ms()),
             ended_at: None,
+            baseline: None,
         };
         let sess = state.sessions().join("sess_tr");
         std::fs::create_dir_all(&sess).unwrap();
@@ -2615,6 +2674,7 @@ mod tests {
             created_at: crate::platform::now_epoch_ms(),
             started_at: Some(crate::platform::now_epoch_ms()),
             ended_at: None,
+            baseline: None,
         };
 
         // No ledger at all → None.
@@ -2649,8 +2709,8 @@ mod tests {
     /// `status_text` renders every terminal and live status shape: the
     /// failed/rejected reason line, the cancelled one-liner, and the queued
     /// live block with the wait command.
-    #[test]
-    fn status_text_renders_every_status_shape() {
+    #[tokio::test]
+    async fn status_text_renders_every_status_shape() {
         let dir = std::env::temp_dir().join(format!(
             "castor_status_shapes_{}_{}",
             std::process::id(),
@@ -2676,38 +2736,39 @@ mod tests {
             created_at: crate::platform::now_epoch_ms(),
             started_at: None,
             ended_at: None,
+            baseline: None,
         };
 
         // Failed with a reason.
         let mut rec = base();
         rec.status = crate::task::registry::TaskStatus::Failed;
         rec.reason = Some("boom".into());
-        let text = status_text(&state, 18021, &rec);
+        let text = status_text(&state, 18021, &rec).await;
         assert!(text.contains("status=failed"), "{text}");
         assert!(text.contains("boom"), "{text}");
 
         // Failed without a reason: the canned fallback.
         let mut rec = base();
         rec.status = crate::task::registry::TaskStatus::Failed;
-        let text = status_text(&state, 18021, &rec);
+        let text = status_text(&state, 18021, &rec).await;
         assert!(text.contains("Unknown failure"), "{text}");
 
         // Rejected decomposition.
         let mut rec = base();
         rec.status = crate::task::registry::TaskStatus::RejectedDecomposition;
         rec.reason = Some("gate".into());
-        let text = status_text(&state, 18021, &rec);
+        let text = status_text(&state, 18021, &rec).await;
         assert!(text.contains("status=rejected_decomposition"), "{text}");
 
         // Cancelled: the one-liner.
         let mut rec = base();
         rec.status = crate::task::registry::TaskStatus::Cancelled;
-        let text = status_text(&state, 18021, &rec);
+        let text = status_text(&state, 18021, &rec).await;
         assert_eq!(text, "[task] id=task_shape status=cancelled", "{text}");
 
         // Queued: the live block with the wait command.
         let rec = base();
-        let text = status_text(&state, 18021, &rec);
+        let text = status_text(&state, 18021, &rec).await;
         assert!(text.contains("status=queued"), "{text}");
         assert!(
             text.contains("/task/task_shape/wait?timeout_s=3600"),
@@ -2732,16 +2793,34 @@ mod tests {
         crate::task::registry::TaskRegistry,
         String,
     ) {
+        seed_wait_env_with_session(_lock, "sess_wait").await
+    }
+
+    /// Same as [`Self::seed_wait_env`] but with an explicit session id, so
+    /// tests that need the session's ledger directory can address it without
+    /// guessing the generated name.
+    async fn seed_wait_env_with_session(
+        _lock: &tokio::sync::MutexGuard<'_, ()>,
+        session_id: &str,
+    ) -> (
+        tempfile::TempDir,
+        crate::task::registry::TaskRegistry,
+        String,
+    ) {
         unsafe {
             std::env::set_var("CASTOR_DISABLE_DAEMONS", "1");
             std::env::set_var("CASTOR_SYNC_TIMEOUT_SECS", "1");
         }
         let dir = tempfile::TempDir::new().unwrap();
-        unsafe { std::env::set_var("CASTOR_STATE_DIR", dir.path()) };
-        let state = StateDir::new(dir.path().to_path_buf());
+        // The state-dir env override goes through `platform::to_host_path` on
+        // read; pin the override to the canonical host path so a WSL temp
+        // path never leaks into the native path space.
+        let state_dir = crate::platform::to_host_path(dir.path());
+        unsafe { std::env::set_var("CASTOR_STATE_DIR", &state_dir) };
+        let state = StateDir::new(state_dir);
         let registry = crate::task::registry::TaskRegistry::new(&state);
         let task_id = registry
-            .create("wait probe", "/tmp", "sess_wait")
+            .create("wait probe", "/tmp", session_id)
             .await
             .unwrap();
         (dir, registry, task_id)
@@ -2781,6 +2860,120 @@ mod tests {
         // receipt sections stay omitted.
         assert!(!text.contains("## Workspace Diff"), "{text}");
         assert!(!text.contains("## Commands Executed"), "{text}");
+    }
+
+    /// `castor_task(action="wait")` on a completed task whose dispatch left
+    /// a real workspace diff and an executed-command ledger must return BOTH
+    /// receipt sections through the single shared rendering path — never
+    /// dropping `## Workspace Diff` or `## Commands Executed` on async
+    /// completion.
+    #[tokio::test]
+    async fn task_wait_returns_workspace_diff_and_commands_executed() {
+        use crate::config::ENV_LOCK;
+        let _lock = ENV_LOCK.lock().await;
+        // Unique per-run session id: the ledger dir below must match the
+        // record's session id exactly, and a fixed name could collide with
+        // a stale ledger from an earlier run of this test.
+        let session = format!("sess_diff_{}", crate::platform::now_epoch_ms());
+        let (_dir, registry, task_id) = seed_wait_env_with_session(&_lock, &session).await;
+
+        // A real git repo with a committed base file, then a tracked change
+        // (simulating what the worker edited before finishing).
+        let repo = tempfile::TempDir::new().unwrap();
+        let root = repo.path();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .output()
+                .expect("git available");
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "t@t"]);
+        git(&["config", "user.name", "t"]);
+        std::fs::write(root.join("base.txt"), "base\n").unwrap();
+        git(&["add", "base.txt"]);
+        git(&["commit", "-qm", "init"]);
+        std::fs::write(root.join("base.txt"), "edited by the worker\n").unwrap();
+
+        // A session ledger with one clean-exit bash call carrying a hidden
+        // ERROR line in its output.
+        let state_dir = _dir.path();
+        let sess = StateDir::new(state_dir.to_path_buf()).sessions().join(&session);
+        std::fs::create_dir_all(&sess).unwrap();
+        let ledger = concat!(
+            "{\"type\":\"dispatch\",\"tool_calls\":[{\"id\":\"c0\",\"name\":\"bash\",",
+            "\"arguments\":\"{\\\"command\\\":\\\"make test\\\"}\"}]}",
+            "\n",
+            "{\"type\":\"tool_result\",\"tool_call_id\":\"c0\",\"name\":\"bash\",",
+            "\"is_error\":false,\"output\":\"ok\\nERROR: hidden failure mid-run\\nmore ok\"}",
+            "\n"
+        );
+        std::fs::write(sess.join("events.jsonl"), ledger).unwrap();
+
+        // Persist the dispatch baseline on the record so the async reader
+        // renders against the same snapshot the worker used.
+        registry
+            .update(&task_id, |r| {
+                r.cwd = root.to_string_lossy().into_owned();
+                r.baseline = Some(receipt::Baseline::capture(root));
+            })
+            .await
+            .unwrap();
+        registry
+            .transition_with_output(
+                &task_id,
+                crate::task::registry::TaskStatus::Completed,
+                Some("done".into()),
+                Some("the full final report".into()),
+            )
+            .await
+            .unwrap();
+
+        let server = CastorMcpServer::new(DEFAULT_TOOL_PREFIX);
+        let res = server
+            .handle_task(Some(json!({"action": "wait", "task_id": task_id})))
+            .await;
+        let text = res
+            .content
+            .iter()
+            .filter_map(|c| c.as_text())
+            .map(|t| t.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        // Debug probe: the record must be on disk where the handler looks.
+        let tasks_dir = StateDir::new(_dir.path()).tasks();
+        let listing = std::fs::read_dir(&tasks_dir)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_else(|e| format!("ERR {e}"));
+        let handler_state = crate::config::load_with(|key| std::env::var(key).ok())
+            .map(|l| l.config.state_dir.display().to_string())
+            .unwrap_or_else(|e| format!("LOAD_ERR {e}"));
+        let env_now = std::env::var("CASTOR_STATE_DIR").unwrap_or_else(|_| "<unset>".into());
+        assert!(
+            text.contains("## Workspace Diff"),
+            "wait must carry the workspace diff: {text} | tasks_dir={} handler_state={handler_state} env_now={env_now} task_id={task_id}",
+            listing
+        );
+        assert!(
+            text.contains("edited by the worker"),
+            "wait diff must carry the ground-truth change: {text}"
+        );
+        assert!(
+            text.contains("## Commands Executed"),
+            "wait must carry the command ledger: {text}"
+        );
+        assert!(
+            text.contains("ERROR: hidden failure mid-run"),
+            "embedded diagnostics must surface: {text}"
+        );
     }
 
     #[tokio::test]
