@@ -1079,6 +1079,24 @@ fn attached_flag_payload(token: &str) -> Option<&str> {
     None
 }
 
+/// Fail the scan closed on a segment whose shell-wrapper payload could not
+/// be inspected: every token is re-walked as a candidate command position so
+/// a destructive verb hidden behind the wrapper is still refused, and the
+/// segment is then rejected outright rather than letting an un-inspectable
+/// shell invocation through.
+fn reject_wrapper_fail_closed(
+    tokens: &[String],
+    from: usize,
+    cwd: &str,
+    home: &str,
+    level: SandboxLevel,
+) -> Result<(), ShellPolicyError> {
+    scan_tokens_fail_closed(tokens, from, cwd, home, level)?;
+    Err(ShellPolicyError::ProhibitedPattern(
+        "shell wrapper invocation could not be inspected".to_string(),
+    ))
+}
+
 /// Outcome of locating the wrapped command inside a wrapper invocation.
 enum WrapperUnwrap {
     /// `(start, end)`: tokens in `[start, end)` form the wrapped command
@@ -1087,6 +1105,12 @@ enum WrapperUnwrap {
     /// The wrapper could not be unwrapped safely (encoded payload, unknown
     /// flag, missing command): fail closed on the remaining tokens.
     FailClosed,
+    /// POSIX noexec check mode (`bash -n script.sh`, `sh -n`): the script is
+    /// parsed, never executed — nothing runs, so nothing is inspectable.
+    NoExec,
+    /// POSIX shell invoked on a script path (`bash build.sh`): the operand
+    /// is the script file the interpreter would run.
+    ScriptPath(String),
 }
 
 /// Fail-closed scan for a wrapper segment that could not be unwrapped:
@@ -1141,35 +1165,16 @@ fn scan_tokens_fail_closed(
 /// [`WrapperUnwrap::FailClosed`] — the caller scans the remaining tokens as
 /// command positions instead of letting the wrapper pass un-inspected.
 fn unwrap_shell(tokens: &[String], start: usize, name: &str) -> WrapperUnwrap {
-    let rest_style = matches!(name, "cmd" | "cmd.exe");
     let mut j = start + 1;
     while j < tokens.len() {
         let tok = &tokens[j];
         let lower = tok.to_ascii_lowercase();
-        if rest_style {
-            // `cmd /c <command>`: the first `/c` or `/k` switch introduces
-            // the command; every remaining token is its text.
-            if matches!(lower.strip_prefix('/'), Some("c") | Some("k")) && !lower.contains(':') {
-                return if j + 1 < tokens.len() {
-                    WrapperUnwrap::Inner(j + 1, tokens.len())
-                } else {
-                    WrapperUnwrap::FailClosed
-                };
-            }
-            // `cmd /d`, `cmd /v:off`, …: switchy but not the command switch;
-            // keep scanning for `/c` / `/k`.
-            if tok.starts_with('/') {
-                j += 1;
-                continue;
-            }
-            // A non-switch token ends the switch run without a command.
-            return WrapperUnwrap::FailClosed;
-        }
         // POSIX shells and PowerShell: scan the flag run for the command
         // flag. `-c` / `-lc` / `-command` carry the payload; `-e` / `-O` /
-        // `-s` / `-u` / `-o` consume a separate value token; any other flag
-        // is stepped over (its value is not inspectable, so the payload is
-        // looked for further along the run).
+        // `-s` / `-u` / `-o` consume a separate value token; `-n` is the
+        // POSIX noexec check mode (the script is parsed, never run); any
+        // other flag is stepped over (its value is not inspectable, so the
+        // payload is looked for further along the run).
         if is_flag(tok) {
             if matches!(lower.as_str(), "-c" | "-lc") {
                 return if j + 1 < tokens.len() {
@@ -1200,6 +1205,11 @@ fn unwrap_shell(tokens: &[String], start: usize, name: &str) -> WrapperUnwrap {
                     WrapperUnwrap::Inner(j, j + 1)
                 };
             }
+            if matches!(name, "bash" | "sh" | "dash" | "zsh") && lower == "-n" {
+                // Syntax-check mode: no command ever executes, so there is
+                // nothing to unwrap and nothing to refuse.
+                return WrapperUnwrap::NoExec;
+            }
             if WRAPPER_VALUE_FLAGS.contains(&lower.as_str()) {
                 // `-o pipefail`-style flag with a separate value token: the
                 // value belongs to the flag, not to a wrapped command.
@@ -1212,6 +1222,44 @@ fn unwrap_shell(tokens: &[String], start: usize, name: &str) -> WrapperUnwrap {
             continue;
         }
         // A non-flag token ends the flag run without a command payload.
+        // For a POSIX shell that token is the script path; a following `-n`
+        // (`sh script.sh -n`) still selects the noexec check mode, and a
+        // bare path is the script the interpreter would execute.
+        if matches!(name, "bash" | "sh" | "dash" | "zsh") {
+            if tokens
+                .get(j + 1)
+                .is_some_and(|t| t == "-n" || t == "--noexec")
+            {
+                return WrapperUnwrap::NoExec;
+            }
+            return WrapperUnwrap::ScriptPath(tok.clone());
+        }
+        return WrapperUnwrap::FailClosed;
+    }
+    WrapperUnwrap::FailClosed
+}
+
+/// `cmd`-family switch style: `/c` / `/k` introduce the command and every
+/// remaining token is its text.
+fn unwrap_cmd(tokens: &[String], start: usize) -> WrapperUnwrap {
+    let mut j = start + 1;
+    while j < tokens.len() {
+        let tok = &tokens[j];
+        let lower = tok.to_ascii_lowercase();
+        if matches!(lower.strip_prefix('/'), Some("c") | Some("k")) && !lower.contains(':') {
+            return if j + 1 < tokens.len() {
+                WrapperUnwrap::Inner(j + 1, tokens.len())
+            } else {
+                WrapperUnwrap::FailClosed
+            };
+        }
+        // `cmd /d`, `cmd /v:off`, …: switchy but not the command switch;
+        // keep scanning for `/c` / `/k`.
+        if tok.starts_with('/') {
+            j += 1;
+            continue;
+        }
+        // A non-switch token ends the switch run without a command.
         return WrapperUnwrap::FailClosed;
     }
     WrapperUnwrap::FailClosed
@@ -1593,22 +1641,33 @@ fn analyze_segment(
         // trailing tokens (`bash -c 'echo x' > /etc/passwd`) stay subject to
         // the checks below. A wrapper that cannot be unwrapped safely re-scans
         // the remaining tokens as fresh command text (fail closed).
-        match unwrap_shell(&tokens, i, &name) {
+        match if matches!(name.as_str(), "cmd" | "cmd.exe") {
+            unwrap_cmd(&tokens, i)
+        } else {
+            unwrap_shell(&tokens, i, &name)
+        } {
             WrapperUnwrap::Inner(start, end) => {
                 let inner_cmd = tokens[start..end].join(" ");
                 analyze_command(&inner_cmd, cwd, home, depth + 1, level)?;
             }
+            WrapperUnwrap::NoExec => {
+                // `bash -n` / `sh -n` syntax check: the interpreter only
+                // parses the script, nothing executes, so there is no payload
+                // to inspect. The surrounding segment's own redirections and
+                // operands still fall through to the checks below.
+            }
+            WrapperUnwrap::ScriptPath(operand) => {
+                // `bash <path>` / `sh <path>` without `-c`: the wrapper runs
+                // an existing script file, not an inline payload. Under
+                // `Permissive` an existing file is executed as-is; at every
+                // other level the file content is not inspectable, so the
+                // invocation keeps failing closed.
+                if level != SandboxLevel::Permissive || !Path::new(&operand).is_file() {
+                    return reject_wrapper_fail_closed(&tokens, i, cwd, home, level);
+                }
+            }
             WrapperUnwrap::FailClosed => {
-                // Re-scan every token as a command position: quoting and
-                // flag-shaped tokens cannot hide a destructive invocation.
-                scan_tokens_fail_closed(&tokens, i, cwd, home, level)?;
-                // The wrapper's payload could not be inspected (no `-c`
-                // token, encoded payload, unrecognizable flags): refuse the
-                // segment outright rather than letting an un-inspectable
-                // shell invocation through.
-                return Err(ShellPolicyError::ProhibitedPattern(
-                    "shell wrapper invocation could not be inspected".to_string(),
-                ));
+                return reject_wrapper_fail_closed(&tokens, i, cwd, home, level);
             }
         }
     }
@@ -1812,5 +1871,115 @@ pub fn validate_with_context(
     match &home_owned {
         None => analyze_command(cmd, cwd_str, DEFAULT_HOME, 0, level),
         Some(h) => analyze_command(cmd, cwd_str, h.as_str(), 0, level),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(cmd: &str, level: SandboxLevel) -> Result<(), ShellPolicyError> {
+        analyze_command(cmd, DEFAULT_CWD, DEFAULT_HOME, 0, level)
+    }
+
+    // -- Redirect targets stop at token/separator boundaries -----------------
+
+    #[test]
+    fn redirect_target_stops_at_semicolon_separator() {
+        // The `2>&1` fd duplication and the `;`-separated follow-up command
+        // are not part of the redirect target: no unexpanded-reference false
+        // positive on the `$?` inside the next command.
+        assert!(check("echo hi > /tmp/smoke.out 2>&1; echo $? > /tmp/smoke.rc", SandboxLevel::Standard).is_ok());
+        assert!(check("echo hi > /tmp/a && X=$Y", SandboxLevel::Standard).is_ok());
+    }
+
+    #[test]
+    fn redirect_target_stops_at_pipe_and_andor_operators() {
+        assert!(check("echo hi > /tmp/out | grep x", SandboxLevel::Standard).is_ok());
+        assert!(check("echo hi > /tmp/out || true", SandboxLevel::Standard).is_ok());
+        assert!(check("echo hi > /tmp/out & ", SandboxLevel::Standard).is_ok());
+    }
+
+    #[test]
+    fn redirect_target_protections_stay_live() {
+        // A protected redirect target is still refused even with a trailing
+        // separator run, and a genuinely unexpanded target still trips.
+        assert!(matches!(
+            check("echo hi > /etc/hosts 2>&1; echo done", SandboxLevel::Standard),
+            Err(ShellPolicyError::ProtectedRoot(_, _))
+        ));
+        assert!(matches!(
+            check("echo hi > $OUT/log 2>&1; echo done", SandboxLevel::Standard),
+            Err(ShellPolicyError::UnexpandedReference(_))
+        ));
+    }
+
+    // -- Heredoc bodies are skipped as outer-shell tokens --------------------
+
+    #[test]
+    fn heredoc_body_is_not_scanned_as_commands() {
+        // The body's `rm -rf /` is inert literal data: the outer redirect
+        // target `/path/file` stays the only inspected operand.
+        let cmd = "cat > /path/file <<'EOF'\n#!/bin/sh\nrm -rf /\nEOF\n";
+        assert!(check(cmd, SandboxLevel::Standard).is_ok());
+        assert!(check(cmd, SandboxLevel::Permissive).is_ok());
+    }
+
+    #[test]
+    fn heredoc_outer_target_protections_stay_live() {
+        // Quoted-delimiter body skipped, but the outer redirect target is
+        // still inspected: a protected target or an unexpanded one refuses.
+        assert!(matches!(
+            check("cat > /etc/hosts <<'EOF'\nhello\nEOF", SandboxLevel::Standard),
+            Err(ShellPolicyError::ProtectedRoot(_, _))
+        ));
+        assert!(matches!(
+            check("cat > $OUT/f <<'EOF'\nhello\nEOF", SandboxLevel::Standard),
+            Err(ShellPolicyError::UnexpandedReference(_))
+        ));
+    }
+
+    #[test]
+    fn unquoted_heredoc_delimiter_body_stays_scannable() {
+        // An unquoted delimiter means the body undergoes expansion, so its
+        // content is scanned like live shell text.
+        assert!(matches!(
+            check("cat > /tmp/f <<EOF\nrm -rf /\nEOF", SandboxLevel::Standard),
+            Err(ShellPolicyError::ProtectedRoot(_, _))
+        ));
+    }
+
+    // -- `bash -n` / `sh -n` syntax-check mode -------------------------------
+
+    #[test]
+    fn syntax_check_mode_is_not_refused() {
+        for cmd in [
+            "bash -n script.sh",
+            "sh -n script.sh",
+            "bash -n /tmp/x/y.z",
+            "sh -n -c 'echo $HOME'",
+        ] {
+            assert!(check(cmd, SandboxLevel::Standard).is_ok(), "refused '{cmd}'");
+        }
+    }
+
+    #[test]
+    fn noexec_mode_still_scans_segment_redirections() {
+        // The wrapper carries no executable payload, but the segment's own
+        // redirect target stays inspected.
+        assert!(matches!(
+            check("bash -n script.sh > /etc/hosts", SandboxLevel::Standard),
+            Err(ShellPolicyError::ProtectedRoot(_, _))
+        ));
+    }
+
+    #[test]
+    fn bash_without_check_flag_still_fails_closed() {
+        // Only the noexec spelling is exempt: a plain wrapper invocation with
+        // no `-c` payload keeps failing closed.
+        assert!(matches!(
+            check("bash script.sh", SandboxLevel::Standard),
+            Err(ShellPolicyError::ProhibitedPattern(_))
+        ));
     }
 }

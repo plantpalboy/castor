@@ -1999,4 +1999,60 @@ mod permissive_tests {
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
     }
+
+    /// `setsid` joins the permissive detachment lane: allowed under
+    /// `Permissive`, still refused under `Strict`/`Standard`.
+    #[test]
+    fn permissive_allows_setsid_strict_and_standard_refuse() {
+        for level in [SandboxLevel::Strict, SandboxLevel::Standard] {
+            assert!(
+                matches!(
+                    validate("setsid sleep 30", level),
+                    Err(ShellPolicyError::DetachedProcess(_))
+                ),
+                "setsid must stay refused under {level:?}"
+            );
+        }
+        assert!(validate("setsid sleep 30", SandboxLevel::Permissive).is_ok());
+        assert!(validate("setsid nohup povray -b test.pov", SandboxLevel::Permissive).is_ok());
+    }
+
+    /// Running an existing script (`bash <path>` / `sh <path>`) is allowed
+    /// under `Permissive`; `Strict`/`Standard` keep failing closed, and the
+    /// catastrophic guards still bind under `Permissive`.
+    #[test]
+    fn permissive_allows_script_path_execution() {
+        let dir = std::env::temp_dir().join("castor-permissive-script-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("run.sh");
+        std::fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+        let script_str = script.to_string_lossy().to_string();
+        for cmd in [
+            format!("bash {}", script_str),
+            format!("sh {}", script_str),
+        ] {
+            for level in [SandboxLevel::Strict, SandboxLevel::Standard] {
+                assert!(
+                    matches!(
+                        validate(&cmd, level),
+                        Err(ShellPolicyError::ProhibitedPattern(_))
+                    ),
+                    "'{cmd}' must stay refused under {level:?}"
+                );
+            }
+            assert!(
+                validate(&cmd, SandboxLevel::Permissive).is_ok(),
+                "'{cmd}' must be allowed under Permissive"
+            );
+        }
+        // A protected script target stays refused even under Permissive
+        // (the file is absent, so the invocation fails closed as well).
+        assert!(validate("bash /root/evil.sh", SandboxLevel::Permissive).is_err());
+        // Inline `-c` wrappers keep their existing inspection path.
+        assert!(matches!(
+            validate("bash -c 'rm -rf /'", SandboxLevel::Permissive),
+            Err(ShellPolicyError::ProtectedRoot(_, _))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -148,6 +148,13 @@ pub const TASK_LIST_LIMIT_MIN: usize = 1;
 pub const TASK_LIST_LIMIT_DEFAULT: usize = 10;
 pub const TASK_LIST_LIMIT_MAX: usize = 100;
 
+/// Sync window for the `coworker` tool: seconds to wait in-band for the
+/// worker before falling back to the background ack. `CASTOR_SYNC_TIMEOUT_SECS`
+/// overrides the default; `0` dispatches and acks immediately; the ceiling
+/// bounds how long one MCP call may block a client.
+pub const SYNC_TIMEOUT_DEFAULT_SECS: u64 = 3;
+pub const SYNC_TIMEOUT_MAX_SECS: u64 = 3600;
+
 /// Clamp a `list` `limit` into [`TASK_LIST_LIMIT_MIN`, [`TASK_LIST_LIMIT_MAX`]].
 pub fn clamp_task_list_limit(limit: usize) -> usize {
     limit.clamp(TASK_LIST_LIMIT_MIN, TASK_LIST_LIMIT_MAX)
@@ -323,6 +330,19 @@ impl CastorMcpServer {
         ]
     }
 
+    /// Sync window for `coworker`: seconds to wait in-band for the worker
+    /// before falling back to the background ack. Read from
+    /// `CASTOR_SYNC_TIMEOUT_SECS` (default [`SYNC_TIMEOUT_DEFAULT_SECS`],
+    /// ceiling [`SYNC_TIMEOUT_MAX_SECS`]); an unparseable value falls back
+    /// to the default.
+    fn sync_timeout_secs() -> u64 {
+        std::env::var("CASTOR_SYNC_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(SYNC_TIMEOUT_DEFAULT_SECS)
+            .min(SYNC_TIMEOUT_MAX_SECS)
+    }
+
     /// Parse and validate the `coworker` tool's JSON arguments.
     fn parse_coworker_args(args: Option<Value>) -> Result<CoworkerParams, String> {
         let Some(v) = args else {
@@ -463,11 +483,9 @@ impl CastorMcpServer {
         }
 
         // Zero-Turn Execution Contract: sync window for fast tasks.
-        // Configurable via CASTOR_SYNC_TIMEOUT_SECS (default 3, 0 = immediately background).
-        let sync_timeout_secs = std::env::var("CASTOR_SYNC_TIMEOUT_SECS")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(3);
+        // Configurable via CASTOR_SYNC_TIMEOUT_SECS (default 3, 0 =
+        // immediately background, ceiling 3600 s).
+        let sync_timeout_secs = Self::sync_timeout_secs();
 
         if sync_timeout_secs > 0 {
             let sync_dur = std::time::Duration::from_secs(sync_timeout_secs);
@@ -1912,6 +1930,48 @@ mod tests {
         assert!(
             params.timeout_ms.unwrap() >= 10_000,
             "timeout must clamp up"
+        );
+    }
+
+    /// `CASTOR_SYNC_TIMEOUT_SECS` parsing and ceiling: the default holds
+    /// when the variable is unset or unparseable, an explicit value wins up
+    /// to [`SYNC_TIMEOUT_MAX_SECS`], and nothing exceeds the ceiling.
+    #[test]
+    fn sync_timeout_secs_parses_and_clamps() {
+        let saved = std::env::var("CASTOR_SYNC_TIMEOUT_SECS").ok();
+        struct Restore(Option<String>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => unsafe { std::env::set_var("CASTOR_SYNC_TIMEOUT_SECS", v) },
+                    None => unsafe { std::env::remove_var("CASTOR_SYNC_TIMEOUT_SECS") },
+                }
+            }
+        }
+        let _restore = Restore(saved);
+
+        unsafe { std::env::remove_var("CASTOR_SYNC_TIMEOUT_SECS") };
+        assert_eq!(
+            CastorMcpServer::sync_timeout_secs(),
+            SYNC_TIMEOUT_DEFAULT_SECS
+        );
+
+        unsafe { std::env::set_var("CASTOR_SYNC_TIMEOUT_SECS", "not-a-number") };
+        assert_eq!(
+            CastorMcpServer::sync_timeout_secs(),
+            SYNC_TIMEOUT_DEFAULT_SECS
+        );
+
+        unsafe { std::env::set_var("CASTOR_SYNC_TIMEOUT_SECS", "0") };
+        assert_eq!(CastorMcpServer::sync_timeout_secs(), 0);
+
+        unsafe { std::env::set_var("CASTOR_SYNC_TIMEOUT_SECS", "600") };
+        assert_eq!(CastorMcpServer::sync_timeout_secs(), 600);
+
+        unsafe { std::env::set_var("CASTOR_SYNC_TIMEOUT_SECS", "999999") };
+        assert_eq!(
+            CastorMcpServer::sync_timeout_secs(),
+            SYNC_TIMEOUT_MAX_SECS
         );
     }
 
