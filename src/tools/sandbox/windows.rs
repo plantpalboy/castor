@@ -97,6 +97,7 @@ mod imp {
     use windows_sys::Win32::Foundation::{
         CloseHandle, FALSE, HANDLE, INVALID_HANDLE_VALUE, TRUE, WAIT_OBJECT_0,
     };
+    use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSidToSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT, SetNamedSecurityInfoW,
     };
@@ -125,6 +126,60 @@ mod imp {
         CREATE_SUSPENDED, CreateProcessAsUserW, GetExitCodeProcess, INFINITE, OpenProcessToken,
         ResumeThread, STARTF_USESTDHANDLES, WaitForSingleObject,
     };
+
+    /// `CreateProcessAsUserW` retried a bounded number of times when the
+    /// spawn fails with a transient system error. The call snapshots the
+    /// process-wide inheritable-handle table; under heavy concurrent spawn
+    /// pressure (or a transient resource shortage) the OS can refuse the
+    /// snapshot with `ERROR_INVALID_HANDLE (6)` / `ERROR_NOT_ENOUGH_MEMORY
+    /// (8)` / `ERROR_NO_SYSTEM_RESOURCES (145)` even though every handle and
+    /// parameter is valid. Retrying with a small backoff clears it;
+    /// deterministic parameter errors (1/5/87/123) are never retried.
+    const SPAWN_TRANSIENT_MAX_ATTEMPTS: u32 = 5;
+
+    pub(super) fn create_process_as_user_with_retry(
+        token: windows_sys::Win32::Foundation::HANDLE,
+        cmdline: *mut u16,
+        cwd: Option<&[u16]>,
+        startup: *const windows_sys::Win32::System::Threading::STARTUPINFOW,
+        info: *mut windows_sys::Win32::System::Threading::PROCESS_INFORMATION,
+        extra_flags: u32,
+    ) -> bool {
+        for attempt in 0..SPAWN_TRANSIENT_MAX_ATTEMPTS {
+            let ok = unsafe {
+                CreateProcessAsUserW(
+                    token,
+                    std::ptr::null(),
+                    cmdline,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    TRUE,
+                    CREATE_SUSPENDED
+                        | windows_sys::Win32::System::Threading::EXTENDED_STARTUPINFO_PRESENT
+                        | extra_flags,
+                    std::ptr::null(),
+                    cwd.map_or(std::ptr::null(), |w| w.as_ptr()),
+                    startup,
+                    info,
+                )
+            };
+            if ok != FALSE {
+                return true;
+            }
+            let code = unsafe { GetLastError() };
+            let transient = matches!(
+                code,
+                6   // ERROR_INVALID_HANDLE
+                    | 8   // ERROR_NOT_ENOUGH_MEMORY
+                    | 145 // ERROR_NO_SYSTEM_RESOURCES
+            );
+            if !transient || attempt + 1 == SPAWN_TRANSIENT_MAX_ATTEMPTS {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10 * (attempt as u64 + 1)));
+        }
+        false
+    }
 
     use super::{CAPABILITY_ACE_MASK, capability_subauthorities};
 
@@ -971,26 +1026,20 @@ mod imp {
                 );
                 return Err(io::Error::last_os_error());
             }
-            let ok = CreateProcessAsUserW(
+            let ok = create_process_as_user_with_retry(
                 token,
-                std::ptr::null(),
                 cmdline,
-                std::ptr::null(),
-                std::ptr::null(),
-                TRUE,
-                CREATE_SUSPENDED
-                    | windows_sys::Win32::System::Threading::EXTENDED_STARTUPINFO_PRESENT,
-                std::ptr::null(),
-                cwd_wide.as_ref().map_or(std::ptr::null(), |w| w.as_ptr()),
+                cwd_wide.as_deref(),
                 &raw const startup_ex.StartupInfo,
                 &mut info,
+                0,
             );
             windows_sys::Win32::System::Threading::DeleteProcThreadAttributeList(
                 startup_ex.lpAttributeList,
             );
             ok
         };
-        if ok == FALSE {
+        if !ok {
             return Err(io::Error::last_os_error());
         }
         let process = Handle(info.hProcess);
@@ -1728,28 +1777,21 @@ fn spawn_inner(
             );
             return Err(io::Error::last_os_error());
         }
-        let ok = windows_sys::Win32::System::Threading::CreateProcessAsUserW(
+        let ok = crate::tools::sandbox::windows::imp::create_process_as_user_with_retry(
             token,
-            std::ptr::null(),
             cmdline.as_mut_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            windows_sys::Win32::Foundation::TRUE,
-            windows_sys::Win32::System::Threading::CREATE_SUSPENDED
-                | windows_sys::Win32::System::Threading::CREATE_NO_WINDOW
-                | windows_sys::Win32::System::Threading::CREATE_UNICODE_ENVIRONMENT
-                | windows_sys::Win32::System::Threading::EXTENDED_STARTUPINFO_PRESENT,
-            std::ptr::null(),
-            cwd_wide.as_ref().map_or(std::ptr::null(), |w| w.as_ptr()),
+            cwd_wide.as_deref(),
             &raw const startup_ex.StartupInfo,
             &mut info,
+            windows_sys::Win32::System::Threading::CREATE_NO_WINDOW
+                | windows_sys::Win32::System::Threading::CREATE_UNICODE_ENVIRONMENT,
         );
         windows_sys::Win32::System::Threading::DeleteProcThreadAttributeList(
             startup_ex.lpAttributeList,
         );
         ok
     };
-    if ok == FALSE {
+    if !ok {
         return Err(io::Error::last_os_error());
     }
     // Assign before resume: zero race window between spawn and job entry.
@@ -1943,10 +1985,9 @@ fn restricted_live_spawn(
     ),
 ) -> io::Result<ConfinedSpawn> {
     use std::os::windows::io::FromRawHandle;
-    use windows_sys::Win32::Foundation::{CloseHandle, FALSE, TRUE};
+    use windows_sys::Win32::Foundation::{CloseHandle, FALSE};
     use windows_sys::Win32::System::Threading::{
-        CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
-        EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList,
+        CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, InitializeProcThreadAttributeList,
         PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
         UpdateProcThreadAttribute,
     };
@@ -2067,28 +2108,20 @@ fn restricted_live_spawn(
             }
             return Err(io::Error::last_os_error());
         }
-        let ok = CreateProcessAsUserW(
+        let ok = crate::tools::sandbox::windows::imp::create_process_as_user_with_retry(
             token,
-            std::ptr::null(),
             cmdline.as_mut_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            TRUE,
-            CREATE_SUSPENDED
-                | CREATE_NO_WINDOW
-                | CREATE_UNICODE_ENVIRONMENT
-                | EXTENDED_STARTUPINFO_PRESENT,
-            std::ptr::null(),
-            cwd_wide.as_ref().map_or(std::ptr::null(), |w| w.as_ptr()),
+            cwd_wide.as_deref(),
             &raw const startup_ex.StartupInfo,
             &mut info,
+            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
         );
         windows_sys::Win32::System::Threading::DeleteProcThreadAttributeList(
             startup_ex.lpAttributeList,
         );
         ok
     };
-    if ok == FALSE {
+    if !ok {
         if !stdin_from_caller {
             unsafe {
                 CloseHandle(stdin);
