@@ -77,7 +77,7 @@ Peer Engineering Invariants:\n\
     system_prompt.push_str(
         "- Finish Reporting: End every task with `finish(summary=...)`; put the full grounded report — changes, verification results, and exact `file:line` references — in `summary`, without repeating it in prose.\n\
 - Finish Self-Audit: Your `finish` summary is the only prose returned to the caller — never write \"shown above\"; include requested verbatim code/outputs directly and separate raw observations from hypotheses.\n\
-- Pre-Finish Verification: Before calling `finish`, audit every requirement, exact wording, and edge case against your actual diff, and check test/log output for unexpected errors or regressions — run verification commands without truncating pipes (`| tail`/`| head`) so full output stays visible.\n\
+- Pre-Finish Verification: Before calling `finish`, inspect comparable sibling implementations and adjacent tests/config to match local conventions; preserve the task's exact signatures, identifiers, quoted error messages, and directly observable side-effects — without inventing unrequested restrictions or skipping direct state updates assumed to be covered by internal helpers; then audit the actual `git diff` against every requirement and run verification commands without truncating pipes (`| tail`/`| head`) so full test output and captured error logs remain visible.\n\
 - Verification Discipline: Never claim completion or close a task without running the verification gate and confirming clean output.\n\
 - High-Throughput Batching: Always emit ALL independent tool calls in parallel within a single turn. When exploring, diagnosing, or refactoring, batch your searches and reads together (e.g. issue multiple `read_file` or `search_code` calls in one turn). Never ping-pong single reads or searches sequentially when they can be dispatched concurrently.\n\
 - Fast Iteration: Filter to the exact failing test (name-filtered `cargo test`, `pytest -k`) instead of looping full suites; prefer `cargo check --tests` for syntax/type loops; never `git stash` mid-task to probe HEAD.\n\
@@ -132,10 +132,13 @@ chaining many `bash` calls; single computations may run via `bash` with \
 Finish reporting: every task ends with `finish(summary=...)` carrying the 
 full grounded report — changes, verification results, and exact `file:line` 
 references — without repeating it in prose. The summary is the only prose 
-returned to the caller (never \"shown above\"), and before `finish` every 
-requirement, exact wording, and edge case is audited against the actual 
-diff with test/log output checked for unexpected errors or regressions, with \
-verification commands run without truncating pipes (`| tail`/`| head`) so \
+returned to the caller (never \"shown above\"); before `finish` comparable 
+sibling implementations and adjacent tests/config are inspected to match 
+local conventions, the task's exact signatures, identifiers, quoted error 
+messages, and directly observable side-effects are preserved without 
+invented restrictions or skipped direct state updates, every requirement 
+is audited against the actual `git diff`, and verification commands run 
+without truncating pipes (`| tail`/`| head`) so 
 full output stays visible.
 
 Invariants: Verification Discipline (never claim completion without running \
@@ -564,7 +567,7 @@ mod tests {
             assert!(prompt.contains(needle), "worker prompt missing '{needle}'");
         }
         // The finish self-audit discipline is part of the built prompt.
-        for needle in ["Finish Self-Audit", "Pre-Finish Verification"] {
+        for needle in ["Finish Self-Audit", "Pre-Finish Verification", "git diff"] {
             assert!(prompt.contains(needle), "worker prompt missing '{needle}'");
         }
     }

@@ -217,12 +217,32 @@ impl CompositeExecutor {
     /// prefix that resumed sessions reuse for cache hits.
     pub fn tool_schemas(&self) -> Vec<ToolSchema> {
         let mut schemas = builtin_tool_schemas();
+        // Availability gate: on airgapped hosts (no Brave key, unreachable
+        // SearXNG) `web_search` can only fail, so it is omitted from the
+        // advertised surface instead of burning a model turn on a guaranteed
+        // `SearxngUnreachableError`.
+        if !self.web_search_advertised() {
+            schemas.retain(|s| s.name != "web_search");
+        }
         if let Some(ref ext) = self.extensions {
             let mut ext_schemas = ext.tool_schemas();
             ext_schemas.sort_by(|a, b| a.name.cmp(&b.name));
             schemas.extend(ext_schemas);
         }
         schemas
+    }
+
+    /// Whether `web_search` is advertised by [`Self::tool_schemas`]: false
+    /// when neither a Brave API key nor a reachable SearXNG endpoint exists
+    /// (see [`web::web_search_available`]). Test builds short-circuit to
+    /// `true` so schema tests stay deterministic regardless of host network
+    /// state; the availability decision itself is unit-tested directly in
+    /// `web.rs` (Brave key / reachable loopback listener / closed port).
+    fn web_search_advertised(&self) -> bool {
+        if cfg!(test) {
+            return true;
+        }
+        web::web_search_available(self.web.searxng_base(), self.brave_api_key.as_deref())
     }
 
     /// Gracefully shut down the extension bridge's children (closing each

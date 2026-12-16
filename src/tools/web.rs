@@ -173,6 +173,43 @@ const USER_AGENT: &str = concat!(
     env!("CARGO_PKG_VERSION")
 );
 
+/// Availability probe budget: the SearXNG reachability check used by
+/// [`web_search_available`] must never stall tool-schema assembly for long.
+const AVAILABILITY_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// Whether `web_search` can succeed on this host: `true` when a Brave API
+/// key is configured, otherwise `true` only when the configured SearXNG
+/// endpoint accepts a TCP connection within [`AVAILABILITY_PROBE_TIMEOUT`].
+/// Tool-schema assembly uses this to omit `web_search` on airgapped hosts
+/// where every call would fail with `SearxngUnreachableError` /
+/// `SearxngNotConfiguredError`, so the model never spends a turn on a
+/// guaranteed failure.
+pub(crate) fn web_search_available(searxng_url: Option<&str>, brave_api_key: Option<&str>) -> bool {
+    if brave_api_key.is_some_and(|key| !key.trim().is_empty()) {
+        return true;
+    }
+    let Some(base) = searxng_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Ok(parsed) = reqwest::Url::parse(base) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let connect = |addr: std::net::SocketAddr| {
+        std::net::TcpStream::connect_timeout(&addr, AVAILABILITY_PROBE_TIMEOUT).is_ok()
+    };
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return connect((ip, port).into());
+    }
+    // Hostname: probe the first resolved address. The DNS lookup itself is
+    // not covered by the connect budget; typical operator configs are IP
+    // literals or `localhost`.
+    std::net::ToSocketAddrs::to_socket_addrs(&(host, port)).is_ok_and(|mut addrs| addrs.any(connect))
+}
+
 /// Typed, actionable web errors.
 #[derive(Debug, Error)]
 pub enum WebError {
@@ -350,6 +387,12 @@ impl WebClient {
             c.brave_base = b;
         }
         c
+    }
+
+    /// The configured SearXNG base URL, if any — the availability probe
+    /// input for [`web_search_available`].
+    pub fn searxng_base(&self) -> Option<&str> {
+        self.searxng_base.as_deref()
     }
 
     /// Per-attempt wall-clock ceiling for `web_search` provider calls
@@ -1863,6 +1906,48 @@ pub(crate) mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         format!("http://{addr}")
+    }
+
+    // --- Availability probe (`web_search_available`) ---
+
+    #[test]
+    fn web_search_available_with_brave_key_needs_no_reachability() {
+        assert!(super::web_search_available(None, Some("brave-key")));
+        // The Brave key short-circuits even when SearXNG is unreachable.
+        let dead = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        assert!(super::web_search_available(
+            Some(&format!("http://{dead}")),
+            Some("brave-key")
+        ));
+    }
+
+    #[test]
+    fn web_search_available_true_for_reachable_loopback_listener() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        assert!(super::web_search_available(
+            Some(&format!("http://{addr}")),
+            None
+        ));
+    }
+
+    #[test]
+    fn web_search_available_false_without_key_and_unreachable_searxng() {
+        // Bind-and-drop: a guaranteed-free loopback port, so the probe
+        // fails fast (connection refused) and deterministically.
+        let dead = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        assert!(!super::web_search_available(
+            Some(&format!("http://{dead}")),
+            None
+        ));
+        // No SearXNG URL and no key: nothing can answer the search.
+        assert!(!super::web_search_available(None, None));
     }
 
     fn json_body(s: &str) -> axum::response::Response {
