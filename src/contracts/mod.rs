@@ -282,11 +282,15 @@ mod tests {
                     "shell::jobs::JOB_STREAM_CAP_BYTES" => {
                         crate::tools::shell::jobs::JOB_STREAM_CAP_BYTES as u64
                     }
-                    // Context watermarks: derived from max_context with no
-                    // standalone constant, so re-assert the percentages
-                    // here (85% / 90%).
-                    "context::COMPACTION_WATERMARK_PCT" => 85,
-                    "context::IN_FLIGHT_CEILING_PCT" => 90,
+                    // Context watermarks: bind the tier percentages asserted
+                    // by the context-budget contract to the live constants.
+                    "context::MASK_WATERMARK_PCT" => crate::runner::context::MASK_WATERMARK_PCT,
+                    "context::COMPACTION_WATERMARK_PCT" => {
+                        crate::runner::context::COMPACTION_WATERMARK_PCT
+                    }
+                    "context::IN_FLIGHT_CEILING_PCT" => {
+                        crate::runner::context::IN_FLIGHT_CEILING_PCT
+                    }
                     other => panic!("contract '{}' binds unknown constant '{other}'", e.id),
                 };
                 let claimed: u64 = value.replace(',', "").parse().unwrap_or_else(|_| {

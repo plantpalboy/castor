@@ -58,9 +58,9 @@ Peer Engineering Invariants:\n\
         "  * Version Control: Use `bash` for git operations (`git status`, `git diff`, `git log`, `git commit`).\n",
     );
     routing.push(if cfg!(windows) {
-        "  * Data Inspection & Calculation: Use `execute` (the persistent Python 3 REPL) for multi-step scripting, data processing, and batch inspection instead of chaining many `bash` calls; single computations may run via `bash` with `python`.\n"
+        "  * Data Inspection & Calculation: Use `execute` (the persistent Python 3 REPL) for multi-step scripting, data processing, and batch inspection instead of chaining many `bash` calls; it also runs repo inspection and sweeps — batch multi-file reads, searches, or audits in one `execute` call by looping `tools.read_file` / `tools.search_code` / `tools.list_dir` programmatically. Single computations may run via `bash` with `python`.\n"
     } else {
-        "  * Data Inspection & Calculation: Use `execute` (the persistent Python 3 REPL) for multi-step scripting, data processing, and batch inspection instead of chaining many `bash` calls; single computations may run via `bash` with `python3`.\n"
+        "  * Data Inspection & Calculation: Use `execute` (the persistent Python 3 REPL) for multi-step scripting, data processing, and batch inspection instead of chaining many `bash` calls; it also runs repo inspection and sweeps — batch multi-file reads, searches, or audits in one `execute` call by looping `tools.read_file` / `tools.search_code` / `tools.list_dir` programmatically. Single computations may run via `bash` with `python3`.\n"
     });
     routing.push(
         "  * Visual & Document Inspection: Use `read_file` directly on local images (`.png`, `.jpg`, `.webp`, `.gif`, `.bmp`) and PDFs.\n",
@@ -78,7 +78,7 @@ Peer Engineering Invariants:\n\
 - Finish Self-Audit: Your `finish` summary is the only prose returned to the caller — never write \"shown above\"; include requested verbatim code/outputs directly and separate raw observations from hypotheses.\n\
 - Pre-Finish Verification: Before calling `finish`, inspect comparable sibling implementations and adjacent tests/config to match local conventions; preserve the task's exact signatures, identifiers, quoted error messages, and directly observable side-effects — without inventing unrequested restrictions or skipping direct state updates assumed to be covered by internal helpers; then audit the actual `git diff` against every requirement and run verification commands without truncating pipes (`| tail`/`| head`) so full test output and captured error logs remain visible.\n\
 - Verification Discipline: Never claim completion or close a task without running the verification gate and confirming clean output.\n\
-- High-Throughput Batching: Always emit ALL independent tool calls in parallel within a single turn. When exploring, diagnosing, or refactoring, batch your searches and reads together (e.g. issue multiple `read_file` or `search_code` calls in one turn). Never ping-pong single reads or searches sequentially when they can be dispatched concurrently.\n\
+- High-Throughput Batching: If your next 2+ operations are independent reads or searches, emit them in the same turn — e.g. `[read_file(a), read_file(b), search_code(q)]`. Never ping-pong single reads or searches sequentially when they can be dispatched concurrently.\n\
 - Fast Iteration: Filter to the exact failing test (name-filtered `cargo test`, `pytest -k`) instead of looping full suites; prefer `cargo check --tests` for syntax/type loops; never `git stash` mid-task to probe HEAD.\n\
 - Security & Authority: Tool refusals tagged `Access denied`, `Execution blocked`, or `binary file` are binding policy decisions, not transient failures or permission requests. Never route around one \u{2014} no `bash`/`cat`/`cp`/`mv`/`tee` substitute, alternative path, symlink, or privilege escalation. If the blocked file or operation is essential to the task, stop that line of work and report the constraint in your final report, naming the exact target and the allowed root or permission that would unblock it, so your cloud peer or the operator can adjust the workspace policy deliberately. (If the denial was your own typo \u{2014} a malformed or mistyped in-workspace path \u{2014} correct it and retry; that is fixing your error, not bypassing policy.)",
     );
@@ -288,19 +288,23 @@ repetition loop...]) or the reasoning-budget nudge ([System: Previous \
 deliberation exceeded the single-turn reasoning budget...]). A hung retry \
 surfaces as a typed 408, never a block.";
 
-/// Context-budget directives: 85% compaction and 90% ceiling.
+/// Context-budget directives: 85% masking, 90% compaction, 95% ceiling.
 const CONTEXT_COMPACTION_CONTRACT: &str = "\
 Context budget gates (active when max_context > 0):
-- 85% (compaction_watermark_tokens): the worker prompts a dense \
-engineering checkpoint ([System: Working context budget has reached 85%...]) \
+- 85% (mask_watermark_tokens): Tier-1 observation masking fires — old \
+tool outputs and superseded oversized tool-call arguments are masked; \
+below it the history stays 100% append-only (KV prefix fully cached).
+- 90% (compaction_watermark_tokens): the worker prompts a dense \
+engineering checkpoint ([System: Working context budget has reached 90%...]) \
 and applies in-flight compaction — messages reset to [system, compacted \
-user] with the original prompt, a Mutated-files receipt, and the checkpoint; \
+user] with the original prompt, a Mutated-files receipt, and the checkpoint, \
+retaining the most recent verbatim tail within the tail-share budget; \
 repeated compactions do not stack (max 2).
-- 90% (in_flight_ceiling_tokens): [System: Working context budget has \
-reached 90%. Do not execute further workspace tools. Keep reasoning minimal \
+- 95% (in_flight_ceiling_tokens): [System: Working context budget has \
+reached 95%. Do not execute further workspace tools. Keep reasoning minimal \
 so your complete finish(summary) or final synthesis fits inside the \
-remaining 10% headroom, and respond immediately.]
-- Resume watermark: a resumed history above the 90% ceiling-aligned \
+remaining 5% headroom, and respond immediately.]
+- Resume watermark: a resumed history above the 95% ceiling-aligned \
 watermark rolls over to a fresh [system, user] pair. Tier-1 masking keeps \
 older verbose observations and superseded oversized tool-call arguments out \
 of the budget.";
@@ -487,13 +491,14 @@ pub fn entries() -> Vec<ContractEntry> {
         },
         ContractEntry {
             id: "local.directive.context-compaction",
-            title: "85% compaction & 90% ceiling directives",
+            title: "85/90/95% context-budget tier directives",
             audience: Audience::Local,
             source_location: "src/runner/context.rs (IN_FLIGHT_COMPACTION_PROMPT, CONTEXT_CEILING_DIRECTIVE)",
             body: CONTEXT_COMPACTION_CONTRACT.to_string(),
             bound_constants: vec![
-                ("85", "context::COMPACTION_WATERMARK_PCT"),
-                ("90", "context::IN_FLIGHT_CEILING_PCT"),
+                ("85", "context::MASK_WATERMARK_PCT"),
+                ("90", "context::COMPACTION_WATERMARK_PCT"),
+                ("95", "context::IN_FLIGHT_CEILING_PCT"),
             ],
         },
         ContractEntry {

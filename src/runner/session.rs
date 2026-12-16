@@ -13,7 +13,7 @@ use crate::runner::context::{
     compaction_watermark_tokens, compute_turn_max_tokens, in_flight_ceiling_tokens,
     in_flight_context_tokens, last_non_empty_assistant, load_messages, mask_old_observations,
     mask_watermark_tokens, prepare_persisted, prior_session_summary_block, should_resume,
-    uncounted_tail_tokens, watermark_tokens, write_persisted,
+    tail_preserving_anchor, uncounted_tail_tokens, watermark_tokens, write_persisted,
 };
 use crate::runner::events::EventLogger;
 use crate::runner::loop_detector::{LOOP_THRESHOLD, LOOP_WINDOW, TOOL_ERROR_STREAK, extract_path};
@@ -275,7 +275,7 @@ fn append_finish_results(
     }
 }
 
-/// Helper to decide whether a resumed history should be kept: the 90%
+/// Helper to decide whether a resumed history should be kept: the 95%
 /// ceiling-aligned watermark (`in_flight_ceiling_tokens` / `watermark_tokens`)
 /// is checked against the history plus the new prompt.
 fn check_resume(
@@ -883,7 +883,7 @@ pub async fn run_session(
 
     // Named sessions resume their persisted history (see the module docs):
     // the system prompt is re-supplied first, the sanitized non-system history
-    // is prepended (if present and within the 90% ceiling-aligned resume
+    // is prepended (if present and within the 95% ceiling-aligned resume
     // watermark — the same fraction as the in-flight ceiling), and the new
     // user prompt is appended last. `None` state or an empty/absent history
     // yields the original fresh `[system, user]` shape.
@@ -913,7 +913,7 @@ pub async fn run_session(
             } else {
                 tracing::info!(
                     session = %session_id,
-                    "persisted history exceeds the 90% max_context resume ceiling; \
+                    "persisted history exceeds the 95% max_context resume ceiling; \
                      rolling over to a fresh session with a prior-session summary"
                 );
                 let _ = logger.append(serde_json::json!({
@@ -978,10 +978,10 @@ pub async fn run_session(
         .unwrap_or_else(|| concat!("</th", "ink>").to_string());
 
     // Tiered in-flight context management (re-checked every turn):
-    // - Tier 1 (60%): mask old `role: "tool"` outputs beyond the last 4 turns
+    // - Tier 1 (85%): mask old `role: "tool"` outputs beyond the last 4 turns
     //   (subject to a 4-turn cooldown so masking batches cleanly without KV thrash).
-    // - Tier 2 (85%): in-flight checkpoint compaction (up to 2 times).
-    // - Tier 3 (90%): hard ceiling — disable tool dispatch, append
+    // - Tier 2 (90%): in-flight checkpoint compaction (up to 2 times).
+    // - Tier 3 (95%): hard ceiling — disable tool dispatch, append
     //   `CONTEXT_CEILING_DIRECTIVE`, and land the final completion.
     // `0` disables all three gates.
     let max_context = options.map(|o| o.max_context).unwrap_or(0);
@@ -1096,7 +1096,7 @@ pub async fn run_session(
             let mut current_tokens =
                 in_flight_context_tokens(&messages, accounted_msgs, last_prompt_tokens);
 
-            // Tier 1 (60%): Watermarked observation masking with 4-turn cooldown
+            // Tier 1 (85%): Watermarked observation masking with 4-turn cooldown
             // so masking batches cleanly instead of invalidating the KV prefix every turn.
             const MASK_COOLDOWN_TURNS: u32 = 4;
             let mask_cooldown_ok =
@@ -1153,11 +1153,14 @@ pub async fn run_session(
                 }
             }
 
-            // Tier 2 (85%): In-flight checkpoint compaction. A held precompute
+            // Tier 2 (90%): In-flight checkpoint compaction. A held precompute
             // handle covers the prefix `messages[..anchor]`; the swap installs
             // it with the verbatim tail `messages[anchor..]` when that tail
             // still fits the configured tail share, and any failed, cancelled,
-            // or stale handle degrades to the fresh inline compaction call.
+            // or stale handle degrades to the fresh inline compaction call —
+            // which is tail-preserving too: it summarizes only the prefix
+            // ahead of `tail_preserving_anchor` and keeps the same bounded
+            // verbatim tail.
             let assistant_count = messages.iter().filter(|m| m.role == "assistant").count();
             if current_tokens >= compact_tokens
                 && compaction_count < MAX_IN_FLIGHT_COMPACTIONS
@@ -1176,20 +1179,33 @@ pub async fn run_session(
                                 {
                                     (Some(summary), true, anchor)
                                 }
-                                _ => (None, false, anchor),
+                                _ => (None, false, tail_preserving_anchor(&messages, tail_budget)),
                             }
                         } else {
-                            (None, false, anchor)
+                            (None, false, tail_preserving_anchor(&messages, tail_budget))
                         }
                     }
-                    None => (None, false, messages.len()),
+                    None => (None, false, tail_preserving_anchor(&messages, tail_budget)),
+                };
+                // Tail-preserving checkpoint shape whenever a viable verbatim
+                // tail remains (`swap_anchor < messages.len()`); the plain
+                // [system, compacted user] reset otherwise (conversation too
+                // short to summarize, or the tail exceeds the budget).
+                let retain_tail = swap_anchor < messages.len();
+                let summarized_end = if retain_tail {
+                    swap_anchor
+                } else {
+                    messages.len()
                 };
                 let raw_summary = match raw_summary {
                     Some(summary) => Some(summary),
                     None => {
-                        // Fresh (or degraded) compaction: summarize the full
-                        // history inline, exactly as the synchronous path does.
-                        let mut compaction_messages = messages.clone();
+                        // Fresh (or degraded) compaction: summarize inline
+                        // exactly the history the checkpoint envelope
+                        // replaces — the summarized prefix when a verbatim
+                        // tail is retained, else the full history, exactly as
+                        // the synchronous path does.
+                        let mut compaction_messages = messages[..summarized_end].to_vec();
                         compaction_messages.push(msg("user", IN_FLIGHT_COMPACTION_PROMPT));
                         match engine
                             .chat(&compaction_messages, tools, false, effort)
@@ -1215,15 +1231,16 @@ pub async fn run_session(
                     }
                 };
                 let summary = raw_summary.unwrap_or_else(|| {
-                    last_non_empty_assistant(&messages)
+                    last_non_empty_assistant(&messages[..summarized_end])
                         .unwrap_or_else(|| "Continue remaining task checklist.".to_string())
                 });
                 let tokens_before = current_tokens;
                 compaction_count += 1;
-                if precomputed_used {
-                    // Zero-pause swap: the precomputed prefix summary plus the
-                    // verbatim recent tail, inside the conversation-checkpoint
-                    // envelope with the ground-truth `Mutated files:` receipt.
+                if retain_tail {
+                    // Zero-pause swap (precomputed) or tail-preserving inline
+                    // fallback: the prefix summary plus the verbatim recent
+                    // tail, inside the conversation-checkpoint envelope with
+                    // the ground-truth `Mutated files:` receipt.
                     apply_checkpoint_compaction(
                         &mut messages,
                         &summary,
@@ -1289,13 +1306,13 @@ pub async fn run_session(
                 }));
             }
 
-            // Tier 3 (90%): Hard in-flight context ceiling.
+            // Tier 3 (95%): Hard in-flight context ceiling.
             if current_tokens >= ceiling_tokens {
                 tracing::info!(
                     session = %session_id,
                     context_tokens = current_tokens,
                     ceiling_tokens,
-                    "in-flight 90% context ceiling reached; disabling tool dispatch and \
+                    "in-flight 95% context ceiling reached; disabling tool dispatch and \
                      landing a final completion in the remaining headroom"
                 );
                 let _ = logger.append(serde_json::json!({
@@ -1416,7 +1433,7 @@ pub async fn run_session(
         }
 
         if break_after_turn {
-            // The in-flight 90% context ceiling: no workspace tool is executed
+            // The in-flight 95% context ceiling: no workspace tool is executed
             // on this turn. The initial ceiling call preserves the session's
             // `effort` for zero KV invalidation; only if it returns empty
             // `length` (`is_reasoning_ceiling` with empty content) and `effort`
@@ -1432,7 +1449,7 @@ pub async fn run_session(
                 tracing::warn!(
                     session = %session_id,
                     turn = turns,
-                    "90% context ceiling turn exhausted remaining headroom inside reasoning; \
+                    "95% context ceiling turn exhausted remaining headroom inside reasoning; \
                      retrying once with low effort"
                 );
                 messages.pop();
@@ -1481,7 +1498,7 @@ pub async fn run_session(
                     let response = if tc.name == FINISH_TOOL_NAME {
                         "Task completed.".to_string()
                     } else {
-                        "Skipped: 90% working-context ceiling reached.".to_string()
+                        "Skipped: 95% working-context ceiling reached.".to_string()
                     };
                     messages.push(Message {
                         role: "tool".into(),
@@ -1504,13 +1521,13 @@ pub async fn run_session(
                 tracing::warn!(
                     session = %session_id,
                     turn = turns,
-                    "90% context ceiling turn exhausted remaining headroom inside reasoning with empty content"
+                    "95% context ceiling turn exhausted remaining headroom inside reasoning with empty content"
                 );
                 let _ = logger.append(serde_json::json!({
                     "type": "ceiling_reasoning_exhausted",
                     "turn": turns,
                 }));
-                final_text = "The session terminated at the 90% working-context ceiling \
+                final_text = "The session terminated at the 95% working-context ceiling \
                               (reasoning_budget_exhausted) before producing final output; \
                               the conversation history is preserved in the session event ledger."
                     .to_string();
@@ -2011,7 +2028,7 @@ impasse, state your findings and ask for alignment rather than continuing to re-
         }
 
         // End of turn: persist the sanitized history so a later dispatch can
-        // resume it (subject to the 90% ceiling-aligned resume watermark on load).
+        // resume it (subject to the 95% ceiling-aligned resume watermark on load).
         persist_and_record_turn(options, session_id, &messages, &mut pending_save);
     }
 
@@ -2189,7 +2206,7 @@ mod tests {
     async fn ceiling_turn_passes_tools_unchanged() {
         let (state, _guard) = tmp_state();
         let logger = EventLogger::new(&state, "sess_a");
-        let big_prompt = "x".repeat(3_700); // 925 tokens > 900 (90% of 1000)
+        let big_prompt = "x".repeat(3_700); // 925 content + 512 baseline > 950 (95% of 1000)
         let engine = Arc::new(RecordingEngine::new(vec![
             comp(
                 "I have the core evidence. Let me run a final verification pass.",
@@ -2568,16 +2585,17 @@ mod tests {
     // nothing — every eligible observation already masked), the anchor
     // advances, so the pass is not re-run every turn while the watermark is
     // exceeded. A session whose prompt tokens already sit above the 85%
-    // mask watermark but below the 90% ceiling must keep looping cleanly:
-    // the no-op mask pass advances the cooldown instead of spinning.
+    // mask watermark but below the 90% compaction watermark must keep looping
+    // cleanly: the no-op mask pass advances the cooldown instead of spinning.
     #[tokio::test]
     async fn mask_cooldown_advances_without_maskable_observations() {
         let (state, _guard) = tmp_state();
         let logger = EventLogger::new(&state, "sess_mask_cd");
-        // Budget 10_000: mask watermark 8_500, ceiling 9_000. The scripted
-        // engine reports 8_600 prompt tokens — above the mask watermark (the
-        // Tier-1 pass fires and finds nothing maskable in the tiny history)
-        // but below the ceiling, so the session runs normally.
+        // Budget 10_000: mask watermark 8_500, compaction 9_000, ceiling
+        // 9_500. The scripted engine reports 8_600 prompt tokens — above the
+        // mask watermark (the Tier-1 pass fires and finds nothing maskable in
+        // the tiny history) but below both higher gates, so the session runs
+        // normally.
         let engine = Arc::new(RecordingEngine::new(vec![
             comp(
                 "",
@@ -3532,7 +3550,7 @@ mod tests {
         let (state, _guard) = tmp_state();
         let logger = EventLogger::new(&state, "sess_fin_3");
         // Three plain-text answers with no tool calls. `prompt_tokens` stays
-        // well under the 90% in-flight ceiling (900 of 1000), so the nudge
+        // well under the 95% in-flight ceiling (950 of 1000), so the nudge
         // path — not the ceiling — governs termination.
         let engine = Arc::new(RecordingEngine::new(vec![
             comp("Still working on it…", Vec::new(), Some(100)),
@@ -3544,7 +3562,7 @@ mod tests {
             results: tokio::sync::Mutex::new(VecDeque::new()),
         };
         let mut options = SessionOptions::with_state(state.clone());
-        options.max_context = 1_000; // 90% ceiling = 900 > 100, so it never trips
+        options.max_context = 1_000; // 95% ceiling = 950 > 100, so it never trips
         options.compaction_precompute_lead_tokens = 0;
 
         let res = run_session(
@@ -3755,15 +3773,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(state.root());
     }
 
-    // (6) On the 90% in-flight ceiling turn the model still emits a `finish`
+    // (6) On the 95% in-flight ceiling turn the model still emits a `finish`
     // plus a workspace tool: no tool is executed, every `tool_call` is closed
     // with a well-formed `role: "tool"` result (no dangling call on resume),
     // the `finish` summary becomes the report, and the turn is not nudged.
     #[tokio::test]
-    async fn context_ceiling_90_percent_with_finish_extracts_summary_and_closes_tool_calls() {
+    async fn context_ceiling_95_percent_with_finish_extracts_summary_and_closes_tool_calls() {
         let (state, _guard) = tmp_state();
         let logger = EventLogger::new(&state, "sess_fin_6");
-        let big_prompt = "x".repeat(3_700); // ~925 chars/4 → triggers the 90% gate at max_context=1000
+        let big_prompt = "x".repeat(3_700); // 925 content + 512 baseline → triggers the 95% gate at max_context=1000
         let engine = Arc::new(RecordingEngine::new(vec![comp(
             "done",
             vec![
@@ -3820,17 +3838,17 @@ mod tests {
             .expect("the workspace `bash` call must be closed");
         assert_eq!(
             bash_res["output"],
-            "Skipped: 90% working-context ceiling reached."
+            "Skipped: 95% working-context ceiling reached."
         );
 
         let _ = std::fs::remove_dir_all(state.root());
     }
 
-    // (7) On the 90% in-flight ceiling turn the model answers with plain text
+    // (7) On the 95% in-flight ceiling turn the model answers with plain text
     // (no tool calls): the session lands immediately without injecting a
     // `no_tool_nudge` (the ceiling path bypasses the nudge).
     #[tokio::test]
-    async fn context_ceiling_90_percent_with_plain_text_breaks_without_nudging() {
+    async fn context_ceiling_95_percent_with_plain_text_breaks_without_nudging() {
         let (state, _guard) = tmp_state();
         let logger = EventLogger::new(&state, "sess_fin_7");
         let big_prompt = "x".repeat(3_700);

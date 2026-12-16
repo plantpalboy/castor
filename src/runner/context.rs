@@ -11,12 +11,12 @@ use crate::state::StateDir;
 
 use super::messages::strip_think_tags;
 
-pub(crate) const CONTEXT_CEILING_DIRECTIVE: &str = "[System: Working context budget has reached 90%. Do not execute further workspace tools. \
-     Keep reasoning minimal so your complete finish(summary) or final synthesis fits inside the remaining 10% headroom, and respond immediately.]";
+pub(crate) const CONTEXT_CEILING_DIRECTIVE: &str = "[System: Working context budget has reached 95%. Do not execute further workspace tools. \
+     Keep reasoning minimal so your complete finish(summary) or final synthesis fits inside the remaining 5% headroom, and respond immediately.]";
 
 pub(crate) const MAX_IN_FLIGHT_COMPACTIONS: u32 = 2;
 
-pub(crate) const IN_FLIGHT_COMPACTION_PROMPT: &str = "[System: Working context budget has reached 85%. Do NOT call any workspace tools. \
+pub(crate) const IN_FLIGHT_COMPACTION_PROMPT: &str = "[System: Working context budget has reached 90%. Do NOT call any workspace tools. \
      Write a concise, dense engineering checkpoint preserving all verified findings, exact `file:line` coordinates, \
      files created or modified, passing and failing tests/checks, and the remaining checklist so execution can continue cleanly.]";
 
@@ -191,7 +191,7 @@ pub(crate) fn history_tokens(messages: &[Message]) -> usize {
     content + tool_calls + PROMPT_BASELINE_TOKENS
 }
 
-/// Resume watermark for a persisted session: 90% of `max_context` — the
+/// Resume watermark for a persisted session: 95% of `max_context` — the
 /// same fraction the in-flight ceiling uses (`in_flight_ceiling_tokens`),
 /// so a warm session at any level below the in-flight ceiling resumes its
 /// byte-identical KV prefix instead of being rolled over.
@@ -295,13 +295,32 @@ pub(crate) fn prior_session_summary_block(history: &[Message]) -> Option<String>
     Some(block)
 }
 
+/// Tier-1 observation-masking watermark: 85% of `max_context`. Below it the
+/// history is 100% append-only — the KV prefix stays fully cached; crossing
+/// it is the first (non-destructive-prefix) signal that pressure is rising.
+pub(crate) const MASK_WATERMARK_PCT: u64 = 85;
+/// Tier-2 compaction watermark: 90% of `max_context`. Tier-1 masking gets
+/// real runway (85% → 90%) to reclaim space before Tier-2 summarization
+/// busts the checkpoint boundary.
+pub(crate) const COMPACTION_WATERMARK_PCT: u64 = 90;
+/// Tier-3 hard in-flight ceiling: 95% of `max_context`. The remaining 5%
+/// headroom carries the final `finish(summary)` / synthesis completion
+/// (`compute_turn_max_tokens` clamps the turn budget to the actual remaining
+/// headroom; its 512-token floor applies only when the headroom can carry it,
+/// so small windows near the ceiling never overshoot `max_context`).
+pub(crate) const IN_FLIGHT_CEILING_PCT: u64 = 95;
+
 pub(crate) fn mask_watermark_tokens(max_context: usize) -> usize {
-    (max_context as u64 * 85 / 100) as usize
+    (max_context as u64 * MASK_WATERMARK_PCT / 100) as usize
 }
 
 /// Compute an explicit per-turn `max_tokens` ceiling when `max_context > 0`.
-/// Caps completions to remaining context headroom (`max_context - current_tokens`)
-/// with a small floor (`512`, or `max_context` when smaller), and further bounds
+/// Caps completions to the remaining context headroom
+/// (`max_context - current_tokens`), applying the `512` floor only when the
+/// headroom can carry it: when `headroom < 512` (small windows sitting near
+/// the 95% ceiling) the exact headroom is returned instead — with a safe `>= 1`
+/// lower bound when fully saturated — so `current_tokens + returned` never
+/// exceeds `max_context` whenever `current_tokens < max_context`. Also bounded
 /// by `max_turn_reasoning_tokens + 8192` when a per-turn reasoning budget is set.
 pub(crate) fn compute_turn_max_tokens(
     max_context: usize,
@@ -314,7 +333,13 @@ pub(crate) fn compute_turn_max_tokens(
     const MIN_MAX_TOKENS_FLOOR: usize = 512;
     const OUTPUT_HEADROOM_TOKENS: usize = 8_192;
     let headroom = max_context.saturating_sub(current_tokens);
-    let floor = MIN_MAX_TOKENS_FLOOR.min(max_context);
+    if headroom < MIN_MAX_TOKENS_FLOOR {
+        // The floor would push `current_tokens + turn_max` past `max_context`
+        // on small windows at the ceiling: clamp to the actual headroom
+        // (never exceeding it), keeping a safe `>= 1` lower bound.
+        return Some(headroom.max(1).min(u32::MAX as usize) as u32);
+    }
+    let floor = MIN_MAX_TOKENS_FLOOR;
     let capped = if max_turn_reasoning_tokens > 0 {
         let turn_cap = (max_turn_reasoning_tokens as usize).saturating_add(OUTPUT_HEADROOM_TOKENS);
         headroom.min(turn_cap)
@@ -326,11 +351,11 @@ pub(crate) fn compute_turn_max_tokens(
 }
 
 pub(crate) fn compaction_watermark_tokens(max_context: usize) -> usize {
-    (max_context as u64 * 85 / 100) as usize
+    (max_context as u64 * COMPACTION_WATERMARK_PCT / 100) as usize
 }
 
 pub(crate) fn in_flight_ceiling_tokens(max_context: usize) -> usize {
-    (max_context as u64 * 90 / 100) as usize
+    (max_context as u64 * IN_FLIGHT_CEILING_PCT / 100) as usize
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -585,14 +610,69 @@ pub(crate) fn apply_checkpoint_compaction(
     *messages = next;
 }
 
+/// Conservative token estimate for a single message: content, `reasoning_content`
+/// (same chars/3 sizing as content), and the assistant `tool_calls` framing.
+/// Reasoning counts because a reasoning-heavy tail must fit `tail_budget`
+/// just like a verbose tool-output tail.
+fn message_tokens(m: &Message) -> usize {
+    let reasoning = m
+        .reasoning_content
+        .as_deref()
+        .map(message_content_tokens)
+        .unwrap_or(0);
+    message_content_tokens(&m.content) + reasoning + tool_calls_tokens(&m.tool_calls)
+}
+
+/// Tail-preserving anchor for the inline (non-precomputed) compaction
+/// fallback: the index of the latest assistant turn whose verbatim tail
+/// `messages[anchor..]` fits `tail_budget` tokens, so the fallback reuses
+/// the same retention shape as [`apply_checkpoint_compaction`]. Returns
+/// `messages.len()` (no tail retained — the caller lands the plain
+/// [`apply_in_flight_compaction`] reset) when the conversation is too short
+/// to summarize (no assistant turn would remain in the summarized prefix),
+/// when even the smallest viable tail exceeds the budget, or when the
+/// conversation ends with an assistant carrying pending `tool_calls` (a
+/// retained tail would end with those calls stranded — no tool results —
+/// so the plain reset absorbs them into the summary instead).
+///
+/// Anchor candidates are assistant messages only, so a retained tail never
+/// starts mid tool-result sequence.
+pub(crate) fn tail_preserving_anchor(messages: &[Message], tail_budget: usize) -> usize {
+    // A dangling trailing assistant makes tail preservation unsafe: the
+    // tail would end with unanswered tool calls. Retain nothing.
+    if let Some(last) = messages.last()
+        && last.role == "assistant"
+        && !last.tool_calls.is_empty()
+    {
+        return messages.len();
+    }
+    let mut acc = 0usize;
+    let mut anchor = messages.len();
+    for (idx, m) in messages.iter().enumerate().rev() {
+        acc += message_tokens(m);
+        if m.role != "assistant" {
+            continue;
+        }
+        if acc > tail_budget {
+            break;
+        }
+        // The summarized prefix must keep at least one assistant turn: with
+        // no assistant before the anchor there is nothing meaningful to
+        // summarize — the conversation is too short for tail preservation.
+        if !messages[..idx].iter().any(|m| m.role == "assistant") {
+            break;
+        }
+        anchor = idx;
+    }
+    anchor
+}
+
 /// Conservative token estimate for newly appended messages not yet measured by
 /// an engine `usage.prompt_tokens` report (code/JSON tokenizes closer to ~2.8
-/// chars/token than 4 chars/token, and includes tool-call arguments).
+/// chars/token than 4 chars/token, and includes tool-call arguments and
+/// `reasoning_content` — a reasoning-heavy tail must fit `tail_budget`).
 pub(crate) fn uncounted_tail_tokens(messages: &[Message]) -> usize {
-    messages
-        .iter()
-        .map(|m| message_content_tokens(&m.content) + tool_calls_tokens(&m.tool_calls))
-        .sum()
+    messages.iter().map(message_tokens).sum()
 }
 
 /// Effective in-flight context footprint in tokens.
@@ -617,7 +697,7 @@ pub(crate) fn in_flight_context_tokens(
 
 /// Resume decision for a persisted history: the approximate token cost of
 /// `history` plus the new user prompt must stay within `watermark_tokens`
-/// (90% of `max_context`, aligned with the in-flight ceiling). `0`
+/// (95% of `max_context`, aligned with the in-flight ceiling). `0`
 /// `max_context` disables the check (always resume).
 pub(crate) fn should_resume(
     history: &[Message],
@@ -850,7 +930,7 @@ mod tests {
         let history = vec![msg("user", "a".repeat(400))];
         assert!(
             should_resume(&history, &"b".repeat(100), 1000),
-            "history within the 90% ceiling-aligned watermark must resume"
+            "history within the 95% ceiling-aligned watermark must resume"
         );
     }
 
@@ -859,13 +939,13 @@ mod tests {
         let history = vec![msg("user", "a".repeat(400))];
         assert!(
             !should_resume(&history, &"b".repeat(100), 100),
-            "history over the 90% ceiling-aligned watermark must roll over"
+            "history over the 95% ceiling-aligned watermark must roll over"
         );
     }
 
     #[test]
     fn watermark_aligns_with_in_flight_ceiling() {
-        // The resume watermark equals the 90% in-flight ceiling at every
+        // The resume watermark equals the 95% in-flight ceiling at every
         // `max_context` value so any warm session below the ceiling resumes.
         for max_context in [0, 1, 79, 100, 150_000] {
             assert_eq!(
@@ -1131,7 +1211,7 @@ mod tests {
             msg("assistant", "a"),
             msg("tool", "x".repeat(30)),
         ];
-        assert_eq!(in_flight_ceiling_tokens(150_000), 135_000);
+        assert_eq!(in_flight_ceiling_tokens(150_000), 142_500);
         // Without engine usage, falls back to history_tokens.
         assert_eq!(
             in_flight_context_tokens(&messages, 0, None),
@@ -1239,17 +1319,226 @@ mod tests {
     }
 
     #[test]
-    fn watermark_helpers_match_85_85_90_percent() {
+    fn watermark_helpers_match_85_90_95_percent() {
         // The Tier-1 mask watermark sits at 85%: a lower trigger fires
         // mid-context on large windows and needlessly nukes the KV prefix.
         assert_eq!(mask_watermark_tokens(1_000), 850);
-        assert_eq!(compaction_watermark_tokens(1_000), 850);
-        assert_eq!(in_flight_ceiling_tokens(1_000), 900);
+        assert_eq!(compaction_watermark_tokens(1_000), 900);
+        assert_eq!(in_flight_ceiling_tokens(1_000), 950);
         assert_eq!(mask_watermark_tokens(0), 0);
         assert_eq!(compaction_watermark_tokens(0), 0);
         // 262K context: 85% = 222,822 — all 9 observed 155K mask events would
-        // NOT fire, while the 90% ceiling (235,929) still guards overflow.
+        // NOT fire, while the 95% ceiling (249,036) still guards overflow.
         assert_eq!(mask_watermark_tokens(262_144), 222_822);
+        // Tier ordering and separation hold at every window size, including
+        // the 500K flagship window and the smaller 64K/128K windows: mask
+        // (85%) < compaction (90%) < ceiling (95%), leaving real runway for
+        // Tier-1 masking before Tier-2 summarization and safe completion
+        // headroom under the ceiling.
+        for max_context in [500_000, 262_144, 131_072, 65_536, 1_000] {
+            let mask = mask_watermark_tokens(max_context);
+            let compact = compaction_watermark_tokens(max_context);
+            let ceiling = in_flight_ceiling_tokens(max_context);
+            assert!(
+                mask < compact && compact < ceiling,
+                "{max_context}: {mask}/{compact}/{ceiling}"
+            );
+            assert!(
+                ceiling < max_context,
+                "ceiling must leave completion headroom: {max_context}"
+            );
+        }
+        // 500K window: 85% / 90% / 95% exactly.
+        assert_eq!(mask_watermark_tokens(500_000), 425_000);
+        assert_eq!(compaction_watermark_tokens(500_000), 450_000);
+        assert_eq!(in_flight_ceiling_tokens(500_000), 475_000);
+        // 64K window: the 95% ceiling still leaves 3,200+ tokens of
+        // completion headroom (and compute_turn_max_tokens floors at 512).
+        assert_eq!(mask_watermark_tokens(65_536), 55_705);
+        assert_eq!(compaction_watermark_tokens(65_536), 58_982);
+        assert_eq!(in_flight_ceiling_tokens(65_536), 62_259);
+        assert!(65_536 - in_flight_ceiling_tokens(65_536) >= 512);
+    }
+
+    #[test]
+    fn tail_preserving_anchor_bounds_by_budget_and_assistant_boundaries() {
+        let tc = |id: &str| ToolCall {
+            index: 0,
+            id: id.into(),
+            name: "bash".into(),
+            arguments: "{\"cmd\":\"t\"}".into(),
+        };
+        let assistant = |id: &str, content: &str| Message {
+            role: "assistant".into(),
+            content: content.into(),
+            tool_calls: vec![tc(id)],
+            tool_call_id: None,
+            reasoning_content: None,
+        };
+        let tool = |id: &str, content: &str| Message {
+            role: "tool".into(),
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some(id.into()),
+            reasoning_content: None,
+        };
+        // [system, user, (assistant, tool) x 4] — every turn ~16 tokens.
+        let mut messages = vec![msg("system", "SYS"), msg("user", "task")];
+        for i in 0..4 {
+            messages.push(assistant(&format!("a{i}"), "turn"));
+            messages.push(tool(&format!("t{i}"), "ok"));
+        }
+        let whole_tail = uncounted_tail_tokens(&messages[2..]);
+
+        // A budget covering the whole tail anchors at the FIRST assistant
+        // whose prefix keeps one assistant turn behind it (messages[4]).
+        let anchor = tail_preserving_anchor(&messages, whole_tail);
+        assert_eq!(anchor, 4);
+        assert!(uncounted_tail_tokens(&messages[anchor..]) <= whole_tail);
+
+        // A budget too small for even the last turn retains no tail.
+        assert_eq!(tail_preserving_anchor(&messages, 1), messages.len());
+
+        // A conversation too short to summarize (no assistant before the
+        // only candidate anchor) retains no tail.
+        let short = vec![
+            msg("system", "SYS"),
+            msg("user", "task"),
+            assistant("a0", "turn"),
+            tool("t0", "ok"),
+        ];
+        assert_eq!(
+            tail_preserving_anchor(&short, whole_tail + 1_000),
+            short.len()
+        );
+
+        // A trailing assistant with pending tool_calls makes tail
+        // preservation unsafe (the tail would end with those calls
+        // stranded): nothing is retained and the plain reset absorbs them.
+        let dangling = vec![
+            msg("system", "SYS"),
+            msg("user", "task"),
+            assistant("a0", "turn"),
+            tool("t0", "ok"),
+            assistant("a1", "turn"),
+            tool("t1", "ok"),
+            assistant("a2", "turn"),
+        ];
+        assert_eq!(
+            tail_preserving_anchor(&dangling, 10_000),
+            dangling.len(),
+            "a dangling trailing assistant retains no tail"
+        );
+
+        // With no earlier complete assistant boundary, the conversation is
+        // too short for tail preservation: nothing is retained and the caller
+        // lands the plain reset.
+        let solo = vec![
+            msg("system", "SYS"),
+            msg("user", "task"),
+            assistant("a0", "turn"),
+            tool("t0", "ok"),
+        ];
+        assert_eq!(
+            tail_preserving_anchor(&solo, 10_000),
+            solo.len(),
+            "no summarizable prefix retains nothing"
+        );
+
+        // A reasoning-heavy tail is counted: `reasoning_content` participates
+        // in both the tail accounting and the anchor budget check.
+        let heavy = Message {
+            role: "assistant".into(),
+            content: String::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            reasoning_content: Some("y".repeat(3_000)),
+        };
+        assert_eq!(uncounted_tail_tokens(std::slice::from_ref(&heavy)), 1_000);
+        let anchored = vec![
+            msg("system", "SYS"),
+            msg("user", "task"),
+            assistant("a0", "turn"),
+            tool("t0", "ok"),
+            heavy,
+        ];
+        let reasoning_tokens = uncounted_tail_tokens(&anchored[4..]);
+        assert_eq!(
+            tail_preserving_anchor(&anchored, reasoning_tokens - 1),
+            anchored.len(),
+            "a budget below the reasoning-inclusive tail size retains nothing"
+        );
+        assert_eq!(
+            tail_preserving_anchor(&anchored, reasoning_tokens + 1_000),
+            4,
+            "a budget covering the reasoning-heavy tail retains it verbatim"
+        );
+    }
+
+    #[test]
+    fn inline_fallback_compaction_preserves_verbatim_tail_and_receipt() {
+        // The inline (non-precomputed) compaction fallback reuses the
+        // tail-preserving anchor: the ground-truth `Mutated files:` receipt
+        // lands in the checkpoint envelope while the most recent assistant/
+        // tool turns survive verbatim below it.
+        let mut messages = vec![
+            msg("system", "SYS"),
+            msg("user", "fix the bug"),
+            Message {
+                role: "assistant".into(),
+                content: String::new(),
+                tool_calls: vec![tc("e1", "edit_file", r#"{"path":"src/a.rs"}"#)],
+                tool_call_id: None,
+                reasoning_content: None,
+            },
+            Message {
+                role: "tool".into(),
+                content: "Edited src/a.rs".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: Some("e1".into()),
+                reasoning_content: None,
+            },
+            msg("assistant", "mid-work synthesis"),
+            Message {
+                role: "assistant".into(),
+                content: String::new(),
+                tool_calls: vec![tc("w1", "write_file", r#"{"path":"src/c.rs"}"#)],
+                tool_call_id: None,
+                reasoning_content: None,
+            },
+            Message {
+                role: "tool".into(),
+                content: "Wrote src/c.rs".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: Some("w1".into()),
+                reasoning_content: None,
+            },
+        ];
+        let anchor = tail_preserving_anchor(&messages, 10_000);
+        assert!(anchor < messages.len(), "the tail must be retained");
+        let expected_tail_len = messages.len() - anchor;
+        apply_checkpoint_compaction(&mut messages, "root cause found", 1, anchor);
+        // The envelope keeps the original prompt, the grounded receipt, and
+        // the compact tail note.
+        assert!(
+            messages[1]
+                .content
+                .starts_with("fix the bug\n\n[In-Flight Checkpoint #1]")
+        );
+        assert!(
+            messages[1]
+                .content
+                .contains("Mutated files: src/a.rs, src/c.rs")
+        );
+        assert!(messages[1].content.contains("root cause found"));
+        assert!(messages[1].content.contains("retained verbatim below"));
+        // The verbatim tail follows the envelope intact.
+        let tail = &messages[2..];
+        assert!(
+            tail.iter()
+                .any(|m| m.role == "assistant" && m.content == "mid-work synthesis")
+        );
+        assert_eq!(tail.len(), expected_tail_len);
     }
 
     #[test]
@@ -1263,9 +1552,38 @@ mod tests {
             compute_turn_max_tokens(150_000, 135_000, 16_384),
             Some(15_000)
         );
-        assert_eq!(compute_turn_max_tokens(150_000, 149_900, 16_384), Some(512));
+        assert_eq!(compute_turn_max_tokens(150_000, 149_900, 16_384), Some(100));
         assert_eq!(compute_turn_max_tokens(150_000, 50_000, 0), Some(100_000));
-        assert_eq!(compute_turn_max_tokens(256, 250, 0), Some(256));
+        assert_eq!(compute_turn_max_tokens(256, 250, 0), Some(6));
+        // Fully saturated window: the safe >= 1 lower bound (no context left).
+        assert_eq!(compute_turn_max_tokens(150_000, 150_000, 0), Some(1));
+    }
+
+    #[test]
+    fn compute_turn_max_tokens_never_overshoots_context_on_small_windows() {
+        // 8K and 10K windows: at the 95% in-flight ceiling the 512-token floor
+        // must not push `current_tokens + turn_max_tokens` past `max_context`
+        // — the budget clamps to the actual headroom instead.
+        for max_context in [8_192usize, 10_240] {
+            let ceiling = in_flight_ceiling_tokens(max_context);
+            for current_tokens in (ceiling.saturating_sub(600)..=max_context).step_by(7) {
+                let turn_max =
+                    compute_turn_max_tokens(max_context, current_tokens, 0).expect("budget");
+                assert!(
+                    current_tokens.saturating_add(turn_max as usize) <= max_context,
+                    "max_context={max_context} current={current_tokens} turn_max={turn_max} overshoots"
+                );
+            }
+            // Exactly at the ceiling: 8K leaves 410 tokens (< 512 floor), 10K
+            // leaves exactly 512 — both stay inside the window.
+            let ceiling_max = compute_turn_max_tokens(max_context, ceiling, 0).expect("budget");
+            assert_eq!(ceiling.saturating_add(ceiling_max as usize), max_context);
+            // Saturated window keeps the safe >= 1 lower bound.
+            assert_eq!(
+                compute_turn_max_tokens(max_context, max_context, 0),
+                Some(1)
+            );
+        }
     }
 
     #[test]

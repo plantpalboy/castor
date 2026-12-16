@@ -196,17 +196,17 @@ pub struct SessionOptions {
     pub reasoning_effort: Option<String>,
     /// The engine's max context (in tokens). Drives two in-session gates:
     ///
-    /// - **90% resume watermark** — a resumed session rolls to a fresh
+    /// - **95% resume watermark** — a resumed session rolls to a fresh
     ///   `[system, user]` pair when the loaded history plus the new prompt
-    ///   would exceed 90% of this budget (checked once, at resume, against
-    ///   the 90%-aligned watermark; approximate when the engine serves no
+    ///   would exceed 95% of this budget (checked once, at resume, against
+    ///   the 95%-aligned watermark; approximate when the engine serves no
     ///   exact tokenizer count).
-    /// - **90% in-flight ceiling** — while a session runs, [`run_session`]
+    /// - **95% in-flight ceiling** — while a session runs, [`run_session`]
     ///   checks the accumulated context (preferring engine-reported
-    ///   `prompt_tokens` plus uncounted tail tokens) against 90% of this
+    ///   `prompt_tokens` plus uncounted tail tokens) against 95% of this
     ///   budget at the top of every turn; when reached, it disables further
     ///   tool dispatch, appends [`context::CONTEXT_CEILING_DIRECTIVE`], and
-    ///   lands the final completion in the remaining 10% headroom.
+    ///   lands the final completion in the remaining 5% headroom.
     ///
     /// `0` (the default) disables both gates — history always resumes when
     /// present and the in-flight ceiling never trips (zero behavior change for

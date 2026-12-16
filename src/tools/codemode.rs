@@ -73,7 +73,10 @@ Execute Python 3 code in a persistent per-session REPL worker. Takes a \
 'code' string; variables and imports survive across calls and the last \
 expression's value is returned. Call Castor built-in tools as \
 tools.<name>(...) — every call routes through the same sandbox, AST gate, \
-and shell scanner. tools.execute is refused. Output is capped at 16 KiB.";
+and shell scanner. tools.execute is refused. Batch repo inspection and \
+sweeps programmatically: loop tools.read_file / tools.search_code / \
+tools.list_dir over multiple files in one call instead of round-tripping \
+one tool call per turn. Output is capped at 16 KiB.";
 
 /// Whether a Python 3 interpreter is resolvable on `PATH` (`python3` or
 /// `python` >= 3), probed once per process. When no interpreter exists, the

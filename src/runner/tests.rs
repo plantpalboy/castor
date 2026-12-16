@@ -1380,7 +1380,7 @@ fn spill_tool_output_respects_custom_threshold() {
     let _ = std::fs::remove_dir_all(state.root());
 }
 
-// --- Session-history persistence & 90% watermark ----------------------
+// --- Session-history persistence & 95% watermark ----------------------
 
 #[test]
 fn save_and_load_round_trips_sanitized_non_system_history() {
@@ -1456,30 +1456,30 @@ fn load_messages_absent_file_is_none() {
 
 #[test]
 fn watermark_within_budget_resumes() {
-    // max_context = 1000 → 90% watermark = 900 tokens.
+    // max_context = 1000 → 95% watermark = 950 tokens.
     // history: 1 message of 400 chars = 100 tokens; new prompt 100 chars = 25.
-    // 100 + 25 = 125 <= 900 → resume.
+    // 100 + 25 = 125 <= 950 → resume.
     let history = vec![msg("user", "a".repeat(400))];
     let (state, _guard) = tmp_state();
     let mut opts = SessionOptions::with_state(state);
     opts.max_context = 1000;
     assert!(
         should_resume(&history, &"b".repeat(100), opts.max_context),
-        "history within the 90% watermark must resume"
+        "history within the 95% watermark must resume"
     );
 }
 
 #[test]
 fn watermark_over_budget_rolls_over() {
-    // max_context = 100 → 90% watermark = 90 tokens.
-    // history: 400 chars = 100 tokens; new prompt 100 chars = 25 → 125 > 90.
+    // max_context = 100 → 95% watermark = 95 tokens.
+    // history: 400 chars = 100 tokens; new prompt 100 chars = 25 → 125 > 95.
     let history = vec![msg("user", "a".repeat(400))];
     let (state, _guard) = tmp_state();
     let mut opts = SessionOptions::with_state(state);
     opts.max_context = 100;
     assert!(
         !should_resume(&history, &"b".repeat(100), opts.max_context),
-        "history over the 90% watermark must roll over"
+        "history over the 95% watermark must roll over"
     );
 }
 
@@ -1614,17 +1614,17 @@ async fn second_dispatch_rolls_over_when_over_watermark() {
 
     // Second dispatch with a max_context the corrected `history_tokens`
     // (content + tool_calls + the 512-token system-prompt/schema baseline)
-    // exceeds at the 90% resume watermark → roll over to a fresh
+    // exceeds at the 95% resume watermark → roll over to a fresh
     // [system, user] (no prior history resumed). The prior history here is
     // ~1,450 corrected tokens (4,000-char tool output + tool-call framing +
-    // baseline), so a 1,000-token budget (90% watermark = 900) rolls over;
+    // baseline), so a 1,000-token budget (95% watermark = 950) rolls over;
     // the old content-only chars/4 count (~1,050) would have been marginal.
     let logger2 = EventLogger::new(&state, sid);
     let recorder2 = std::sync::Arc::new(CallRecorder::default());
     let engine2 = RecordingEngine::new(vec![comp("Second done.", Vec::new())], recorder2.clone());
     let executor2 = MockExecutor::new(Vec::new());
     let mut opts2 = SessionOptions::with_state(state.clone());
-    opts2.max_context = 1_000; // 90% = 900 tokens; prior history ~1,450 corrected tokens
+    opts2.max_context = 1_000; // 95% = 950 tokens; prior history ~1,450 corrected tokens
 
     let res2 = run_session(
         &(Arc::new(engine2) as Arc<dyn crate::runner::ChatEngine>),
@@ -2129,8 +2129,8 @@ async fn in_flight_context_ceiling_disables_tools_and_lands_final() {
     let state_root = state.root().to_path_buf();
     let logger = logger_for(&state);
 
-    // 3_700 chars / 4 = 925 tokens > 900 (90% of 1000) — over the ceiling
-    // before the first turn.
+    // 3_700 chars / 4 = 925 content tokens (+ 512 baseline) > 950 (95% of
+    // 1000) — over the ceiling before the first turn.
     let big_prompt = "x".repeat(3_700);
 
     let engine = Arc::new(ScriptedEngine {
@@ -2172,7 +2172,7 @@ async fn in_flight_context_ceiling_disables_tools_and_lands_final() {
     assert!(
         last_user
             .content
-            .contains("Working context budget has reached 90%"),
+            .contains("Working context budget has reached 95%"),
         "expected ceiling directive, got: {last_user:?}"
     );
     // The ceiling turn keeps the *full* tool schema list (byte-identical KV
@@ -2201,12 +2201,12 @@ async fn in_flight_context_ceiling_uses_engine_prompt_tokens() {
     let logger = logger_for(&state);
 
     // Text is tiny (~10 chars), well below chars/4 ceiling, but Turn 1
-    // engine metrics report 910 prompt tokens >= 900 (90% of 1000).
+    // engine metrics report 960 prompt tokens >= 950 (95% of 1000).
     let engine = Arc::new(ScriptedEngine {
         responses: tokio::sync::Mutex::new(
             vec![
-                comp_metrics("", vec![tc("c1", "bash", r#"{"cmd":"ls"}"#)], 910),
-                comp_metrics("Final synthesis.", Vec::new(), 940),
+                comp_metrics("", vec![tc("c1", "bash", r#"{"cmd":"ls"}"#)], 960),
+                comp_metrics("Final synthesis.", Vec::new(), 970),
             ]
             .into(),
         ),
@@ -2248,7 +2248,7 @@ async fn in_flight_context_ceiling_uses_engine_prompt_tokens() {
     assert_eq!(
         calls[1].2.len(),
         1,
-        "turn 2 must pass the full tool list once engine prompt_tokens >= 90%, got {:?}",
+        "turn 2 must pass the full tool list once engine prompt_tokens >= 95%, got {:?}",
         calls[1].2
     );
     assert_eq!(calls[1].2[0].name, "bash");
@@ -2308,7 +2308,7 @@ async fn in_flight_context_ceiling_blocks_slipped_tool_calls() {
 
 #[tokio::test]
 async fn in_flight_context_ceiling_preserves_effort_and_falls_back_on_length() {
-    // Part A: Initial 90% ceiling call keeps the original reasoning effort
+    // Part A: Initial 95% ceiling call keeps the original reasoning effort
     // (0 KV invalidation) when it produces a valid response.
     for configured in [Some("xhigh"), Some("high"), Some("medium")] {
         let (state, _guard) = tmp_state();
@@ -2318,8 +2318,8 @@ async fn in_flight_context_ceiling_preserves_effort_and_falls_back_on_length() {
         let engine = Arc::new(EffortRecordingEngine {
             responses: tokio::sync::Mutex::new(
                 vec![
-                    comp_metrics("", vec![tc("c1", "bash", r#"{"cmd":"ls"}"#)], 910),
-                    comp_metrics("Final synthesis.", Vec::new(), 940),
+                    comp_metrics("", vec![tc("c1", "bash", r#"{"cmd":"ls"}"#)], 960),
+                    comp_metrics("Final synthesis.", Vec::new(), 970),
                 ]
                 .into(),
             ),
@@ -2544,12 +2544,12 @@ async fn tier1_observation_masking_at_85_percent_keeps_running_without_ceiling()
     let logger = logger_for(&state);
 
     // max_context = 2_000 -> mask watermark 1_700 (85%), compaction
-    // watermark 1_700, ceiling 1_800.
+    // watermark 1_800 (90%), ceiling 1_900 (95%).
     // Turn 1 produces a large (~5,500-byte, below the 8,192-byte spill
     // threshold) read_file output (~1,840 tokens). Turns 2-5 add small tails;
-    // Turn 5 reports prompt_tokens = 1_900 (>= 1_800 ceiling). At the top of
+    // Turn 5 reports prompt_tokens = 1_900 (at the 95% ceiling). At the top of
     // Turn 6 Tier 1 masks Turn 1's output first (freeing ~1,770 tokens), the
-    // recomputed footprint drops below both watermarks, Tier 2 stays inert,
+    // recomputed footprint drops below all three gates, Tier 2 stays inert,
     // and Turn 6 lands the completion cleanly. (Pre-fix, the 60% watermark
     // would have fired this mask at prompt ~1,250 — a premature 155K KV-cache
     // nuke on real 262K contexts; post-fix it fires only at >= 1,700.)
@@ -2655,8 +2655,8 @@ async fn tier1_observation_mask_does_not_fire_between_65_and_80_percent() {
     let state_root = state.root().to_path_buf();
     let logger = logger_for(&state);
 
-    // max_context = 2_000: mask watermark 1_700 (85%), ceiling 1_800. The
-    // prompt-token ramp (reported prompt 200 -> 1_300 -> 1_450 -> 1_550 ->
+    // max_context = 2_000: mask watermark 1_700 (85%), compaction 1_800
+    // (90%), ceiling 1_900 (95%). The prompt-token ramp (reported prompt 200 -> 1_300 -> 1_450 -> 1_550 ->
     // 1_600, i.e. 65%-80% of max_context) stays below 1_700, and the Turn-1
     // observation is sized small (1,050 bytes, ~350 tokens) so the total
     // footprint (last prompt + unaccounted tail) never reaches the mask
@@ -2729,19 +2729,19 @@ async fn tier1_observation_mask_does_not_fire_between_65_and_80_percent() {
 }
 
 #[tokio::test]
-async fn tier2_in_flight_compaction_at_85_percent_runs_up_to_twice_and_continues() {
+async fn tier2_in_flight_compaction_at_90_percent_runs_up_to_twice_and_continues() {
     let (state, _guard) = tmp_state();
     let state_root = state.root().to_path_buf();
     let logger = logger_for(&state);
 
-    // max_context = 1_000 -> compact at 850, ceiling at 900.
+    // max_context = 1_000 -> compact at 900, ceiling at 950.
     // All tool outputs are <= 256 bytes so Tier 1 masking frees 0 messages.
-    // Cycle 1 (Turns 1..5): hits 855 >= 850 with 5 assistant turns (> 4) ->
+    // Cycle 1 (Turns 1..5): hits 905 >= 900 with 5 assistant turns (> 4) ->
     //   Compaction #1 call + Turn 6 continues.
-    // Cycle 2 (Turns 6..10): hits 855 >= 850 with 5 assistant turns (> 4) ->
-    //   Compaction #2 call + Turn 11 finishes.
-    // Cycle 3 (Turns 11..15): if it hits 850+ again after 2 compactions,
-    //   compaction_count == 2 caps Tier 2, and 90% ceiling handles 900+.
+    // Cycle 2 (Turns 6..10): hits 905 >= 900 with > 4 assistant turns ->
+    //   Compaction #2 call + Turn 11 continues.
+    // Cycle 3 (Turns 11..16): if it hits 900+ again after 2 compactions,
+    //   compaction_count == 2 caps Tier 2, and the 95% ceiling handles 950+.
     let engine = Arc::new(ScriptedEngine {
         responses: tokio::sync::Mutex::new(
             vec![
@@ -2754,7 +2754,7 @@ async fn tier2_in_flight_compaction_at_85_percent_runs_up_to_twice_and_continues
                 comp_metrics("", vec![tc("b2", "bash", r#"{"cmd":"t2"}"#)], 350),
                 comp_metrics("", vec![tc("b3", "bash", r#"{"cmd":"t3"}"#)], 500),
                 comp_metrics("", vec![tc("b4", "bash", r#"{"cmd":"t4"}"#)], 650),
-                comp_metrics("", vec![tc("b5", "bash", r#"{"cmd":"t5"}"#)], 855),
+                comp_metrics("", vec![tc("b5", "bash", r#"{"cmd":"t5"}"#)], 905),
                 // Tier 2 Compaction #1 response
                 comp_metrics("Checkpoint 1: edited src/lib.rs.", Vec::new(), 860),
                 // Cycle 2 (turns 6..10)
@@ -2766,19 +2766,19 @@ async fn tier2_in_flight_compaction_at_85_percent_runs_up_to_twice_and_continues
                 comp_metrics("", vec![tc("b7", "bash", r#"{"cmd":"t7"}"#)], 350),
                 comp_metrics("", vec![tc("b8", "bash", r#"{"cmd":"t8"}"#)], 500),
                 comp_metrics("", vec![tc("b9", "bash", r#"{"cmd":"t9"}"#)], 650),
-                comp_metrics("", vec![tc("b10", "bash", r#"{"cmd":"t10"}"#)], 855),
+                comp_metrics("", vec![tc("b10", "bash", r#"{"cmd":"t10"}"#)], 905),
                 // Tier 2 Compaction #2 response
                 comp_metrics("Checkpoint 2: wrote src/main.rs.", Vec::new(), 860),
-                // Cycle 3 (turns 11..15): hits 855 (>= 850) then 910 (>= 900)
+                // Cycle 3 (turns 11..16): hits 905 (>= 900) then 955 (>= 950)
                 comp_metrics("", vec![tc("b11", "bash", r#"{"cmd":"t11"}"#)], 200),
                 comp_metrics("", vec![tc("b12", "bash", r#"{"cmd":"t12"}"#)], 350),
                 comp_metrics("", vec![tc("b13", "bash", r#"{"cmd":"t13"}"#)], 500),
                 comp_metrics("", vec![tc("b14", "bash", r#"{"cmd":"t14"}"#)], 650),
-                comp_metrics("", vec![tc("b15", "bash", r#"{"cmd":"t15"}"#)], 855),
+                comp_metrics("", vec![tc("b15", "bash", r#"{"cmd":"t15"}"#)], 905),
                 // At top of turn 16: compaction_count == 2 -> no 3rd compaction;
-                // 855 < 900 so turn 16 runs normally and pushes to 910 -> ceiling at turn 17.
-                comp_metrics("", vec![tc("b16", "bash", r#"{"cmd":"t16"}"#)], 910),
-                comp_metrics("Finished at ceiling after 2 compactions.", Vec::new(), 920),
+                // 905 < 950 so turn 16 runs normally and pushes to 955 -> ceiling at turn 17.
+                comp_metrics("", vec![tc("b16", "bash", r#"{"cmd":"t16"}"#)], 955),
+                comp_metrics("Finished at ceiling after 2 compactions.", Vec::new(), 960),
             ]
             .into(),
         ),
@@ -2840,20 +2840,34 @@ async fn tier2_in_flight_compaction_at_85_percent_runs_up_to_twice_and_continues
             .last()
             .unwrap()
             .content
-            .contains("Working context budget has reached 85%")
+            .contains("Working context budget has reached 90%")
     );
-    // Call 6 (index 6) is Turn 6 after Compaction #1.
-    assert_eq!(calls[6].1.len(), 2);
-    assert_eq!(
-        calls[6].1[1].content,
-        "original task prompt\n\n[In-Flight Checkpoint #1]\nMutated files: src/lib.rs\nCheckpoint 1: edited src/lib.rs."
+    // Call 6 (index 6) is Turn 6 after Compaction #1: the tail-preserving
+    // inline fallback keeps the checkpoint envelope (original prompt, receipt,
+    // checkpoint, tail note) plus the verbatim recent tail.
+    let turn6 = &calls[6].1;
+    assert!(
+        turn6[1].content.starts_with(
+            "original task prompt\n\n[In-Flight Checkpoint #1]\nMutated files: src/lib.rs\nCheckpoint 1: edited src/lib.rs."
+        ),
+        "{}",
+        turn6[1].content
+    );
+    assert!(turn6[1].content.contains("retained verbatim below"));
+    assert!(
+        turn6.len() > 2,
+        "the inline fallback preserves the verbatim tail: {} messages",
+        turn6.len()
     );
     // Call 12 (index 12) is Turn 11 after Compaction #2: prior Checkpoint #1 stripped.
-    assert_eq!(calls[12].1.len(), 2);
-    assert!(!calls[12].1[1].content.contains("[In-Flight Checkpoint #1]"));
-    assert_eq!(
-        calls[12].1[1].content,
-        "original task prompt\n\n[In-Flight Checkpoint #2]\nMutated files: src/main.rs\nCheckpoint 2: wrote src/main.rs."
+    let turn11 = &calls[12].1;
+    assert!(!turn11[1].content.contains("[In-Flight Checkpoint #1]"));
+    assert!(
+        turn11[1].content.starts_with(
+            "original task prompt\n\n[In-Flight Checkpoint #2]\nMutated files: src/main.rs\nCheckpoint 2: wrote src/main.rs."
+        ),
+        "{}",
+        turn11[1].content
     );
 
     let events = logger.read_all();
@@ -3447,28 +3461,28 @@ fn clone_completion(c: &Completion) -> Completion {
 async fn precompute_spawns_when_crossing_lead_window() {
     let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
-    // max_context 20_000 -> compaction watermark 17_000, lead 4_000 ->
-    // window opens at 13_000. Turns 1-2 land inside the window; turn 3
+    // max_context 20_000 -> compaction watermark 18_000, lead 4_000 ->
+    // window opens at 14_000. Turns 1-2 land inside the window; turn 3
     // clears it without ever reaching the watermark.
     // Each pair: (main-turn response, the reported token count the next
-    // turn's tier check observes). Turn 1 reports 10_000 (below the 13_000
-    // window opening); turn 2 reports 13_100 (window crossed -> precompute
-    // spawns); turn 3 reports 13_300 (handle already held -> no second
-    // spawn); turn 4 reports 13_500 and lands.
+    // turn's tier check observes). Turn 1 reports 10_000 (below the 14_000
+    // window opening); turn 2 reports 14_100 (window crossed -> precompute
+    // spawns); turn 3 reports 14_300 (handle already held -> no second
+    // spawn); turn 4 reports 14_500 and lands.
     let engine = Arc::new(PrecomputeEngine::scripted(vec![
         (
             comp_metrics("", vec![tc("t1", "bash", r#"{"cmd":"t1"}"#)], 10_000),
             10_000,
         ),
         (
-            comp_metrics("", vec![tc("t2", "bash", r#"{"cmd":"t2"}"#)], 13_100),
-            13_100,
+            comp_metrics("", vec![tc("t2", "bash", r#"{"cmd":"t2"}"#)], 14_100),
+            14_100,
         ),
         (
-            comp_metrics("", vec![tc("t3", "bash", r#"{"cmd":"t3"}"#)], 13_300),
-            13_300,
+            comp_metrics("", vec![tc("t3", "bash", r#"{"cmd":"t3"}"#)], 14_300),
+            14_300,
         ),
-        (comp_metrics("done", Vec::new(), 13_500), 13_500),
+        (comp_metrics("done", Vec::new(), 14_500), 14_500),
         (comp_metrics("precomputed checkpoint", Vec::new(), 0), 0),
     ]));
     let engine_handle: Arc<dyn crate::runner::ChatEngine> = engine.clone();
@@ -3524,8 +3538,8 @@ async fn precompute_spawns_when_crossing_lead_window() {
 async fn ceiling_swap_reuses_precomputed_summary_with_verbatim_tail() {
     let (state, _guard) = tmp_state();
     let logger = logger_for(&state);
-    // max_context 20_000 -> watermark 17_000, lead 4_000 -> window from
-    // 13_000. Turn 5 reports 17_100: the very next check triggers the swap.
+    // max_context 20_000 -> watermark 18_000, lead 4_000 -> window from
+    // 14_000. Turn 5 reports 18_100: the very next check triggers the swap.
     // Dispatch order: main turns 1-5 consume responses 1-5; the background
     // precompute (spawned when turn 2 crosses into the lead window) consumes
     // response 6; the post-swap final turn consumes response 7.
@@ -3539,20 +3553,20 @@ async fn ceiling_swap_reuses_precomputed_summary_with_verbatim_tail() {
             200,
         ),
         (
-            comp_metrics("", vec![tc("t2", "bash", r#"{"cmd":"t2"}"#)], 13_100),
-            13_100,
+            comp_metrics("", vec![tc("t2", "bash", r#"{"cmd":"t2"}"#)], 14_100),
+            14_100,
         ),
         (
-            comp_metrics("", vec![tc("t3", "bash", r#"{"cmd":"t3"}"#)], 13_300),
-            13_300,
+            comp_metrics("", vec![tc("t3", "bash", r#"{"cmd":"t3"}"#)], 14_300),
+            14_300,
         ),
         (
-            comp_metrics("", vec![tc("t4", "bash", r#"{"cmd":"t4"}"#)], 13_500),
-            13_500,
+            comp_metrics("", vec![tc("t4", "bash", r#"{"cmd":"t4"}"#)], 14_500),
+            14_500,
         ),
         (
-            comp_metrics("", vec![tc("t5", "bash", r#"{"cmd":"t5"}"#)], 17_100),
-            17_100,
+            comp_metrics("", vec![tc("t5", "bash", r#"{"cmd":"t5"}"#)], 18_100),
+            18_100,
         ),
         // The background precompute result, consumed by the zero-pause swap.
         (comp_metrics("PRECOMPUTED SUMMARY", Vec::new(), 0), 0),
@@ -3593,7 +3607,7 @@ async fn ceiling_swap_reuses_precomputed_summary_with_verbatim_tail() {
         .filter(|m| {
             m.last().is_some_and(|last| {
                 last.content
-                    .contains("Working context budget has reached 85%")
+                    .contains("Working context budget has reached 90%")
             })
         })
         .collect();
@@ -3646,10 +3660,11 @@ async fn ceiling_swap_reuses_precomputed_summary_with_verbatim_tail() {
     let _ = std::fs::remove_dir_all(state.root());
 }
 
-/// A failed precompute degrades to the clean fresh-compaction path: the
-/// inline checkpoint call runs, the plain checkpoint is installed, and the
-/// ground-truth receipt is preserved. Multi-thread runtime: the failing
-/// precompute task must actually run before the degrade path is observed.
+/// A failed precompute degrades to the fresh inline compaction path: the
+/// inline checkpoint call runs over the summarized prefix, the tail-preserving
+/// checkpoint is installed, and the ground-truth receipt is preserved.
+/// Multi-thread runtime: the failing precompute task must actually run before
+/// the degrade path is observed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_precompute_degrades_to_fresh_compaction() {
     let (state, _guard) = tmp_state();
@@ -3664,20 +3679,20 @@ async fn failed_precompute_degrades_to_fresh_compaction() {
             200,
         ),
         (
-            comp_metrics("", vec![tc("t2", "bash", r#"{"cmd":"t2"}"#)], 13_100),
-            13_100,
+            comp_metrics("", vec![tc("t2", "bash", r#"{"cmd":"t2"}"#)], 14_100),
+            14_100,
         ),
         (
-            comp_metrics("", vec![tc("t3", "bash", r#"{"cmd":"t3"}"#)], 13_300),
-            13_300,
+            comp_metrics("", vec![tc("t3", "bash", r#"{"cmd":"t3"}"#)], 14_300),
+            14_300,
         ),
         (
-            comp_metrics("", vec![tc("t4", "bash", r#"{"cmd":"t4"}"#)], 13_500),
-            13_500,
+            comp_metrics("", vec![tc("t4", "bash", r#"{"cmd":"t4"}"#)], 14_500),
+            14_500,
         ),
         (
-            comp_metrics("", vec![tc("t5", "bash", r#"{"cmd":"t5"}"#)], 17_100),
-            17_100,
+            comp_metrics("", vec![tc("t5", "bash", r#"{"cmd":"t5"}"#)], 18_100),
+            18_100,
         ),
         // The fresh inline compaction call succeeds.
         (comp_metrics("FRESH CHECKPOINT", Vec::new(), 0), 0),
@@ -3720,7 +3735,7 @@ async fn failed_precompute_degrades_to_fresh_compaction() {
         .find(|m| {
             m.last().is_some_and(|last| {
                 last.content
-                    .contains("Working context budget has reached 85%")
+                    .contains("Working context budget has reached 90%")
             })
         })
         .expect("the degraded path runs the fresh inline compaction call");
@@ -3740,9 +3755,20 @@ async fn failed_precompute_degrades_to_fresh_compaction() {
         "{checkpoint}"
     );
     assert!(checkpoint.contains("FRESH CHECKPOINT"), "{checkpoint}");
+    // The degraded inline fallback is tail-preserving too: the checkpoint
+    // envelope carries the tail note and the verbatim recent turns follow.
     assert!(
-        turn6.len() == 2,
-        "degraded path resets to the clean shape: {turn6:?}"
+        checkpoint.contains("retained verbatim below"),
+        "{checkpoint}"
+    );
+    assert!(
+        turn6.len() > 2,
+        "the degraded inline path keeps the verbatim tail: {turn6:?}"
+    );
+    assert!(
+        turn6[2..].iter().any(|m| m.content.contains("ok5")),
+        "the verbatim tail carries the live messages: {:?}",
+        turn6[2..].iter().map(|m| &m.content).collect::<Vec<_>>()
     );
 
     let events = logger.read_all();
@@ -3800,7 +3826,7 @@ async fn session_exit_aborts_inflight_precompute() {
                     Ok(comp_metrics(
                         "",
                         vec![tc("t1", "bash", r#"{"cmd":"t1"}"#)],
-                        13_100,
+                        14_100,
                     ))
                 } else {
                     Ok(comp("done", Vec::new()))
@@ -3815,7 +3841,7 @@ async fn session_exit_aborts_inflight_precompute() {
             _messages: &[Message],
             _tools: &[ToolSchema],
         ) -> Option<usize> {
-            Some(13_100)
+            Some(14_100)
         }
     }
 
