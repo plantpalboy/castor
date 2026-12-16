@@ -2027,10 +2027,7 @@ mod permissive_tests {
         let script = dir.join("run.sh");
         std::fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
         let script_str = script.to_string_lossy().to_string();
-        for cmd in [
-            format!("bash {}", script_str),
-            format!("sh {}", script_str),
-        ] {
+        for cmd in [format!("bash {}", script_str), format!("sh {}", script_str)] {
             for level in [SandboxLevel::Strict, SandboxLevel::Standard] {
                 assert!(
                     matches!(

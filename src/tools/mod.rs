@@ -362,11 +362,8 @@ impl CompositeExecutor {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim();
-        let kill = name == "job_kill"
-            || args
-                .get("kill")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+        let kill =
+            name == "job_kill" || args.get("kill").and_then(|v| v.as_bool()).unwrap_or(false);
         if job_id.is_empty() {
             if kill {
                 return Err(ToolError::Execute {
@@ -433,7 +430,13 @@ impl CompositeExecutor {
                         } else {
                             let mut lines = Vec::new();
                             for (i, r) in outcome.results.iter().take(limit).enumerate() {
-                                lines.push(format!("{}. [{}]({})\n   {}", i + 1, r.title, r.url, r.snippet));
+                                lines.push(format!(
+                                    "{}. [{}]({})\n   {}",
+                                    i + 1,
+                                    r.title,
+                                    r.url,
+                                    r.snippet
+                                ));
                             }
                             Ok(ToolOutcome::ok(lines.join("\n\n")))
                         }
@@ -1090,7 +1093,10 @@ mod tests {
             "web_search",
             "web_fetch",
         ] {
-            assert!(!names.contains(&removed), "{removed} must not be advertised");
+            assert!(
+                !names.contains(&removed),
+                "{removed} must not be advertised"
+            );
         }
 
         // Write a file
@@ -1228,7 +1234,11 @@ mod tests {
             )
             .await
             .expect("job kill mode");
-        assert!(killed.text.contains("Killed background job"), "{}", killed.text);
+        assert!(
+            killed.text.contains("Killed background job"),
+            "{}",
+            killed.text
+        );
 
         // Legacy alias still routes into the same handler.
         let alias_list = executor.execute("job_list", "{}").await.unwrap();

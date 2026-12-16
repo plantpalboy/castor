@@ -291,7 +291,13 @@ fn check_resume(
 fn is_phase1_read(name: &str) -> bool {
     matches!(
         name,
-        "read_file" | "list_dir" | "search_code" | "ast_search" | "web" | "web_search" | "web_fetch"
+        "read_file"
+            | "list_dir"
+            | "search_code"
+            | "ast_search"
+            | "web"
+            | "web_search"
+            | "web_fetch"
     )
 }
 

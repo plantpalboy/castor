@@ -94,10 +94,10 @@ mod imp {
     use std::sync::Mutex;
 
     use crate::config::SandboxLevel;
+    use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::Foundation::{
         CloseHandle, FALSE, HANDLE, INVALID_HANDLE_VALUE, TRUE, WAIT_OBJECT_0,
     };
-    use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSidToSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT, SetNamedSecurityInfoW,
     };

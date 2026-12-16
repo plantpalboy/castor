@@ -1889,7 +1889,13 @@ mod tests {
         // The `2>&1` fd duplication and the `;`-separated follow-up command
         // are not part of the redirect target: no unexpanded-reference false
         // positive on the `$?` inside the next command.
-        assert!(check("echo hi > /tmp/smoke.out 2>&1; echo $? > /tmp/smoke.rc", SandboxLevel::Standard).is_ok());
+        assert!(
+            check(
+                "echo hi > /tmp/smoke.out 2>&1; echo $? > /tmp/smoke.rc",
+                SandboxLevel::Standard
+            )
+            .is_ok()
+        );
         assert!(check("echo hi > /tmp/a && X=$Y", SandboxLevel::Standard).is_ok());
     }
 
@@ -1905,7 +1911,10 @@ mod tests {
         // A protected redirect target is still refused even with a trailing
         // separator run, and a genuinely unexpanded target still trips.
         assert!(matches!(
-            check("echo hi > /etc/hosts 2>&1; echo done", SandboxLevel::Standard),
+            check(
+                "echo hi > /etc/hosts 2>&1; echo done",
+                SandboxLevel::Standard
+            ),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
@@ -1930,7 +1939,10 @@ mod tests {
         // Quoted-delimiter body skipped, but the outer redirect target is
         // still inspected: a protected target or an unexpanded one refuses.
         assert!(matches!(
-            check("cat > /etc/hosts <<'EOF'\nhello\nEOF", SandboxLevel::Standard),
+            check(
+                "cat > /etc/hosts <<'EOF'\nhello\nEOF",
+                SandboxLevel::Standard
+            ),
             Err(ShellPolicyError::ProtectedRoot(_, _))
         ));
         assert!(matches!(
@@ -1959,7 +1971,10 @@ mod tests {
             "bash -n /tmp/x/y.z",
             "sh -n -c 'echo $HOME'",
         ] {
-            assert!(check(cmd, SandboxLevel::Standard).is_ok(), "refused '{cmd}'");
+            assert!(
+                check(cmd, SandboxLevel::Standard).is_ok(),
+                "refused '{cmd}'"
+            );
         }
     }
 

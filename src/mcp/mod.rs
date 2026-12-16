@@ -2901,7 +2901,9 @@ mod tests {
         // A session ledger with one clean-exit bash call carrying a hidden
         // ERROR line in its output.
         let state_dir = _dir.path();
-        let sess = StateDir::new(state_dir.to_path_buf()).sessions().join(&session);
+        let sess = StateDir::new(state_dir.to_path_buf())
+            .sessions()
+            .join(&session);
         std::fs::create_dir_all(&sess).unwrap();
         let ledger = concat!(
             "{\"type\":\"dispatch\",\"tool_calls\":[{\"id\":\"c0\",\"name\":\"bash\",",
