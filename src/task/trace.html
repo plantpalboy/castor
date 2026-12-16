@@ -2794,10 +2794,10 @@
       if (filter === 'error') return turnHasError(turn);
       const names = (turn.dispatch?.tool_calls || []).map(t => t.name);
       if (filter === 'edit') return names.some(n => n === 'edit_file' || n === 'write_file' || n === 'ast_replace');
-      if (filter === 'bash') return names.some(n => n === 'bash' || n === 'python_repl');
+      if (filter === 'bash') return names.some(n => n === 'bash' || n === 'python_repl' || n === 'job' || n === 'job_output' || n === 'job_list' || n === 'job_kill');
       if (filter === 'search') return names.some(n => n === 'search_code' || n === 'ast_search');
       if (filter === 'read') return names.some(n => n === 'read_file' || n === 'list_dir');
-      if (filter === 'web') return names.some(n => n === 'web_search' || n === 'web_fetch' || n === 'paper_lookup');
+      if (filter === 'web') return names.some(n => n === 'web' || n === 'web_search' || n === 'web_fetch' || n === 'paper_lookup');
       return true;
     }
 
@@ -2819,10 +2819,10 @@
         if (turnHasError(turn)) counts.error++;
         const names = (turn.dispatch?.tool_calls || []).map(t => t.name);
         if (names.some(n => n === 'edit_file' || n === 'write_file' || n === 'ast_replace')) counts.edit++;
-        if (names.some(n => n === 'bash' || n === 'python_repl')) counts.bash++;
+        if (names.some(n => n === 'bash' || n === 'python_repl' || n === 'job' || n === 'job_output' || n === 'job_list' || n === 'job_kill')) counts.bash++;
         if (names.some(n => n === 'search_code' || n === 'ast_search')) counts.search++;
         if (names.some(n => n === 'read_file' || n === 'list_dir')) counts.read++;
-        if (names.some(n => n === 'web_search' || n === 'web_fetch' || n === 'paper_lookup')) counts.web++;
+        if (names.some(n => n === 'web' || n === 'web_search' || n === 'web_fetch' || n === 'paper_lookup')) counts.web++;
       });
       document.querySelectorAll('#spanFilters .filter-btn').forEach(btn => {
         const f = btn.dataset.filter;
@@ -2896,8 +2896,8 @@
       if (name === 'search_code' || name === 'ast_search') return 't-search';
       if (name === 'edit_file' || name === 'ast_replace') return 't-edit';
       if (name === 'write_file') return 't-write';
-      if (name === 'bash' || name === 'python_repl') return 't-term';
-      if (name === 'web_search' || name === 'web_fetch' || name === 'paper_lookup') return 't-web';
+      if (name === 'bash' || name === 'python_repl' || name === 'job' || name === 'job_output' || name === 'job_list' || name === 'job_kill') return 't-term';
+      if (name === 'web' || name === 'web_search' || name === 'web_fetch' || name === 'paper_lookup') return 't-web';
       return '';
     }
 
@@ -3507,6 +3507,13 @@
           else if (tc.name === 'bash') { bashCount++; detail = `$ ${String(a.command || '').slice(0, 140)}`; }
           else if (tc.name === 'web_search') { searches++; detail = `web "${a.query || ''}"`; }
           else if (tc.name === 'web_fetch') { detail = `fetch ${a.url || ''}`; }
+          else if (tc.name === 'web') {
+            if (a.url) { detail = `fetch ${a.url}`; }
+            else { searches++; detail = `web "${a.query || ''}"`; }
+          }
+          else if (tc.name === 'job' || tc.name === 'job_output' || tc.name === 'job_list' || tc.name === 'job_kill') {
+            detail = a.job_id ? `job ${a.job_id}${a.kill ? ' (kill)' : ''}` : 'job (list)';
+          }
           else detail = `${tc.name} ${(a.path || a.query || a.command || '').toString().slice(0, 80)}`.trim();
         } catch {}
         const res = results.find(r => r.tool_call_id === tc.id);

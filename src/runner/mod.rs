@@ -247,7 +247,7 @@ pub struct SessionOptions {
     /// How many times the finish guard nudges the model before allowing a
     /// finish while background jobs are still live (`config.bash_bg_finish_nudges`).
     /// Each nudge lists the active `(job_id, command)` pairs and tells the model
-    /// to inspect/wait via `job_output` or stop via `job_kill`; on the attempt
+    /// to inspect/wait or stop via the `job` tool; on the attempt
     /// after the last nudge the finish is allowed and the jobs detach.
     pub bash_bg_finish_nudges: u8,
     /// Tokens of pre-compute lead time below the compaction watermark: once

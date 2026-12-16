@@ -183,8 +183,8 @@ fn context_budget_note(used: usize, max_context: usize) -> Option<String> {
 
 /// The finish-guard nudge injected when the model tries to finish while
 /// background jobs are still live: it lists every active `(job_id, command)`
-/// pair and tells the model to inspect/wait with `job_output` or stop with
-/// `job_kill`. `attempt` is 1-based; after the attempt numbered `max`, the
+/// pair and tells the model to inspect/wait or stop with the `job` tool.
+/// `attempt` is 1-based; after the attempt numbered `max`, the
 /// next finish attempt lands (the jobs detach).
 fn bg_finish_nudge_text(active: &[(String, String)], attempt: u32, max: u32) -> String {
     let pairs: Vec<String> = active
@@ -193,8 +193,8 @@ fn bg_finish_nudge_text(active: &[(String, String)], attempt: u32, max: u32) -> 
         .collect();
     format!(
         "[System: Finish deferred — {n} background job(s) are still running: {pairs}. \
-         Inspect or wait for them with job_output(job_id=..., wait_ms=...), or stop \
-         them with job_kill(job_id=...). Nudge {attempt}/{max}; finishing again after \
+         Inspect or wait for them with job(job_id=..., wait_ms=...), or stop \
+         them with job(job_id=..., kill=true). Nudge {attempt}/{max}; finishing again after \
          nudge {max} will detach the jobs and end the session.]",
         n = active.len(),
         pairs = pairs.join(", "),
@@ -291,7 +291,7 @@ fn check_resume(
 fn is_phase1_read(name: &str) -> bool {
     matches!(
         name,
-        "read_file" | "list_dir" | "search_code" | "ast_search" | "web_search" | "web_fetch"
+        "read_file" | "list_dir" | "search_code" | "ast_search" | "web" | "web_search" | "web_fetch"
     )
 }
 

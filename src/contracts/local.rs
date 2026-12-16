@@ -45,16 +45,15 @@ Peer Engineering Invariants:\n\
 
     // Build the tool-routing bullets in a fixed, feature-aware order so the
     // Turn-1 prefix stays byte-for-byte stable for a given build. The default
-    // surface is the workspace tool set (file I/O, search, shell, web) plus
-    // the `execute` Code-Mode REPL; `ast` adds structural AST surgery. Git is
-    // driven through `bash`; data inspection and multi-step scripting go
-    // through `execute`.
+    // surface is the workspace tool set (file I/O, search, shell, merged
+    // `job`/`web` tools) plus the `execute` Code-Mode REPL; the `ast` feature
+    // gates the write-path AST syntax validation (the structural AST tools are
+    // hidden dispatch, not advertised). Git is driven through `bash`; data
+    // inspection and multi-step scripting go through `execute`.
     let mut routing: Vec<&'static str> = Vec::new();
-    routing.push(if cfg!(feature = "ast") {
-        "  * Code Discovery & Refactoring: Use `ast_search` and `ast_replace` for structural syntax queries and multi-file rewrites (prefer over regex); use `search_code`, `list_dir`, `read_file`, `edit_file`, and `write_file` for file operations.\n"
-    } else {
-        "  * File Operations & Code Discovery: Use `search_code` for literal pattern search, `read_file` for exact regions, and `list_dir`, `edit_file`, and `write_file` for file authoring.\n"
-    });
+    routing.push(
+        "  * Code Discovery & Refactoring: Use `search_code` for literal pattern search, `read_file` for exact regions, and `list_dir`, `edit_file`, and `write_file` for file authoring.\n",
+    );
     routing.push(
         "  * Version Control: Use `bash` for git operations (`git status`, `git diff`, `git log`, `git commit`).\n",
     );
@@ -67,7 +66,7 @@ Peer Engineering Invariants:\n\
         "  * Visual & Document Inspection: Use `read_file` directly on local images (`.png`, `.jpg`, `.webp`, `.gif`, `.bmp`) and PDFs.\n",
     );
     routing.push(
-        "  * Research: Use `web_search` (SearXNG/Brave) and `web_fetch` (HTML/PDF → Markdown).\n",
+        "  * Research: Use `web` — pass `query` to search (SearXNG/Brave) or `url` to fetch a page/PDF as Markdown.\n",
     );
     routing.push(
         "  * Shell (`bash`): Also use for builds (`cargo build`), test/lint gates (`cargo test`, `cargo clippy`), and process/CI execution.\n",
@@ -116,9 +115,9 @@ same codebase as your cloud peer.\"
 Tool-routing hierarchy (prefer dedicated native tools; use `bash` for Git, \
 Python, and builds; use `execute` for multi-step scripting, data processing, \
 and batch inspection):
-- Code Discovery & Refactoring: `ast_search`/`ast_replace` under the `ast` \
-feature (otherwise `search_code`, `read_file`, `list_dir`, `edit_file`, \
-`write_file`);
+- Code Discovery & Refactoring: `search_code` for literal pattern \
+search, `read_file` for exact regions, `list_dir`, `edit_file`, and \
+`write_file` for file authoring;
 - Version Control: `bash` git operations;
 - Data Inspection & Calculation: `execute` (the persistent Python 3 REPL) \
 for multi-step scripting, data processing, and batch inspection instead of \
@@ -126,7 +125,7 @@ chaining many `bash` calls; single computations may run via `bash` with \
 `python` on Windows, `python3` elsewhere;
 - Visual & Document Inspection: `read_file` directly on local images \
 (.png, .jpg, .webp, .gif, .bmp) and PDFs;
-- Research: `web_search` and `web_fetch`;
+- Research: `web` (pass `query` to search, `url` to fetch);
 - Shell (`bash`): builds, test/lint gates, process/CI execution.
 
 Finish reporting: every task ends with `finish(summary=...)` carrying the 
@@ -163,7 +162,8 @@ default is 30000 ms, which wedges large suites. On timeout the default is \
 promotion: the still-running command is moved into the session's background \
 job registry (config `bash_bg_promote_on_timeout`, default true) and the \
 result carries a `Command moved to background (job_id: ..., elapsed: ...)` \
-notice — inspect it with `job_output`, stop it with `job_kill`. With \
+notice — inspect or stop it with the `job` tool (`job(job_id=...)` reads \
+output, `job(job_id=..., kill=true)` terminates it). With \
 promotion disabled the entire process tree is terminated and a typed \
 `[Command timed out after Nms]` marker is returned. `run_in_background: \
 true` spawns directly into the background registry and returns the job_id \
@@ -174,19 +174,21 @@ open past the harness): the harness emits progress on stdout and a trailing \
 pipe reader can hold the output pipe open after the child exits, so upstream \
 readers never see EOF. Run `cargo test` directly and read its full output.";
 
-/// The Local job-control tool contract: the `job_output` / `job_list` /
-/// `job_kill` triad over the session's background job registry.
+/// The Local job-control tool contract: the merged `job` tool over the
+/// session's background job registry.
 const JOB_TOOLS_CONTRACT: &str = "\
 Background job control over the per-session registry that `bash` promotes \
 into (timeout promotion) or spawns into directly (`run_in_background: \
-true`). `job_output({job_id, wait_ms?, tail_lines?})` reads the job's \
-captured stdout/stderr (bounded in-memory buffers, tail-bounded at 80 \
-lines by default) and optionally waits up to `wait_ms` for exit, reporting \
-the exit code once known. `job_list({})` lists every live job as \
-`job_id: command`. `job_kill({job_id})` terminates the job's entire \
-process tree (POSIX process group / Windows Job Object). Dropping the \
-executor kills every live job, so no background child outlives the \
-session.";
+true`). One `job` tool covers all three modes: omit `job_id` to list every \
+live job as `job_id: command`; pass `job_id` to read the job's captured \
+stdout/stderr (bounded in-memory buffers, tail-bounded at 80 lines by \
+default) with optional `wait_ms` to wait for exit and `tail_lines` to size \
+the tail, reporting the exit code once known; pass `job_id` with \
+`kill=true` to terminate the job's entire process tree (POSIX process group \
+/ Windows Job Object) — kill takes precedence over wait_ms/tail_lines. The \
+pre-merge `job_output` / `job_list` / `job_kill` names remain accepted as \
+hidden dispatch aliases but are never advertised. Dropping the executor \
+kills every live job, so no background child outlives the session.";
 
 /// The Local `read_file` byte-budget contract, bound to live constants.
 const READ_FILE_CONTRACT: &str = "\
@@ -200,10 +202,13 @@ MAX_TOTAL_READ_BYTES = 12288 bytes — strictly below the 16384-byte spill \
 threshold, so a read can never trigger a spill. Prefer targeted line ranges \
 over broad whole-file reads.";
 
-/// The Local AST tool contract, bound to live constants.
+/// The Local AST write-gate contract, bound to live constants.
 const AST_TOOL_CONTRACT: &str = "\
-`ast_search` and `ast_replace` (under the `ast` feature) perform structural \
-pattern surgery with ast-grep metavariable syntax. A directory scan caps at \
+The `ast` feature gates in-memory AST syntax validation for `write_file` \
+and `edit_file` before any write commits to disk. The structural \
+`ast_search` / `ast_replace` tools are NOT advertised on the model \
+surface; they remain reachable only through hidden `#[cfg(feature = \
+\"ast\")]` dispatch arms. Those arms cap a directory scan at \
 MAX_MATCHES = 25 matches; when the cap is hit, a sentinel entry \
 (\u{1F6AB}truncated) carrying the remaining-match count is appended instead \
 of silently dropping matches. Files larger than 1000000 bytes are skipped.";
@@ -391,9 +396,9 @@ pub fn entries() -> Vec<ContractEntry> {
         },
         ContractEntry {
             id: "local.tool.jobs",
-            title: "job_output / job_list / job_kill tool contract",
+            title: "job tool contract (merged; legacy job_output/job_list/job_kill aliases)",
             audience: Audience::Local,
-            source_location: "src/tools/mod.rs (job_* schemas), src/tools/shell/jobs.rs",
+            source_location: "src/tools/mod.rs (job schema + job_tool handler), src/tools/shell/jobs.rs",
             body: JOB_TOOLS_CONTRACT.to_string(),
             bound_constants: vec![("262,144", "shell::jobs::JOB_STREAM_CAP_BYTES")],
         },

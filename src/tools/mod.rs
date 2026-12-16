@@ -4,9 +4,12 @@
 //! [`crate::runner::ToolExecutor`] that routes tool calls to filesystem,
 //! sandboxed shell, web search/fetch, or stdio extensions.
 //!
-//! Capability gates: the default build exposes a workspace *workspace*
-//! surface (file I/O, search, shell, web). `ast` adds structural AST surgery
-//! (`ast_search` / `ast_replace`).
+//! Capability gates: the default build exposes the ten-tool workspace
+//! surface (file I/O, search, shell, merged `job` + `web` tools, the
+//! `execute` Code-Mode REPL, and the `finish` control-flow tool). The `ast`
+//! feature gates the write-path AST syntax validation; the structural
+//! `ast_search` / `ast_replace` tools are not advertised and remain reachable
+//! only through their hidden `#[cfg(feature = "ast")]` dispatch arms.
 //! On top of those, every build advertises the `finish` **control-flow**
 //! termination tool ([`FINISH_TOOL_NAME`]): it is not a workspace tool — the
 //! session runner intercepts it in Phase 4 to resolve the terminal outcome —
@@ -218,11 +221,15 @@ impl CompositeExecutor {
     pub fn tool_schemas(&self) -> Vec<ToolSchema> {
         let mut schemas = builtin_tool_schemas();
         // Availability gate: on airgapped hosts (no Brave key, unreachable
-        // SearXNG) `web_search` can only fail, so it is omitted from the
-        // advertised surface instead of burning a model turn on a guaranteed
-        // `SearxngUnreachableError`.
-        if !self.web_search_advertised() {
-            schemas.retain(|s| s.name != "web_search");
+        // SearXNG) the search mode can only fail, so `web` is re-advertised
+        // as the fetch-only variant (url + pages) instead of dropping the
+        // tool entirely — fetching stays useful even when searching cannot.
+        if let Some(i) = schemas
+            .iter()
+            .position(|s| s.name == "web")
+            .filter(|_| !self.web_search_advertised())
+        {
+            schemas[i] = web_tool_schema(false);
         }
         if let Some(ref ext) = self.extensions {
             let mut ext_schemas = ext.tool_schemas();
@@ -342,14 +349,191 @@ impl CompositeExecutor {
         }
         lines.join("\n")
     }
+
+    /// Unified `job` handler for the merged background-job tool. Modes:
+    /// no/blank `job_id` → list live jobs; `job_id` + `kill=true` → terminate
+    /// the process tree (kill wins over wait_ms/tail_lines); `job_id` alone →
+    /// read captured output. A `kill` without a resolvable `job_id` is a
+    /// typed error, never a silent list. The hidden alias `job_kill` forces
+    /// kill mode so legacy callers keep their exact semantics.
+    async fn job_tool(&self, name: &str, args: &Value) -> Result<ToolOutcome, ToolError> {
+        let job_id = args
+            .get("job_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let kill = name == "job_kill"
+            || args
+                .get("kill")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        if job_id.is_empty() {
+            if kill {
+                return Err(ToolError::Execute {
+                    name: name.to_string(),
+                    message: "job_id is required when kill=true".to_string(),
+                });
+            }
+            return Ok(ToolOutcome::ok(self.render_job_list()));
+        }
+        if kill {
+            return self.job_kill(&json!({ "job_id": job_id }));
+        }
+        // Read mode: forward the trimmed job_id plus the optional read knobs
+        // so the output path never sees untrimmed ids.
+        let mut read_args = serde_json::Map::new();
+        read_args.insert("job_id".to_string(), json!(job_id));
+        for key in ["wait_ms", "tail_lines"] {
+            if let Some(v) = args.get(key) {
+                read_args.insert(key.to_string(), v.clone());
+            }
+        }
+        self.job_output(&Value::Object(read_args)).await
+    }
+
+    /// Unified `web` handler: `url` fetches; a single-token URL-shaped
+    /// `query` auto-routes to fetch; a plain `query` searches; neither is a
+    /// typed guiding error. `web_search` / `web_fetch` aliases carry
+    /// identical argument shapes and route through [`web_route`].
+    async fn web_tool(&self, name: &str, args: &Value) -> Result<ToolOutcome, ToolError> {
+        let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+        match web_route(url, query) {
+            WebRoute::Fetch(target) => {
+                let page_range = args.get("pages").and_then(|v| v.as_str());
+                match self.web.fetch_docs(&target, page_range).await {
+                    Ok(res) => Ok(ToolOutcome::ok(res.markdown)),
+                    Err(e) => Err(ToolError::Execute {
+                        name: name.to_string(),
+                        message: e.to_string(),
+                    }),
+                }
+            }
+            WebRoute::Search => {
+                if !self.web_search_advertised() {
+                    return Err(ToolError::Execute {
+                        name: name.to_string(),
+                        message: "Web search is unavailable on this host (no reachable SearXNG/Brave backend); pass `url` to fetch a page instead.".to_string(),
+                    });
+                }
+                let limit = args
+                    .get("num_results")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(10)
+                    .min(MAX_WEB_SEARCH_NUM_RESULTS) as usize;
+                let category = args.get("category").and_then(|v| v.as_str());
+                match self
+                    .web
+                    .web_search(query, self.brave_api_key.as_deref(), category, Some(limit))
+                    .await
+                {
+                    Ok(outcome) => {
+                        if outcome.results.is_empty() {
+                            Ok(ToolOutcome::ok("No search results found.".to_string()))
+                        } else {
+                            let mut lines = Vec::new();
+                            for (i, r) in outcome.results.iter().take(limit).enumerate() {
+                                lines.push(format!("{}. [{}]({})\n   {}", i + 1, r.title, r.url, r.snippet));
+                            }
+                            Ok(ToolOutcome::ok(lines.join("\n\n")))
+                        }
+                    }
+                    Err(e) => Err(ToolError::Execute {
+                        name: name.to_string(),
+                        message: e.to_string(),
+                    }),
+                }
+            }
+            WebRoute::NoneProvided => Err(ToolError::Execute {
+                name: name.to_string(),
+                message: "Pass `query` to search the web or `url` to fetch a page.".to_string(),
+            }),
+        }
+    }
+}
+
+/// Pure routing decision for the merged `web` tool (unit-testable without
+/// network): `url` wins; a single-token `http(s)://` `query` auto-routes to
+/// fetch; a plain `query` searches; neither is the guiding-error route.
+/// A `query` containing whitespace is NEVER treated as a bare URL, even when
+/// it starts with a scheme — "https://x.dev how do I ..." is a search.
+enum WebRoute {
+    Fetch(String),
+    Search,
+    NoneProvided,
+}
+
+fn web_route(url: &str, query: &str) -> WebRoute {
+    let url = url.trim();
+    let query = query.trim();
+    if !url.is_empty() {
+        return WebRoute::Fetch(url.to_string());
+    }
+    if !query.is_empty() {
+        let url_like = (query.starts_with("http://") || query.starts_with("https://"))
+            && !query.chars().any(char::is_whitespace);
+        if url_like {
+            return WebRoute::Fetch(query.to_string());
+        }
+        return WebRoute::Search;
+    }
+    WebRoute::NoneProvided
+}
+
+/// The unified `web` tool schema. `search=true` advertises both modes
+/// (query + url); `search=false` is the fetch-only variant substituted by
+/// [`CompositeExecutor::tool_schemas`] when no search backend is available
+/// (availability-gated advertisement, mirroring the SSRF-consistent probe).
+fn web_tool_schema(search: bool) -> ToolSchema {
+    let mut properties = serde_json::Map::new();
+    if search {
+        properties.insert(
+            "query".to_string(),
+            json!({ "type": "string", "description": "Search query (SearXNG/Brave). A value that starts with http:// or https:// is fetched as a URL instead." }),
+        );
+        properties.insert(
+            "num_results".to_string(),
+            json!({ "type": "integer", "description": "Number of search results to return (default: 10)" }),
+        );
+        properties.insert(
+            "category".to_string(),
+            json!({ "type": "string", "description": "Optional search category: 'general', 'science', 'it' (routes to specialized engines like arXiv/Crossref/DBLP in SearXNG)" }),
+        );
+    }
+    properties.insert(
+        "url".to_string(),
+        json!({ "type": "string", "description": "URL of the page or PDF to fetch as clean Markdown/UTF-8 text" }),
+    );
+    properties.insert(
+        "pages".to_string(),
+        json!({ "type": "string", "description": "Optional page range for PDF documents (e.g. '1-3', 'all', '5'). Defaults to first 3 pages." }),
+    );
+    let mut parameters = serde_json::Map::new();
+    parameters.insert("type".to_string(), json!("object"));
+    parameters.insert("properties".to_string(), Value::Object(properties));
+    if !search {
+        parameters.insert("required".to_string(), json!(["url"]));
+    }
+    let description = if search {
+        "Web research: pass `query` to search (SearXNG/Brave) or `url` to fetch a page or PDF as clean Markdown. A `query` that is itself a URL is fetched."
+    } else {
+        "Fetch a URL and convert HTML or PDF content into clean readable Markdown/UTF-8 text. (Web search is unavailable on this host.)"
+    };
+    ToolSchema {
+        name: "web".to_string(),
+        description: description.to_string(),
+        parameters: Value::Object(parameters),
+    }
 }
 
 /// The standard set of built-in tool schemas exposed to the model.
 ///
-/// The default build exposes the workspace *workspace* surface
-/// (`read_file`, `write_file`, `edit_file`, `list_dir`, `search_code`,
-/// `bash`, `web_search`, `web_fetch`) followed by the `finish` control-flow
-/// termination tool. `ast` appends the structural AST surgery tools.
+/// The default surface is the ten-tool workspace set: `read_file`,
+/// `write_file`, `edit_file`, `list_dir`, `search_code`, `bash`, the merged
+/// `job` tool, the merged `web` tool, the `execute` Code-Mode REPL, and the
+/// `finish` control-flow termination tool. The structural AST tools are
+/// deliberately not advertised (hidden dispatch arms remain); `web`
+/// degrades to a fetch-only schema when no search backend is available.
 pub fn builtin_tool_schemas() -> Vec<ToolSchema> {
     // The `edit_file` and `write_file` descriptions depend on the `ast` feature gate:
     // with `ast`, writes pass an in-memory AST syntax gate before commit; without it,
@@ -454,69 +638,26 @@ pub fn builtin_tool_schemas() -> Vec<ToolSchema> {
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "Shell command line to execute" },
-                    "timeout_ms": { "type": "integer", "description": "Execution timeout in milliseconds (default: config bash_timeout_ms, 30000; clamped into 1000..=300000). On timeout the command is promoted to a background job (job_output / job_kill then apply) unless promotion is disabled by config bash_bg_promote_on_timeout" },
+                    "timeout_ms": { "type": "integer", "description": "Execution timeout in milliseconds (default: config bash_timeout_ms, 30000; clamped into 1000..=300000). On timeout the command is promoted to a background job (the `job` tool then reads or kills it) unless promotion is disabled by config bash_bg_promote_on_timeout" },
                     "run_in_background": { "type": "boolean", "description": "Spawn the command directly as a background job and return its job_id without waiting (default: false)" }
                 },
                 "required": ["command"]
             }),
         },
         ToolSchema {
-            name: "job_output".to_string(),
-            description: "Read a background job's captured stdout/stderr (incremental, tail-bounded) and optionally wait up to wait_ms for it to exit.".to_string(),
+            name: "job".to_string(),
+            description: "Control the session's background jobs: omit job_id to list live jobs; pass job_id to read a job's captured stdout/stderr (tail-bounded, optional wait_ms); pass job_id with kill=true to terminate its whole process tree (kill takes precedence over wait_ms/tail_lines).".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "job_id": { "type": "string", "description": "Job id returned by bash (run_in_background or timeout promotion)" },
+                    "job_id": { "type": "string", "description": "Job id returned by bash (run_in_background or timeout promotion). Omit to list live jobs." },
+                    "kill": { "type": "boolean", "description": "With job_id: terminate the job's entire process tree instead of reading output (default: false)" },
                     "wait_ms": { "type": "integer", "description": "Wait up to this many milliseconds for the job to exit before reading (default: 0; clamped to 60000)" },
                     "tail_lines": { "type": "integer", "description": "Keep only the last N lines per stream (default: 80; 0 omits stream bodies)" }
-                },
-                "required": ["job_id"]
+                }
             }),
         },
-        ToolSchema {
-            name: "job_list".to_string(),
-            description: "List the session's live background jobs (job_id and command).".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {}
-            }),
-        },
-        ToolSchema {
-            name: "job_kill".to_string(),
-            description: "Terminate a background job's entire process tree.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "job_id": { "type": "string", "description": "Job id to kill" }
-                },
-                "required": ["job_id"]
-            }),
-        },
-        ToolSchema {
-            name: "web_search".to_string(),
-            description: "Search the web via SearXNG (primary) or Brave Search API (fallback). Returns titles, URLs, and snippets.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string", "description": "Search query" },
-                    "num_results": { "type": "integer", "description": "Number of results to return (default: 10)" },
-                    "category": { "type": "string", "description": "Optional search category: 'general', 'science', 'it' (routes to specialized engines like arXiv/Crossref/DBLP in SearXNG)" }
-                },
-                "required": ["query"]
-            }),
-        },
-        ToolSchema {
-            name: "web_fetch".to_string(),
-            description: "Fetch a URL and convert HTML or PDF content into clean readable Markdown/UTF-8 text.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "url": { "type": "string", "description": "URL of the page or PDF to fetch" },
-                    "pages": { "type": "string", "description": "Optional page range for PDF documents (e.g. '1-3', 'all', '5'). Defaults to first 3 pages." }
-                },
-                "required": ["url"]
-            }),
-        },
+        web_tool_schema(true),
         Codemode::tool_schema(),
         ToolSchema {
             name: FINISH_TOOL_NAME.to_string(),
@@ -532,37 +673,11 @@ pub fn builtin_tool_schemas() -> Vec<ToolSchema> {
         },
     ];
 
-    #[cfg(feature = "ast")]
-    {
-        schemas.push(ToolSchema {
-            name: "ast_search".to_string(),
-            description: "Structural AST search using ast-grep pattern syntax with metavariables ($VAR, $$$ARGS). Prefer over regex or search_code when matching syntactic constructs (functions, structs, call sites, imports).".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "pattern": { "type": "string", "description": "ast-grep pattern (e.g. 'function $NAME($$$ARGS) { $$$BODY }')" },
-                    "lang": { "type": "string", "description": "Target language (js, ts, py, rs, etc.)" },
-                    "path": { "type": "string", "description": "Optional file or directory path to search within (defaults to workspace root)" }
-                },
-                "required": ["pattern", "lang"]
-            }),
-        });
-        schemas.push(ToolSchema {
-            name: "ast_replace".to_string(),
-            description: "Structural AST search-and-replace across files with automatic rollback if any modified file fails syntax validation.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "pattern": { "type": "string", "description": "ast-grep pattern to match" },
-                    "replacement": { "type": "string", "description": "Replacement pattern" },
-                    "lang": { "type": "string", "description": "Target language" },
-                    "path": { "type": "string", "description": "Optional file or directory path to replace within (defaults to workspace root)" }
-                },
-                "required": ["pattern", "replacement", "lang"]
-            }),
-        });
-    }
-
+    // `ast_search` / `ast_replace` are deliberately NOT advertised: lifetime
+    // telemetry shows 14 + 0 calls across 146k+ tool invocations. The ast-grep
+    // machinery stays compiled for the write_file/edit_file AST syntax gate,
+    // and the hidden dispatch arms below keep the structural tools reachable
+    // (and unit-tested) without paying schema tokens on every turn.
     schemas
 }
 
@@ -638,7 +753,7 @@ impl ToolExecutor for CompositeExecutor {
                                 message: e.to_string(),
                             })?;
                     return Ok(ToolOutcome::ok(format!(
-                        "Started background job {} (pid {}). Use job_output(job_id={}) to inspect output or job_kill(job_id={}) to stop.",
+                        "Started background job {} (pid {}). Use job(job_id={}) to inspect its output, or job(job_id={}, kill=true) to stop it.",
                         job.id(),
                         job.pid(),
                         job.id(),
@@ -816,61 +931,16 @@ impl ToolExecutor for CompositeExecutor {
                 }
             }
 
-            // Web tools
-            "web_search" => {
-                let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                let limit = args
-                    .get("num_results")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(10)
-                    .min(MAX_WEB_SEARCH_NUM_RESULTS) as usize;
-                let category = args.get("category").and_then(|v| v.as_str());
-                match self
-                    .web
-                    .web_search(query, self.brave_api_key.as_deref(), category, Some(limit))
-                    .await
-                {
-                    Ok(outcome) => {
-                        if outcome.results.is_empty() {
-                            Ok(ToolOutcome::ok("No search results found.".to_string()))
-                        } else {
-                            let mut lines = Vec::new();
-                            for (i, r) in outcome.results.iter().take(limit).enumerate() {
-                                lines.push(format!(
-                                    "{}. [{}]({})\n   {}",
-                                    i + 1,
-                                    r.title,
-                                    r.url,
-                                    r.snippet
-                                ));
-                            }
-                            Ok(ToolOutcome::ok(lines.join("\n\n")))
-                        }
-                    }
-                    Err(e) => Err(ToolError::Execute {
-                        name: name.to_string(),
-                        message: e.to_string(),
-                    }),
-                }
-            }
+            // Unified web tool. `web_search` / `web_fetch` remain as hidden
+            // dispatch aliases (never advertised, never in contracts) so warm
+            // sessions and model priors keep working after the merge.
+            "web" | "web_search" | "web_fetch" => self.web_tool(name, &args).await,
 
-            "web_fetch" => {
-                let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
-                let page_range = args.get("pages").and_then(|v| v.as_str());
-                match self.web.fetch_docs(url, page_range).await {
-                    Ok(res) => Ok(ToolOutcome::ok(res.markdown)),
-                    Err(e) => Err(ToolError::Execute {
-                        name: name.to_string(),
-                        message: e.to_string(),
-                    }),
-                }
-            }
-
-            // Background job control: inspect, list, and terminate the
-            // session's backgrounded commands.
-            "job_output" => self.job_output(&args).await,
-            "job_list" => Ok(ToolOutcome::ok(self.render_job_list())),
-            "job_kill" => self.job_kill(&args),
+            // Background job control: list, inspect, and terminate the
+            // session's backgrounded commands through one `job` tool.
+            // `job_output` / `job_list` / `job_kill` remain as hidden dispatch
+            // aliases for the same warm-session/prior-compatibility reason.
+            "job" | "job_output" | "job_list" | "job_kill" => self.job_tool(name, &args).await,
 
             // Code-Mode REPL: the per-session persistent Python worker.
             // Nested `tools.<name>` calls route back through `self.execute`,
@@ -994,32 +1064,34 @@ mod tests {
         let (ws, _guard) = temp_workspace();
         let executor = CompositeExecutor::new(&ws, None).expect("failed to create executor");
 
-        // Check schemas list (feature-aware: 13 base (8 workspace + 3
-        // job-control + `execute` code-mode REPL + `finish` control-flow
-        // tool), +2 under `ast`).
+        // Check schemas list: the merged 10-tool default surface (6 workspace
+        // tools + `job` + `web` + `execute` code-mode REPL + `finish`
+        // control-flow tool). The structural AST tools and the pre-merge
+        // job/web splits are no longer advertised.
         let schemas = executor.tool_schemas();
-        let expected = 13 + {
-            #[cfg(feature = "ast")]
-            {
-                2
-            }
-            #[cfg(not(feature = "ast"))]
-            {
-                0
-            }
-        };
-        assert_eq!(schemas.len(), expected);
+        assert_eq!(schemas.len(), 10);
         let names: Vec<&str> = schemas.iter().map(|s| s.name.as_str()).collect();
         assert!(names.contains(&"read_file"));
+        assert!(names.contains(&"write_file"));
+        assert!(names.contains(&"edit_file"));
+        assert!(names.contains(&"list_dir"));
+        assert!(names.contains(&"search_code"));
         assert!(names.contains(&"bash"));
-        assert!(names.contains(&"web_search"));
-        assert!(names.contains(&"job_output"));
-        assert!(names.contains(&"job_list"));
-        assert!(names.contains(&"job_kill"));
+        assert!(names.contains(&"job"));
+        assert!(names.contains(&"web"));
         assert!(names.contains(&codemode::TOOL_NAME));
         assert!(names.contains(&FINISH_TOOL_NAME));
-        #[cfg(feature = "ast")]
-        assert!(names.contains(&"ast_search"));
+        for removed in [
+            "ast_search",
+            "ast_replace",
+            "job_output",
+            "job_list",
+            "job_kill",
+            "web_search",
+            "web_fetch",
+        ] {
+            assert!(!names.contains(&removed), "{removed} must not be advertised");
+        }
 
         // Write a file
         let write_res = executor
@@ -1098,6 +1170,166 @@ mod tests {
         assert!(matches!(err, ToolError::Execute { .. }));
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// The unified `job` tool covers all three legacy modes (list / read /
+    /// kill-with-precedence) and the promotion ack teaches the merged name;
+    /// the legacy aliases keep routing into the same handler.
+    #[tokio::test]
+    async fn unified_job_tool_modes_and_legacy_aliases() {
+        let (ws, _guard) = temp_workspace();
+        let executor = CompositeExecutor::new(&ws, None).expect("failed to create executor");
+
+        // No job_id → list mode (empty registry).
+        let listed = executor.execute("job", "{}").await.expect("job list mode");
+        assert!(
+            listed.text.contains("No background jobs"),
+            "{}",
+            listed.text
+        );
+
+        // Spawn one sleeper and exercise read + kill through `job`.
+        let started = executor
+            .execute(
+                "bash",
+                r#"{"command": "sleep 300", "run_in_background": true}"#,
+            )
+            .await
+            .expect("background spawn");
+        assert!(
+            started.text.contains("Use job(job_id="),
+            "promotion ack must teach the merged tool: {}",
+            started.text
+        );
+        let job_id = started
+            .text
+            .split("job ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap_or_default()
+            .to_string();
+        assert!(!job_id.is_empty(), "start ack must carry a job id");
+
+        let read = executor
+            .execute("job", &format!("{{\"job_id\": \"{job_id}\"}}"))
+            .await
+            .expect("job read mode");
+        assert!(
+            read.text.contains("running") || read.text.contains(&job_id),
+            "{}",
+            read.text
+        );
+
+        // kill=true takes precedence over wait_ms/tail_lines.
+        let killed = executor
+            .execute(
+                "job",
+                &format!("{{\"job_id\": \"{job_id}\", \"kill\": true, \"wait_ms\": 60000}}"),
+            )
+            .await
+            .expect("job kill mode");
+        assert!(killed.text.contains("Killed background job"), "{}", killed.text);
+
+        // Legacy alias still routes into the same handler.
+        let alias_list = executor.execute("job_list", "{}").await.unwrap();
+        assert!(
+            alias_list.text.contains("No background jobs"),
+            "{}",
+            alias_list.text
+        );
+    }
+
+    /// The unified `web` tool: neither argument is a typed guiding error, and
+    /// the fetch-only schema variant drops the search params while requiring
+    /// `url`.
+    #[tokio::test]
+    async fn unified_web_tool_dispatch_rules() {
+        let (ws, _guard) = temp_workspace();
+        let executor = CompositeExecutor::new(&ws, None).expect("failed to create executor");
+
+        let err = executor
+            .execute("web", "{}")
+            .await
+            .expect_err("neither query nor url must be a typed error");
+        let msg = format!("{err:?}");
+        assert!(msg.contains("Pass `query`"), "guiding error: {msg}");
+
+        // Fetch-only variant: url + pages, url required, no search params.
+        let fetch_only = web_tool_schema(false);
+        assert_eq!(fetch_only.name, "web");
+        let props = fetch_only
+            .parameters
+            .get("properties")
+            .and_then(|p| p.as_object())
+            .expect("properties object");
+        assert!(props.contains_key("url") && props.contains_key("pages"));
+        assert!(!props.contains_key("query"));
+        let req = fetch_only
+            .parameters
+            .get("required")
+            .and_then(|r| r.as_array())
+            .expect("required array");
+        assert_eq!(req.len(), 1);
+
+        // Full variant carries both modes.
+        let full = web_tool_schema(true);
+        let props = full
+            .parameters
+            .get("properties")
+            .and_then(|p| p.as_object())
+            .expect("properties object");
+        for key in ["query", "url", "num_results", "category", "pages"] {
+            assert!(props.contains_key(key), "missing {key}");
+        }
+    }
+
+    /// P1-1 regression: a whitespace-containing `query` that starts with a
+    /// URL scheme is a search, never a bare-URL fetch; `url` always wins;
+    /// blank/absent inputs take the guiding-error route.
+    #[test]
+    fn web_route_prefers_url_and_rejects_multi_token_url_queries() {
+        assert!(matches!(
+            web_route("", "https://doc.rust-lang.org/std how to use Send"),
+            WebRoute::Search
+        ));
+        assert!(matches!(
+            web_route("", "https://example.dev/page"),
+            WebRoute::Fetch(t) if t == "https://example.dev/page"
+        ));
+        assert!(matches!(
+            web_route("https://a.dev/x", "rust traits"),
+            WebRoute::Fetch(t) if t == "https://a.dev/x"
+        ));
+        assert!(matches!(web_route("", "rust send trait"), WebRoute::Search));
+        assert!(matches!(web_route("", "   "), WebRoute::NoneProvided));
+        assert!(matches!(web_route("", ""), WebRoute::NoneProvided));
+    }
+
+    /// P1-2 regression: `kill` without a resolvable `job_id` is a typed
+    /// error, never a silent list; the legacy `job_kill` alias follows the
+    /// same rule; plain list mode still works.
+    #[tokio::test]
+    async fn job_kill_requires_a_job_id() {
+        let (ws, _guard) = temp_workspace();
+        let executor = CompositeExecutor::new(&ws, None).expect("failed to create executor");
+        for args in [r#"{"kill": true}"#, r#"{"job_id": "  ", "kill": true}"#] {
+            let err = executor
+                .execute("job", args)
+                .await
+                .expect_err("kill without job_id must error");
+            let msg = format!("{err:?}");
+            assert!(
+                msg.contains("job_id is required when kill=true"),
+                "unexpected error for {args}: {msg}"
+            );
+        }
+        let err = executor
+            .execute("job_kill", r#"{"job_id": ""}"#)
+            .await
+            .expect_err("alias kill without job_id must error");
+        assert!(format!("{err:?}").contains("job_id is required when kill=true"));
+        let ok = executor.execute("job", "{}").await.expect("list mode");
+        assert!(ok.text.contains("No background jobs"), "{}", ok.text);
     }
 
     #[cfg(feature = "ast")]

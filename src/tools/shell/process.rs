@@ -717,7 +717,7 @@ pub async fn execute(
                 spawned_job.attach_pumps(jobs, out_task, err_task);
                 let job_id = spawned_job.id().to_string();
                 let err = format!(
-                    "Command moved to background (job_id: {job_id}, elapsed: {elapsed_ms}ms). Do not start another copy. Use job_output(job_id=..., wait_ms=...) to inspect/wait or job_kill(job_id=...) to stop."
+                    "Command moved to background (job_id: {job_id}, elapsed: {elapsed_ms}ms). Do not start another copy. Use job(job_id=..., wait_ms=...) to inspect/wait or job(job_id=..., kill=true) to stop."
                 );
                 return Ok(ShellOutput {
                     exit_code: 0,

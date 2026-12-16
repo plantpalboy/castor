@@ -8,8 +8,9 @@
 //! Python globals namespace persists across turns of the same session; the
 //! last expression of each chunk is evaluated (via Python `ast`) and its value
 //! returned. A `tools` proxy exposes the built-in Castor tools (`read_file`,
-//! `edit_file`, `write_file`, `list_dir`, `search_code`, `ast_search`,
-//! `ast_replace`, `bash`, `web_search`, `web_fetch`) and routes each call
+//! `edit_file`, `write_file`, `list_dir`, `search_code`, `bash`, `job`,
+//! `web`, plus the hidden-compatibility aliases `ast_search`, `ast_replace`,
+//! `web_search`, `web_fetch`) and routes each call
 //! synchronously back into the Rust [`CompositeExecutor`], preserving the full
 //! sandbox, AST gate, and shell scanner enforcement. Recursive `tools.execute`
 //! and any proxy name outside `PROXY_TOOLS` are refused.
@@ -68,15 +69,11 @@ pub const TRUNCATION_NOTICE: &str = "\n[output truncated at 16384 bytes]";
 
 /// Canonical one-line description served in the tool schema.
 pub const EXECUTE_TOOL_DESCRIPTION: &str = "\
-Execute Python 3 code in a persistent per-session REPL worker. Requires the \
-'code' string argument: e.g. {\"code\": \"2 + 2\"}. Variables and imports \
-survive across calls within the session, and the last expression's value is \
-returned as its repr. Use tools.<name>(...) for Castor's built-in tools \
-(read_file, edit_file, write_file, list_dir, search_code, ast_search, \
-ast_replace, bash, web_search, web_fetch); every call routes through the same \
-sandbox, AST gate, and shell scanner as a direct tool call. Recursive \
-tools.execute is refused. Output is capped at 16 KiB; failures list the \
-already-executed ran_calls so retries never duplicate side effects.";
+Execute Python 3 code in a persistent per-session REPL worker. Takes a \
+'code' string; variables and imports survive across calls and the last \
+expression's value is returned. Call Castor built-in tools as \
+tools.<name>(...) — every call routes through the same sandbox, AST gate, \
+and shell scanner. tools.execute is refused. Output is capped at 16 KiB.";
 
 /// Whether a Python 3 interpreter is resolvable on `PATH` (`python3` or
 /// `python` >= 3), probed once per process. When no interpreter exists, the
@@ -118,16 +115,22 @@ pub(crate) fn python3_available() -> bool {
 }
 
 /// The built-in tools the worker's `tools` proxy exposes. Recursive `execute`
-/// and every name outside this list are refused by the worker.
-pub const PROXY_TOOLS: [&str; 10] = [
+/// and every name outside this list are refused by the worker. The legacy
+/// `ast_*` / `web_*` names stay listed so persisted REPL state from warm
+/// sessions keeps working; they route through the hidden dispatch aliases
+/// (the `ast_*` entries only dispatch under the `ast` feature).
+pub const PROXY_TOOLS: [&str; 12] = [
     "read_file",
     "edit_file",
     "write_file",
     "list_dir",
     "search_code",
+    "bash",
+    "job",
+    "web",
+    // Hidden-compatibility aliases (never advertised in tool schemas).
     "ast_search",
     "ast_replace",
-    "bash",
     "web_search",
     "web_fetch",
 ];
@@ -426,17 +429,38 @@ g = {'__name__': '__main__', '__builtins__': builtins, 'tools': None, 'ran_calls
 
 PROXY_TOOLS = __PROXY_TOOLS__
 
+# Positional-argument fallback: the primary parameter each tool maps a bare
+# positional value onto (the `web` tool is special-cased above).
+PRIMARY_ARG = {
+    'read_file': 'path', 'write_file': 'path', 'edit_file': 'path',
+    'list_dir': 'path', 'search_code': 'query', 'bash': 'command',
+    'job': 'job_id', 'job_output': 'job_id', 'job_kill': 'job_id',
+    'web_fetch': 'url', 'web_search': 'query',
+}
+
 class _Tools:
     def __getattr__(self, name):
         def call(*args, **kwargs):
             if name == 'execute' or name not in PROXY_TOOLS:
-                raise RuntimeError('tool not exposed through the proxy: ' + name)
+                raise RuntimeError('tool not exposed through the proxy: ' + name
+                                   + '; allowed: ' + ', '.join(sorted(PROXY_TOOLS)))
             if len(args) == 1 and isinstance(args[0], dict) and not kwargs:
                 merged = dict(args[0])
             else:
                 merged = dict(kwargs)
                 if args:
-                    merged['path'] = args[0]
+                    first = args[0]
+                    if name == 'web':
+                        # A single-token http(s) URL positional is a fetch;
+                        # anything else is a search query.
+                        single_url = (isinstance(first, str)
+                                      and ' ' not in first.strip()
+                                      and first.strip().split('://', 1)[0] in ('http', 'https'))
+                        merged['url' if single_url else 'query'] = first
+                    elif name in PRIMARY_ARG:
+                        merged[PRIMARY_ARG[name]] = first
+                    else:
+                        merged['path'] = first
             args_json = json.dumps(merged, default=str)
             n = _record(name)
             ran_calls[-1]['args'] = json.loads(args_json)

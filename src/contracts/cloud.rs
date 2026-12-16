@@ -32,7 +32,13 @@ running castor binary. \
 Dispatch one cohesive concern per slice with an explicit cwd and a \
 verification command, run dispatches sequentially (never concurrently), and \
 reuse a warm named session_id at reasoning_effort \"high\" so the engine \
-keeps its KV prefix cache warm. \
+keeps its KV prefix cache warm. \"\
+Practice explicit session hygiene: keep one session_id within a single \
+cohesive task or phase, and rotate to a fresh session_id when switching \
+repositories, moving to a distinct new phase or concern, or before the \
+session context approaches compaction (around 150-200K tokens, roughly \
+30-40% of a 500K window) — never pile unrelated phases onto one session \
+until compaction triggers. \
 You and the local peer are peers: invite pushback, objections, and \
 architectural debate on the warm session — the peer challenges flawed \
 premises, flags architectural risks, and surfaces ambiguities instead of \
@@ -89,8 +95,13 @@ Both sides are peers on one codebase, with a strict division of labor.
 3. **Run sequentially, not concurrently:** Wait for the active task to finish
    before dispatching the next. Parallel dispatches contend for local memory and
    cache, hurting both cache reuse and speed.
-4. **Keep sessions warm:** Reuse a named `session_id` across sequential slices
-   in the same area so the engine keeps its prefix cache warm. Run at
+4. **Session hygiene — warm within a task, fresh across phases:** Reuse a
+   named `session_id` across the sequential slices of a single cohesive task
+   or phase so the engine keeps its KV prefix cache warm. Rotate to a fresh
+   `session_id` when switching repositories, moving to a distinct new phase
+   or concern, or before the session context approaches compaction (around
+   150-200K tokens, roughly 30-40% of a 500K window) — never pile unrelated
+   phases onto one session and wait for compaction to trigger. Run at
    `reasoning_effort: \"high\"` so the peer has full deliberation budget for
    design arguments, and keep it steady within a session so the prompt prefix
    stays intact.
@@ -132,12 +143,11 @@ castor_coworker dispatches one bounded, single-concern slice to the local peer
 engineer — the ONLY channel for repository work: the cloud peer never runs
 read_file, edit_file, write_file, search_web, grep, or shell commands against
 repo files, git, cargo, python, tests, or web research itself. The served
-description is feature-aware: with the `ast` feature it advertises structural
-AST search/replace (ast_search, ast_replace) on top of the sandboxed surface
-(file I/O with native image & PDF inspection — read_file, write_file,
-edit_file, list_dir, search_code; Git & Python via the isolated shell, bash;
-a persistent Python 3 REPL, execute, for multi-step scripting, data
-processing, and batch inspection; and web research — web_search, web_fetch).
+description lists the sandboxed surface (file I/O with native image & PDF
+inspection — read_file, write_file, edit_file, list_dir, search_code; Git &
+Python via the isolated shell, bash; a persistent Python 3 REPL, execute, for
+multi-step scripting, data processing, and batch inspection; background job
+control via job; and web research via web — query to search, url to fetch).
 Results come back through the finish(summary) report: the full grounded
 summary — changes, verification results, and exact file:line references —
 is returned once, without duplication in prose.
@@ -150,7 +160,9 @@ Parameters (CoworkerParams):
   before any worker spawn.
 - session_id (optional): named persistent session; omitting it auto-generates
   a collision-resistant castor_session_{epoch_ms}_{seq} id. Reuse a named id
-  across sequential slices to keep the engine KV prefix warm.
+  across the sequential slices of one cohesive task to keep the engine KV
+  prefix warm; rotate to a fresh id when switching repos, starting a distinct
+  phase, or as session context approaches compaction.
 - reasoning_effort (optional): one of xhigh | high | medium | low (exactly
   those case-sensitive tiers); invalid values are rejected at dispatch. Run
   normal work at \"high\" so the peer has full deliberation budget.
@@ -215,17 +227,17 @@ Autonomous Senior Peer Engineer (Castor harness) — the sole executor of all \
 repository work; the cloud peer dispatches here instead of touching files, \
 git, cargo, tests, or the web itself. Runs single-concern slices in a \
 sandbox: file I/O with image & PDF inspection (read_file, write_file, \
-edit_file, list_dir, search_code), Git & Python via isolated bash, and web \
-research (web_search, web_fetch).";
+edit_file, list_dir, search_code), Git & Python via isolated bash, background \
+job control (job), and web research (web).";
 
 pub const COWORKER_TOOL_DESCRIPTION_AST: &str = "\
 Autonomous Senior Peer Engineer (Castor harness) — the sole executor of all \
 repository work; the cloud peer dispatches here instead of touching files, \
 git, cargo, tests, or the web itself. Runs single-concern slices in a \
-sandbox: structural AST search/replace (ast_search, ast_replace), file I/O \
-with image & PDF inspection (read_file, write_file, edit_file, list_dir, \
-search_code), Git & Python via isolated bash, and web research (web_search, \
-web_fetch).";
+sandbox: file I/O with image & PDF inspection (read_file, write_file, \
+edit_file, list_dir, search_code), Git & Python via isolated bash, background \
+job control (job), and web research (web). The `ast` feature gates the \
+write-path syntax validation, not a separate advertised tool surface.";
 
 pub const TASK_TOOL_DESCRIPTION: &str = "\
 Manage coworker tasks and telemetry: block until a task finishes with \
@@ -353,6 +365,31 @@ mod tests {
         assert!(LEAD_ARCHITECT_PROTOCOL.contains("session_id"));
         assert!(LEAD_ARCHITECT_PROTOCOL.contains("reasoning_effort: \"high\""));
         assert!(LEAD_ARCHITECT_PROTOCOL.contains("Wait, don't poll"));
+    }
+
+    /// Explicit session hygiene: both dispatch-facing surfaces pin warm
+    /// reuse within a task/phase AND rotation across repos, phases, and
+    /// compaction pressure.
+    #[test]
+    fn cloud_surfaces_pin_session_hygiene_and_rotation() {
+        assert!(
+            LEAD_ARCHITECT_PROTOCOL.contains("Rotate to a fresh\n   `session_id`"),
+            "protocol must instruct rotation to a fresh session_id"
+        );
+        assert!(
+            LEAD_ARCHITECT_PROTOCOL.contains("150-200K tokens")
+                && LEAD_ARCHITECT_PROTOCOL.contains("30-40% of a 500K window"),
+            "protocol must state the compaction-rotation threshold"
+        );
+        assert!(
+            SERVER_INSTRUCTIONS.contains("rotate to a fresh session_id")
+                && SERVER_INSTRUCTIONS.contains("150-200K tokens"),
+            "SERVER_INSTRUCTIONS must carry the rotation rule and threshold"
+        );
+        assert!(
+            COWORKER_TOOL_CONTRACT.contains("rotate to a fresh id"),
+            "the session_id parameter doc must carry the rotation rule"
+        );
     }
 
     /// The Cloud-Direct Allowlist: every cloud-facing surface states the
