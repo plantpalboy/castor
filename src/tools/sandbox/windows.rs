@@ -94,7 +94,6 @@ mod imp {
     use std::sync::Mutex;
 
     use crate::config::SandboxLevel;
-    use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::Foundation::{
         CloseHandle, FALSE, HANDLE, INVALID_HANDLE_VALUE, TRUE, WAIT_OBJECT_0,
     };
@@ -133,9 +132,12 @@ mod imp {
     /// pressure (or a transient resource shortage) the OS can refuse the
     /// snapshot with `ERROR_INVALID_HANDLE (6)` / `ERROR_NOT_ENOUGH_MEMORY
     /// (8)` / `ERROR_NO_SYSTEM_RESOURCES (145)` even though every handle and
-    /// parameter is valid. Retrying with a small backoff clears it;
-    /// deterministic parameter errors (1/5/87/123) are never retried.
-    const SPAWN_TRANSIENT_MAX_ATTEMPTS: u32 = 5;
+    /// parameter is valid. Any other process/thread in this process creating
+    /// or closing inheritable handles (including Rust's own `std::process`
+    /// pipe setup in parallel tests) widens that race window, so the retry
+    /// budget spans ~1.3s with exponential backoff; deterministic parameter
+    /// errors (1/5/87/123) are never retried.
+    const SPAWN_TRANSIENT_MAX_ATTEMPTS: u32 = 12;
 
     pub(super) fn create_process_as_user_with_retry(
         token: windows_sys::Win32::Foundation::HANDLE,
@@ -144,7 +146,8 @@ mod imp {
         startup: *const windows_sys::Win32::System::Threading::STARTUPINFOW,
         info: *mut windows_sys::Win32::System::Threading::PROCESS_INFORMATION,
         extra_flags: u32,
-    ) -> bool {
+    ) -> io::Result<()> {
+        let mut backoff_ms: u64 = 5;
         for attempt in 0..SPAWN_TRANSIENT_MAX_ATTEMPTS {
             let ok = unsafe {
                 CreateProcessAsUserW(
@@ -164,21 +167,22 @@ mod imp {
                 )
             };
             if ok != FALSE {
-                return true;
+                return Ok(());
             }
-            let code = unsafe { GetLastError() };
+            let err = io::Error::last_os_error();
             let transient = matches!(
-                code,
-                6   // ERROR_INVALID_HANDLE
-                    | 8   // ERROR_NOT_ENOUGH_MEMORY
-                    | 145 // ERROR_NO_SYSTEM_RESOURCES
+                err.raw_os_error(),
+                Some(6)   // ERROR_INVALID_HANDLE
+                    | Some(8)   // ERROR_NOT_ENOUGH_MEMORY
+                    | Some(145) // ERROR_NO_SYSTEM_RESOURCES
             );
             if !transient || attempt + 1 == SPAWN_TRANSIENT_MAX_ATTEMPTS {
-                return false;
+                return Err(err);
             }
-            std::thread::sleep(std::time::Duration::from_millis(10 * (attempt as u64 + 1)));
+            std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+            backoff_ms = (backoff_ms * 2).min(250);
         }
-        false
+        Err(io::Error::other("restricted spawn retry budget exhausted"))
     }
 
     use super::{CAPABILITY_ACE_MASK, capability_subauthorities};
@@ -952,6 +956,26 @@ mod imp {
         stdout: HANDLE,
         stderr: HANDLE,
     ) -> io::Result<Spawned> {
+        spawn_assigned_inner(token, job, cmdline, cwd, stdin, stdout, stderr, true)
+    }
+
+    /// Body of [`spawn_assigned`]. When `acquire_lock` is true the
+    /// inheritable-handle window is serialized under [`SPAWN_LOCK`]; callers
+    /// that must also create their inheritable pipe handles inside the same
+    /// critical section (the test harness, which builds its own stdio pipes)
+    /// acquire the lock first and pass `false` so pipe creation + spawn are
+    /// one atomic window with respect to every other confined spawn.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_assigned_inner(
+        token: HANDLE,
+        job: HANDLE,
+        cmdline: *mut u16,
+        cwd: Option<&Path>,
+        stdin: HANDLE,
+        stdout: HANDLE,
+        stderr: HANDLE,
+        acquire_lock: bool,
+    ) -> io::Result<Spawned> {
         for h in [stdin, stdout, stderr] {
             if h.is_null() {
                 return Err(io::Error::new(
@@ -971,7 +995,8 @@ mod imp {
         // a concurrent spawn can leak its pipe handles into this child and the
         // two children hold each other's pipe ends — the output pipes never
         // reach EOF and the capture readers hang forever.
-        let _spawn_guard = super::SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _spawn_guard =
+            acquire_lock.then(|| super::SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
         let cwd_wide: Option<Vec<u16>> = cwd.map(wide);
         let mut info: windows_sys::Win32::System::Threading::PROCESS_INFORMATION =
             unsafe { std::mem::zeroed() };
@@ -1026,7 +1051,7 @@ mod imp {
                 );
                 return Err(io::Error::last_os_error());
             }
-            let ok = create_process_as_user_with_retry(
+            let spawned = create_process_as_user_with_retry(
                 token,
                 cmdline,
                 cwd_wide.as_deref(),
@@ -1037,11 +1062,9 @@ mod imp {
             windows_sys::Win32::System::Threading::DeleteProcThreadAttributeList(
                 startup_ex.lpAttributeList,
             );
-            ok
+            spawned
         };
-        if !ok {
-            return Err(io::Error::last_os_error());
-        }
+        ok?;
         let process = Handle(info.hProcess);
         let thread = Handle(info.hThread);
         // Assign before resume: zero race window between spawn and job entry.
@@ -1777,7 +1800,7 @@ fn spawn_inner(
             );
             return Err(io::Error::last_os_error());
         }
-        let ok = crate::tools::sandbox::windows::imp::create_process_as_user_with_retry(
+        let spawned = crate::tools::sandbox::windows::imp::create_process_as_user_with_retry(
             token,
             cmdline.as_mut_ptr(),
             cwd_wide.as_deref(),
@@ -1789,11 +1812,9 @@ fn spawn_inner(
         windows_sys::Win32::System::Threading::DeleteProcThreadAttributeList(
             startup_ex.lpAttributeList,
         );
-        ok
+        spawned
     };
-    if !ok {
-        return Err(io::Error::last_os_error());
-    }
+    ok?;
     // Assign before resume: zero race window between spawn and job entry.
     if let Err(e) = job.assign(info.hProcess) {
         unsafe {
@@ -2108,7 +2129,7 @@ fn restricted_live_spawn(
             }
             return Err(io::Error::last_os_error());
         }
-        let ok = crate::tools::sandbox::windows::imp::create_process_as_user_with_retry(
+        let spawned = crate::tools::sandbox::windows::imp::create_process_as_user_with_retry(
             token,
             cmdline.as_mut_ptr(),
             cwd_wide.as_deref(),
@@ -2119,9 +2140,9 @@ fn restricted_live_spawn(
         windows_sys::Win32::System::Threading::DeleteProcThreadAttributeList(
             startup_ex.lpAttributeList,
         );
-        ok
+        spawned
     };
-    if !ok {
+    if let Err(e) = ok {
         if !stdin_from_caller {
             unsafe {
                 CloseHandle(stdin);
@@ -2130,7 +2151,7 @@ fn restricted_live_spawn(
                 }
             }
         }
-        return Err(io::Error::last_os_error());
+        return Err(e);
     }
     // Assign before resume: zero race window between spawn and job entry.
     if let Err(e) = job.assign(info.hProcess) {
@@ -2529,6 +2550,13 @@ mod tests {
             );
             (read, write)
         }
+        // Pipe creation and the restricted spawn must form ONE critical
+        // section under the module `SPAWN_LOCK`: every handle made here is
+        // inheritable, so creating them outside the lock lets a concurrently
+        // spawning confined child (or this test's sibling threads) race the
+        // process-wide inheritable-handle snapshot inside
+        // `CreateProcessAsUserW` (transient ERROR_INVALID_HANDLE).
+        let spawn_guard = super::SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (stdin_h, stdin_write_h) = unsafe { make_pipe(&sa) };
         let (stdout_read_h, stdout_h) = unsafe { make_pipe(&sa) };
         let (stderr_read_h, stderr_h) = unsafe { make_pipe(&sa) };
@@ -2550,7 +2578,7 @@ mod tests {
         // stdout_read_h/stderr_read_h (READ ends).
         let stdout_send = SendHandle(stdout_read_h);
         let stderr_send = SendHandle(stderr_read_h);
-        let spawned = imp::spawn_assigned(
+        let spawned = imp::spawn_assigned_inner(
             token,
             confinement.job().handle().expect("job handle"),
             cmdline.as_mut_ptr(),
@@ -2558,8 +2586,10 @@ mod tests {
             stdin_h,
             stdout_h,
             stderr_h,
+            false,
         )
         .expect("restricted spawn");
+        drop(spawn_guard);
         // The child holds its own inherited copies; the parent's stdin write end and
         // the stdout/stderr write ends are no longer needed.
         unsafe {
