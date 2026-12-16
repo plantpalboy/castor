@@ -1,10 +1,9 @@
 # Contributing to Castor
 
-Thank you for your interest in contributing to **Castor** — the Universal 245K
-Agent-First Harness for Local LLMs. This guide gives you a frictionless path from
-clone to merged pull request.
+Thank you for your interest in contributing to **Castor**, the local-first MCP
+coding harness. This guide walks from clone to merged pull request.
 
-> > **Machine-readable contract:** the canonical LLM-facing contracts live in
+> **Machine-readable contract:** the canonical LLM-facing contracts live in
 > the registry rendered by `castor contracts` (`src/contracts/`). This file
 > is the human workflow.
 
@@ -14,9 +13,9 @@ clone to merged pull request.
 - **Rust >= 1.85** (Cargo, Rust 2024 edition).
 - **Git** (leave `core.autocrlf` at default; `.gitattributes` pins LF).
 - **Node.js >= 22** (optional, only for the `bin/castor.js` npm distribution shim).
-- **Optional, for the full live stack only:** a GPU with >= 24 GB VRAM, WSL2
-  (or native Linux), CUDA 12.4+, and an OpenAI-compatible serving engine (vLLM, Ollama,
-  LM Studio, SGLang, etc.; Qwen3.8-27B on `:18020` by default).
+- **Optional, for the full live stack only:** a GPU with sufficient VRAM,
+  Linux (or WSL2), and an OpenAI-compatible serving engine (vLLM, SGLang,
+  llama.cpp, Ollama, LM Studio, etc.).
   **You do NOT need a GPU to contribute** — the entire test gate runs offline.
 
 ### Clone & Build
@@ -96,7 +95,7 @@ Cloud peer (Claude / Gemini / Antigravity: planning & review)
 castor  (Rust MCP server + Castor harness)
         |  in-process tool calls (<0.1 ms) + zero-turn HTTP wait (:18021)
         v
-Local Serving Engine (WSL2 / Linux, :18020)  ->  Serving Provider (Qwen3.8-27B default)
+Local Serving Engine (any OpenAI-compatible backend)
 ```
 
 ### Module Layout

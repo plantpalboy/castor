@@ -1,6 +1,7 @@
 # Security Policy
 
-**Castor** — The Universal 245K Agent-First Harness for Local LLMs.
+**Castor** is a local-first MCP coding harness: a cloud peer plans, reviews, and
+architecture-decides while a sandboxed local coworker executes the work.
 
 This document describes how to report a security vulnerability in Castor
 responsibly, what we consider in-scope, and how we handle reports.
@@ -19,9 +20,6 @@ assess backporting.
 
 ## Workspace Containment
 
-<img src="assets/security_sandbox.svg"
-     alt="Castor workspace containment" width="100%">
-
 Castor enforces zero-trust containment at every tool boundary:
 
 | Stage | Mechanism | What it blocks |
@@ -29,12 +27,12 @@ Castor enforces zero-trust containment at every tool boundary:
 | **1. Path normalizer** | Canonical path resolution & device namespace neutralization | `../../etc/passwd`, `C:\`, `NUL`, `CON` |
 | **2. Realpath anchor** | Symlink traversal audit & workspace boundary guard (`refuse_out_of_tree`) | Symlink escapes, out-of-workspace writes, system directories |
 | **3. Command filter** | Lexical shell command scanner & signature blocks (`src/tools/shell/`) | `rm -rf /`, `format`, `dd`, fork bombs, `mkfs`, shell injection bypasses |
-| **4. AST syntax gate** | Structural syntax parser validation for `edit_file` and `ast_replace` before disk commit (`[feature: ast]`) | In-memory rollback on syntax error across Rust, TS, JS, Python, JSON |
+| **4. AST syntax gate** | Structural syntax parser validation for `write_file` and `edit_file` before disk commit (`[feature: ast]`) | In-memory rollback on syntax error across Rust, TS, JS, Python, JSON |
 
 ### Shell sandbox (native Windows + native POSIX)
 
 - **Process-tree kill**: Windows Job Objects on Windows; POSIX process-group/tree kill
-  on Linux/macOS. There is no WSL bridging.
+  on Linux/macOS.
 - **Bounded pipe drain**: normal-exit output is drained for at most 2 s so a
   pipe-holding grandchild can never stall the task.
 - **Detachment refusal**: `nohup`, `setsid`, and `disown` are refused when they appear
@@ -70,8 +68,8 @@ and the degradation is reported (refused outright under
 `sandbox_fail_closed: true`).
 
 File edits in `fs.rs` use atomic fsync writes via `NamedTempFile` to prevent torn states.
-Structural mutations via `ast_replace` validate syntax in-memory before writing to disk,
-atomically rolling back if parsing fails.
+Writes from `write_file` and `edit_file` pass the AST syntax gate, which rejects
+unparseable output before it lands on disk.
 
 The canonical specification of the containment pipeline is the local-audience
 contract registry (`src/contracts/local.rs`, rendered by `castor contracts`).
@@ -90,8 +88,7 @@ the flaw before a fix ships.
 2. Include, as far as you can safely provide:
    - A clear description of the vulnerability and its impact.
    - The affected component (e.g. zero-trust sandbox, shell hardening /
-     command validator, path canonicalization, MCP server, stream proxy,
-     evo lineage, WSL bridge).
+     command validator, path canonicalization, MCP server).
    - **Reproducible steps** or a minimal proof-of-concept.
    - The version / commit you tested against.
    - Any mitigation you discovered.
@@ -116,15 +113,14 @@ in-scope and treated as security issues:
   supposed to contain (path traversal, symlink/junction escape, UNC path
   tricks, `..` sequences, null-byte injection).
 - **Shell / command injection** — a user-controlled value breaking out of
-  the shell-quoting / ERE-escaping in the shell executor or the anchored
-  WSL process sweep (e.g. a session id that over-kills sibling processes).
+  the shell-quoting / ERE-escaping in the shell executor.
 - **Command-validator bypass** — a destructive or privileged command
   (e.g. `rm -rf /`, `powershell -Command …`, `cmd /c …`) that the
   hardening validator fails to block.
 - **Credential / secret exposure** — a code path that writes an API key,
   token, or private key to a log, a committed file, or a world-readable
   location.
-- **MCP server / stream-proxy attack surface** — unauthenticated or
+- **MCP server attack surface** — unauthenticated or
   mis-routed network endpoints, request-smuggling, or stdio-purity
   violations that let a client inject control traffic.
 - **Supply-chain** — a dependency that introduces a known malicious or

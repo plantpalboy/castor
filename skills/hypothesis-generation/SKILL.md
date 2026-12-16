@@ -35,8 +35,7 @@ is not a hypothesis — do not propose it.
    hypothesis first. Each trial changes exactly one variable; never
    bundle multiple unverified changes into a single trial — you cannot
    attribute the delta. If the hypothesis is falsified, move to the
-   next-ranked one; if confirmed, stop and apply the fix (with the
-   `evo-mutation-rollback` discipline if it touches fitness metrics).
+   next-ranked one; if confirmed, stop and apply the fix.
 
 ## Rules
 
