@@ -19,9 +19,13 @@
 //!
 //! SSRF posture: `fetch_docs` resolves the target host and refuses requests
 //! aimed at loopback, link-local, or private/metadata address ranges
-//! ([`BlockedHost`]). `web_search` is deliberately exempt: its SearXNG
-//! endpoint is operator-configured and commonly a local instance
-//! (`http://127.0.0.1:8888`), so the guard never applies there. Local mock
+//! ([`BlockedHost`]). `web_search` is deliberately exempt from that
+//! per-URL guard: its SearXNG endpoint is operator-configured and commonly a
+//! local instance (`http://127.0.0.1:8888`), and literal-IP endpoints are
+//! dialed without the resolver. Hostname-based SearXNG endpoints still pass
+//! through [`SsrfSafeResolver`] at connect time, and the availability probe
+//! ([`web_search_available`]) mirrors that policy so an advertised `web_search`
+//! can never be a guaranteed request-time rejection. Local mock
 //! servers in integration tests (built with the `castor-test-support`
 //! feature) use [`WebClient::allow_loopback_for_tests`]; in-crate unit tests
 //! use the `cfg(test)` variant of the same method.
@@ -179,11 +183,19 @@ const AVAILABILITY_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::fro
 
 /// Whether `web_search` can succeed on this host: `true` when a Brave API
 /// key is configured, otherwise `true` only when the configured SearXNG
-/// endpoint accepts a TCP connection within [`AVAILABILITY_PROBE_TIMEOUT`].
-/// Tool-schema assembly uses this to omit `web_search` on airgapped hosts
-/// where every call would fail with `SearxngUnreachableError` /
-/// `SearxngNotConfiguredError`, so the model never spends a turn on a
-/// guaranteed failure.
+/// endpoint is both TCP-reachable within [`AVAILABILITY_PROBE_TIMEOUT`] AND
+/// permitted by the same IP policy the request path enforces: hostname
+/// answers are vetted with [`is_blocked_ip`] exactly like [`SsrfSafeResolver`]
+/// does at connect time (production clients run with `allow_loopback =
+/// false`, so any blocked resolution — private bridge IPs included — makes
+/// the real request fail with `SearxngUnreachableError`). Probing reachability
+/// alone used to advertise `web_search` for SearXNG hosts like
+/// `host.docker.internal` whose Docker-bridge resolution (192.168.x.x) the
+/// resolver then refused on every actual call; the probe now mirrors the
+/// policy so an advertised tool can never be a guaranteed failure.
+/// Literal-IP endpoints (the common `http://127.0.0.1:8888` config) bypass
+/// [`SsrfSafeResolver`] on the request path — reqwest dials them directly —
+/// so the probe applies no SSRF filter to them either.
 pub(crate) fn web_search_available(searxng_url: Option<&str>, brave_api_key: Option<&str>) -> bool {
     if brave_api_key.is_some_and(|key| !key.trim().is_empty()) {
         return true;
@@ -191,6 +203,18 @@ pub(crate) fn web_search_available(searxng_url: Option<&str>, brave_api_key: Opt
     let Some(base) = searxng_url.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
+    probe_searxng(base, |host, port| {
+        std::net::ToSocketAddrs::to_socket_addrs(&(host, port)).map(Iterator::collect)
+    })
+}
+
+/// The probe behind [`web_search_available`], with the hostname → address
+/// step injectable so unit tests can simulate a Docker-bridge hostname
+/// resolving into a private range without depending on host DNS.
+fn probe_searxng<F>(base: &str, resolve: F) -> bool
+where
+    F: FnOnce(&str, u16) -> std::io::Result<Vec<SocketAddr>>,
+{
     let Ok(parsed) = reqwest::Url::parse(base) else {
         return false;
     };
@@ -198,16 +222,25 @@ pub(crate) fn web_search_available(searxng_url: Option<&str>, brave_api_key: Opt
         return false;
     };
     let port = parsed.port_or_known_default().unwrap_or(80);
-    let connect = |addr: std::net::SocketAddr| {
+    let connect = |addr: SocketAddr| {
         std::net::TcpStream::connect_timeout(&addr, AVAILABILITY_PROBE_TIMEOUT).is_ok()
     };
+    // Literal IP: the request path dials it without consulting
+    // `SsrfSafeResolver`, so the probe must not invent a filter here.
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return connect((ip, port).into());
     }
-    // Hostname: probe the first resolved address. The DNS lookup itself is
-    // not covered by the connect budget; typical operator configs are IP
-    // literals or `localhost`.
-    std::net::ToSocketAddrs::to_socket_addrs(&(host, port)).is_ok_and(|mut addrs| addrs.any(connect))
+    // Hostname: the request path resolves through `SsrfSafeResolver`, which
+    // fails the ENTIRE lookup — and therefore the request — when ANY
+    // resolved address is blocked. Mirror that: one blocked answer means
+    // every real call would fail, so report unavailable instead of probing.
+    let Ok(addrs) = resolve(host, port) else {
+        return false;
+    };
+    if addrs.iter().any(|addr| is_blocked_ip(addr.ip())) {
+        return false;
+    }
+    addrs.into_iter().any(connect)
 }
 
 /// Typed, actionable web errors.
@@ -1948,6 +1981,47 @@ pub(crate) mod tests {
         ));
         // No SearXNG URL and no key: nothing can answer the search.
         assert!(!super::web_search_available(None, None));
+    }
+
+    /// Regression for the probe/request-path mismatch: a hostname whose
+    /// resolution lands on a private (non-loopback) bridge IP — the
+    /// `host.docker.internal` → 192.168.x.x case — is refused by
+    /// `SsrfSafeResolver` on every real request, so `web_search_available`
+    /// must NOT report it as available. Mixed answers behave like the
+    /// resolver: one blocked address fails the whole lookup.
+    #[test]
+    fn web_search_available_rejects_private_non_loopback_resolution() {
+        // Fake resolver stands in for Docker's `host.docker.internal`.
+        assert!(!super::probe_searxng(
+            "http://host.docker.internal:8888",
+            |_, _| {
+                Ok(vec![SocketAddr::from((
+                    std::net::Ipv4Addr::new(192, 168, 65, 2),
+                    8888,
+                ))])
+            },
+        ));
+        // Mixed public + private: the resolver errors on the private answer,
+        // so the request would fail — never probe, never advertise.
+        assert!(!super::probe_searxng(
+            "http://dualstack.search.example:8888",
+            |_, _| {
+                Ok(vec![
+                    SocketAddr::from((std::net::Ipv4Addr::new(93, 184, 216, 34), 8888)),
+                    SocketAddr::from((std::net::Ipv4Addr::new(192, 168, 65, 2), 8888)),
+                ])
+            },
+        ));
+        // End-to-end through the real resolver: `localhost` resolves to a
+        // loopback address, which the production `SsrfSafeResolver`
+        // (`allow_loopback = false`) refuses — even with a listener up, the
+        // probe must report unavailable.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        assert!(!super::web_search_available(
+            Some(&format!("http://localhost:{port}")),
+            None
+        ));
     }
 
     fn json_body(s: &str) -> axum::response::Response {
