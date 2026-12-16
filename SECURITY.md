@@ -43,11 +43,34 @@ Castor enforces zero-trust containment at every tool boundary:
 
 Every sandboxed child additionally runs under an OS-level confinement, configured
 through `sandbox_level` (`strict` / `standard` [default] / `permissive`) and the
-granular `sandbox_*` knobs documented in the README. All levels scrub the child
+granular `sandbox_*` knobs tabled below. All levels scrub the child
 environment (credentials removed unless listed in `sandbox_env_passthrough`), use
 capability-rooted (`cap-std`) file access where the platform allows, and — for
 codemode — install a CPython `sys.addaudithook` audit filter before any user code
 runs.
+
+### Sandbox knobs
+
+Each knob is set in `~/.castor/config.json` or through the matching
+`CASTOR_SANDBOX_*` environment variable.
+
+| Knob | Env var | Meaning |
+|---|---|---|
+| `sandbox_level` | `CASTOR_SANDBOX_LEVEL` | `strict`, `standard` (default), or `permissive` |
+| `sandbox_allow_network` | `CASTOR_SANDBOX_ALLOW_NETWORK` | Explicit child network override; `null` follows the level (`strict` denies, `standard`/`permissive` allow) |
+| `sandbox_allow_ssh` | `CASTOR_SANDBOX_ALLOW_SSH` | Explicit SSH-credential override; `null` follows the level (`permissive` only) |
+| `sandbox_extra_read_paths` | `CASTOR_SANDBOX_EXTRA_READ_PATHS` | Comma-separated extra read-only roots beyond the workspace |
+| `sandbox_extra_write_paths` | `CASTOR_SANDBOX_EXTRA_WRITE_PATHS` | Comma-separated extra writable roots beyond the workspace |
+| `sandbox_env_passthrough` | `CASTOR_SANDBOX_ENV_PASSTHROUGH` | Comma-separated env vars kept for children despite scrubbing |
+| `sandbox_fail_closed` | `CASTOR_SANDBOX_FAIL_CLOSED` | Refuse the spawn when confinement cannot be enforced, instead of degrading |
+
+An SSH workflow (children can read `~/.ssh`), for example:
+
+```json
+{ "sandbox_allow_ssh": true }
+```
+
+or, to relax every level default at once: `{ "sandbox_level": "permissive" }`.
 
 | OS | Mechanism | What it enforces |
 |---|---|---|
