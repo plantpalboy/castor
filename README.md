@@ -1,13 +1,12 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
-    <img src="assets/logo-light.svg" alt="Castor" width="72">
-  </picture>
+  <a href="https://usecastor.dev">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/usecastor/castor/main/assets/banner-dark.png">
+      <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/usecastor/castor/main/assets/banner-light.png">
+      <img src="https://raw.githubusercontent.com/usecastor/castor/main/assets/banner-light.png" alt="Castor — Private AI without the cloud tax" width="100%">
+    </picture>
+  </a>
 </p>
-
-# Castor
-
-**Local execution for cloud coding agents.** Cloud models plan and review; Castor runs repo work locally through a sandboxed coworker on any OpenAI-compatible engine.
 
 <p align="center">
   <a href="https://github.com/usecastor/castor"><img src="https://img.shields.io/github/stars/usecastor/castor" alt="GitHub stars"></a>
@@ -17,9 +16,7 @@
   <a href="https://usecastor.dev"><img src="https://img.shields.io/badge/docs-usecastor.dev-success" alt="Docs"></a>
 </p>
 
-<p align="center">
-  <img src="assets/hero.png" alt="Castor separates the cloud planner from the local executor" width="900">
-</p>
+**Local execution for cloud coding agents.** Cloud models plan and review; Castor runs repo work locally through a sandboxed coworker on any OpenAI-compatible engine.
 
 ## Benchmark: SWE-rebench 2026_03
 
@@ -117,11 +114,11 @@ Writes from `write_file` and `edit_file` pass an AST syntax gate before they rea
 
 ## Security & Configuration
 
-Config precedence is env > `~/.castor/config.json` > defaults; the file is strict and fails fast on unknown keys. Sandboxed children run under `sandbox_level` (`strict` / `standard` / `permissive`) plus seven granular overrides, documented with the full knob table in [SECURITY.md](SECURITY.md). Per-OS confinement uses Landlock + seccomp on Linux, restricted tokens + Job Objects on Windows, and Seatbelt on macOS.
+Config precedence is env > `~/.castor/config.json` > defaults; the file is strict and fails fast on unknown keys. Sandboxed children run under `sandbox_level` (`strict` / `standard` / `permissive`) plus seven granular overrides, documented with the full knob table in [SECURITY.md](https://github.com/usecastor/castor/blob/main/SECURITY.md). Per-OS confinement uses Landlock + seccomp on Linux, restricted tokens + Job Objects on Windows, and Seatbelt on macOS.
 
 ## Documentation
 
 - [usecastor.dev](https://usecastor.dev) and the benchmark write-up at [usecastor.dev/proof](https://usecastor.dev/proof/)
-- [SECURITY.md](SECURITY.md): containment model, sandbox knobs, vulnerability reporting
-- [CONTRIBUTING.md](CONTRIBUTING.md): development workflow and PR requirements
-- [LICENSE](LICENSE): AGPL-3.0; commercial licensing in [LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md)
+- [SECURITY.md](https://github.com/usecastor/castor/blob/main/SECURITY.md): containment model, sandbox knobs, vulnerability reporting
+- [CONTRIBUTING.md](https://github.com/usecastor/castor/blob/main/CONTRIBUTING.md): development workflow and PR requirements
+- [LICENSE](https://github.com/usecastor/castor/blob/main/LICENSE): AGPL-3.0; commercial licensing in [LICENSE-COMMERCIAL.md](https://github.com/usecastor/castor/blob/main/LICENSE-COMMERCIAL.md)
