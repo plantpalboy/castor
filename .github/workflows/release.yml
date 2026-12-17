@@ -141,6 +141,7 @@ jobs:
           cp LICENSE LICENSE-COMMERCIAL.md NOTICE THIRD-PARTY-LICENSES.txt dist/stage/
           tar -czf "dist/${ARCHIVE}" -C dist/stage castor LICENSE LICENSE-COMMERCIAL.md NOTICE THIRD-PARTY-LICENSES.txt
           (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          rm -rf dist/stage
 
       - name: Package Windows archive
         if: matrix.target == 'win32-x64'
@@ -155,12 +156,16 @@ jobs:
           $hash = (Get-FileHash -Path "dist/$archive" -Algorithm SHA256).Hash.ToLowerInvariant()
           $shaPath = Join-Path (Resolve-Path "dist").Path "$archive.sha256"
           [System.IO.File]::WriteAllText($shaPath, "$hash  $archive`n")
+          Remove-Item dist/stage -Recurse -Force
 
       - name: Upload release archive
         uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.target }}
-          path: dist/*
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.sha256
           if-no-files-found: error
 
   publish:
