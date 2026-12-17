@@ -12,7 +12,7 @@
 //! `SearxngNotConfiguredError` is returned.
 //!
 //! `fetch_docs` performs a GET, gates on the `Content-Type` header (plus a
-//! binary sniff for unknown types), converts HTML to Markdown via `html2md`,
+//! binary sniff for unknown types), converts HTML to Markdown via `mdream`,
 //! passes JSON / plain text through, fails fast on binary content, caps the
 //! output at 12KB (with a truncation notice and — when the document has
 //! headings — a bounded section outline), and returns verbatim HTTP errors.
@@ -1199,7 +1199,18 @@ impl WebClient {
         let (out_type, markdown, truncated) = match category {
             Category::Html => {
                 let text = String::from_utf8_lossy(&bytes).into_owned();
-                let md = html2md::parse_html(&text);
+                // Resolve relative links/images against the fetched document's
+                // origin (`fetch_docs` has already rejected non-http(s) schemes).
+                let origin = reqwest::Url::parse(&final_url)
+                    .ok()
+                    .map(|u| u.origin().ascii_serialization());
+                let md = mdream::html_to_markdown(
+                    &text,
+                    mdream::HtmlToMarkdownOptions {
+                        origin,
+                        ..Default::default()
+                    },
+                );
                 let (markdown, truncated) = paginate_document(&md, page_range)?;
                 ("text/html".to_string(), markdown, truncated)
             }
@@ -1543,8 +1554,8 @@ async fn read_body_capped(resp: &mut reqwest::Response, url: &str) -> Result<Vec
 /// Detects two kinds of headings:
 /// - **ATX**: `#` .. `######` at line start (with optional leading spaces).
 /// - **setext**: a text line followed by an underline of `=` (H1) or `-`
-///   (H2) — the form `html2md` emits for HTML `<h1>`/`<h2>`, so fetched
-///   pages get a real outline instead of a spurious "no headings" notice.
+///   (H2) — kept for arbitrary Markdown input (the fetched-HTML path emits
+///   ATX headings via `mdream`).
 ///
 /// Returns `None` when the document has **no** headings: callers must not
 /// append any outline boilerplate in that case (a "no structural headings"
@@ -2778,7 +2789,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn html_to_markdown_via_html2md() {
+    async fn html_to_markdown_via_mdream() {
         let base = start(router()).await;
         let c = WebClient::new().allow_loopback_for_tests();
         let r = c
@@ -2787,12 +2798,12 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(r.status, 200);
         assert_eq!(r.content_type, "text/html");
-        // html2md renders <h1> as a setext heading (text + "====" underline).
+        // mdream renders <h1> as an ATX heading (`# Hello`).
         assert!(r.markdown.contains("Hello"), "got: {}", r.markdown);
         assert!(r.markdown.contains("World"), "got: {}", r.markdown);
         assert!(
-            r.markdown.contains("===="),
-            "expected setext underline, got: {}",
+            r.markdown.contains("# Hello"),
+            "expected ATX heading, got: {}",
             r.markdown
         );
     }
@@ -3546,7 +3557,7 @@ pub(crate) mod tests {
         assert!(outline.contains("    * [Bearer Token](#bearer-token)"));
         assert!(outline.contains("  * [Endpoints](#endpoints)"));
         assert!(outline.contains("[Hint: To inspect specific sections without spilling"));
-        // setext headings (the form html2md emits for HTML <h1>/<h2>).
+        // setext headings stay supported for arbitrary Markdown input.
         let doc2 = "API Documentation\n==========\n\nbody one\n\nSection 2: Component Analysis\n----------\n\nbody two\n\nnot a heading -\n\nem-dash line –\n";
         let outline2 = generate_markdown_outline(doc2).expect("setext headings must be detected");
         assert!(outline2.contains("* [API Documentation](#api-documentation)"));

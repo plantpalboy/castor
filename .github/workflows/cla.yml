@@ -1,0 +1,139 @@
+# ============================================================================
+# Castor — CLA signature gate (zero-checkout, hardened)
+# ============================================================================
+# SECURITY MODEL: This workflow NEVER checks out PR code. Untrusted `pull_request_target`
+# code must never run with write token or access to secrets beyond the GitHub API.
+# It uses only actions/github-script against context.payload + REST (listComments).
+# Do NOT add actions/checkout to this file.
+# ============================================================================
+
+name: CLA
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+  issue_comment:
+    types: [created]
+
+permissions:
+  pull-requests: write
+  issues: read
+
+concurrency:
+  group: cla-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  cla:
+    name: Check CLA signature
+    runs-on: ubuntu-latest
+    if: >-
+      (github.event_name == 'pull_request_target') ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request != null)
+    steps:
+      - name: Verify CLA signature
+        uses: actions/github-script@v7
+        env:
+          SIGNATURE_PHRASE: I have read the CLA Document and I hereby sign the CLA
+        with:
+          script: |
+            const SIGNATURE_PHRASE = process.env.SIGNATURE_PHRASE.trim().toLowerCase();
+
+            // Resolve the PR context.
+            let pr;
+            if (context.eventName === 'pull_request_target') {
+              pr = context.payload.pull_request;
+            } else {
+              // issue_comment on a PR — fetch the PR so we have author + comments.
+              const { data } = await github.rest.pulls.get({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: context.payload.issue.number,
+              });
+              pr = data;
+            }
+
+            const author = (pr.user && pr.user.login) || '';
+            if (!author) {
+              core.setFailed('Could not determine PR author.');
+              return;
+            }
+
+            // Auto-pass for the maintainer and bots.
+            const isMaintainer = author.toLowerCase() === 'apatheticmioz';
+            const isBot = author.endsWith('[bot]');
+            if (isMaintainer || isBot) {
+              core.info(`Author "${author}" is exempt (maintainer/bot). CLA satisfied.`);
+              return;
+            }
+
+            // Collect all comments on the PR authored by the PR author.
+            let signed = false;
+            const perPage = 100;
+            for (let page = 1; ; page++) {
+              const { data: comments } = await github.rest.issues.listComments({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: pr.number,
+                per_page: perPage,
+                page,
+              });
+              if (comments.length === 0) break;
+              for (const comment of comments) {
+                if (
+                  comment.user &&
+                  comment.user.login &&
+                  comment.user.login.toLowerCase() === author.toLowerCase() &&
+                  typeof comment.body === 'string' &&
+                  comment.body.toLowerCase().includes(SIGNATURE_PHRASE)
+                ) {
+                  signed = true;
+                  break;
+                }
+              }
+              if (signed || comments.length < perPage) break;
+            }
+
+            if (signed) {
+              core.info(`CLA signature found from @${author}. Proceeding.`);
+              return;
+            }
+
+            // Not signed — post exactly one reminder comment (idempotent).
+            const { data: allComments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: pr.number,
+              per_page: 100,
+            });
+            const marker = '<!-- castor-cla-reminder -->';
+            const alreadyPosted = allComments.some(
+              (c) => typeof c.body === 'string' && c.body.includes(marker)
+            );
+
+            if (!alreadyPosted) {
+              const body = [
+                '<!-- castor-cla-reminder -->',
+                `Thanks for your contribution, @${author}! 👋`,
+                '',
+                'Before this PR can be merged, please agree to our Contributor License Agreement:',
+                'https://github.com/usecastor/.github/blob/main/CLA.md',
+                '',
+                'To sign, reply to this comment with the exact phrase:',
+                '',
+                '> I have read the CLA Document and I hereby sign the CLA',
+                '',
+                'The check re-runs automatically once you post it. No email, no PDF — it takes 10 seconds.',
+              ].join('\n');
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: pr.number,
+                body,
+              });
+              core.info(`Posted CLA reminder comment on PR #${pr.number}.`);
+            } else {
+              core.info('CLA reminder already posted; not duplicating.');
+            }
+
+            core.setFailed('CLA signature required before merge.');

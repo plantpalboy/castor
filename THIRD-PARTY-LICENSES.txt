@@ -1,0 +1,1851 @@
+THIRD-PARTY LICENSES
+====================
+
+Castor bundles or links against the third-party crates enumerated below.
+Full license texts for the standard permissive licenses referenced here are
+available from their respective projects or at https://spdx.org/licenses/:
+
+  - MIT:                       https://opensource.org/licenses/MIT
+  - Apache-2.0:                https://apache.org/licenses/LICENSE-2.0
+  - BSD-3-Clause:              https://opensource.org/licenses/BSD-3-Clause
+  - ISC:                       https://opensource.org/licenses/ISC
+  - Zlib:                      https://opensource.org/licenses/Zlib
+  - Unicode-3.0:               https://opensource.org/licenses/Unicode-3.0
+  - CDLA-Permissive-2.0:       https://opendatacommons.org/licenses/cddl/1-0/
+  - CC0-1.0:                   https://creativecommons.org/publicdomain/zero/1.0/
+  - Unlicense:                 https://unlicense.org/
+
+Where a crate declares multiple licenses ("A OR B"), the SPDX expression is
+reproduced verbatim. Where a crate declares no machine-readable license, it
+is marked "N/A (see crate repository)".
+
+
+adler2 2.0.1
+  License:  0BSD OR MIT OR Apache-2.0
+  Authors:  Jonas Schievink <jonasschievink@gmail.com>, oyvindln <oyvindln@users.noreply.github.com>
+  Source:   https://github.com/oyvindln/adler2
+
+aes 0.8.4
+  License:  MIT OR Apache-2.0
+  Authors:  RustCrypto Developers
+  Source:   https://github.com/RustCrypto/block-ciphers
+
+aho-corasick 1.1.5
+  License:  Unlicense OR MIT
+  Authors:  Andrew Gallant <jamslam@gmail.com>
+  Source:   https://github.com/BurntSushi/aho-corasick
+
+ambient-authority 0.0.2
+  License:  Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+  Authors:  Dan Gohman <dev@sunfishcode.online>
+  Source:   https://github.com/sunfishcode/ambient-authority
+
+android_system_properties 0.1.6
+  License:  MIT OR Apache-2.0
+  Authors:  Nicolas Silva <nical@fastmail.com>
+  Source:   https://github.com/nical/android_system_properties
+
+anstream 1.0.0
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/rust-cli/anstyle.git
+
+anstyle 1.0.14
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/rust-cli/anstyle.git
+
+anstyle-parse 1.0.0
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/rust-cli/anstyle.git
+
+anstyle-query 1.1.5
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/rust-cli/anstyle.git
+
+anstyle-wincon 3.0.11
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/rust-cli/anstyle.git
+
+ast-grep-core 0.45.3
+  License:  MIT
+  Authors:  Herrington Darkholme <2883231+HerringtonDarkholme@users.noreply.github.com>
+  Source:   https://github.com/ast-grep/ast-grep
+
+ast-grep-language 0.45.3
+  License:  MIT
+  Authors:  Herrington Darkholme <2883231+HerringtonDarkholme@users.noreply.github.com>
+  Source:   https://github.com/ast-grep/ast-grep
+
+async-trait 0.1.92
+  License:  MIT OR Apache-2.0
+  Authors:  David Tolnay <dtolnay@gmail.com>
+  Source:   https://github.com/dtolnay/async-trait
+
+atomic-waker 1.1.2
+  License:  Apache-2.0 OR MIT
+  Authors:  Stjepan Glavina <stjepang@gmail.com>, Contributors to futures-rs
+  Source:   https://github.com/smol-rs/atomic-waker
+
+autocfg 1.5.1
+  License:  Apache-2.0 OR MIT
+  Authors:  Josh Stone <cuviper@gmail.com>
+  Source:   https://github.com/cuviper/autocfg
+
+aws-lc-rs 1.18.1
+  License:  ISC AND (Apache-2.0 OR ISC)
+  Authors:  AWS-LibCrypto
+  Source:   https://github.com/aws/aws-lc-rs
+
+aws-lc-sys 0.45.0
+  License:  ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)
+  Authors:  AWS-LC
+  Source:   https://github.com/aws/aws-lc-rs
+
+axum 0.8.9
+  License:  MIT
+  Authors:  N/A
+  Source:   https://github.com/tokio-rs/axum
+
+axum-core 0.5.6
+  License:  MIT
+  Authors:  N/A
+  Source:   https://github.com/tokio-rs/axum
+
+base64 0.23.1
+  License:  MIT OR Apache-2.0
+  Authors:  Marshall Pierce <marshall@mpierce.org>
+  Source:   https://github.com/marshallpierce/rust-base64
+
+bit-set 0.11.1
+  License:  Apache-2.0 OR MIT
+  Authors:  Alexis Beingessner <a.beingessner@gmail.com>
+  Source:   https://github.com/contain-rs/bit-vec
+
+bit-vec 0.10.1
+  License:  Apache-2.0 OR MIT
+  Authors:  Alexis Beingessner <a.beingessner@gmail.com>
+  Source:   https://github.com/contain-rs/bit-vec
+
+bitflags 2.13.2
+  License:  MIT OR Apache-2.0
+  Authors:  The Rust Project Developers
+  Source:   https://github.com/bitflags/bitflags
+
+block-buffer 0.10.4
+  License:  MIT OR Apache-2.0
+  Authors:  RustCrypto Developers
+  Source:   https://github.com/RustCrypto/utils
+
+block-buffer 0.12.1
+  License:  MIT OR Apache-2.0
+  Authors:  RustCrypto Developers
+  Source:   https://github.com/RustCrypto/utils
+
+block-padding 0.3.3
+  License:  MIT OR Apache-2.0
+  Authors:  RustCrypto Developers
+  Source:   https://github.com/RustCrypto/utils
+
+borsh 1.8.1
+  License:  MIT OR Apache-2.0
+  Authors:  Near Inc <hello@near.org>
+  Source:   https://github.com/near/borsh-rs
+
+borsh-derive 1.8.1
+  License:  Apache-2.0
+  Authors:  Near Inc <hello@nearprotocol.com>
+  Source:   https://github.com/near/borsh-rs
+
+bstr 1.13.1
+  License:  MIT OR Apache-2.0
+  Authors:  Andrew Gallant <jamslam@gmail.com>
+  Source:   https://github.com/BurntSushi/bstr
+
+bumpalo 3.20.3
+  License:  MIT OR Apache-2.0
+  Authors:  Nick Fitzgerald <fitzgen@gmail.com>
+  Source:   https://github.com/fitzgen/bumpalo
+
+byteorder 1.5.0
+  License:  Unlicense OR MIT
+  Authors:  Andrew Gallant <jamslam@gmail.com>
+  Source:   https://github.com/BurntSushi/byteorder
+
+bytes 1.12.1
+  License:  MIT
+  Authors:  Carl Lerche <me@carllerche.com>, Sean McArthur <sean@seanmonstar.com>
+  Source:   https://github.com/tokio-rs/bytes
+
+cap-primitives 4.0.3
+  License:  Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+  Authors:  Dan Gohman <dev@sunfishcode.online>, Jakub Konka <kubkon@jakubkonka.com>
+  Source:   https://github.com/bytecodealliance/cap-std
+
+cap-std 4.0.3
+  License:  Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+  Authors:  Dan Gohman <dev@sunfishcode.online>, Jakub Konka <kubkon@jakubkonka.com>
+  Source:   https://github.com/bytecodealliance/cap-std
+
+cbc 0.1.2
+  License:  MIT OR Apache-2.0
+  Authors:  RustCrypto Developers
+  Source:   https://github.com/RustCrypto/block-modes
+
+cc 1.5.1
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/rust-lang/cc-rs
+
+cfb 0.7.3
+  License:  MIT
+  Authors:  Matthew D. Steele <mdsteele@alum.mit.edu>
+  Source:   https://github.com/mdsteele/rust-cfb
+
+cfg-if 1.0.5
+  License:  MIT OR Apache-2.0
+  Authors:  Alex Crichton <alex@alexcrichton.com>
+  Source:   https://github.com/rust-lang/cfg-if
+
+cfg_aliases 0.2.2
+  License:  MIT
+  Authors:  Zicklag <zicklag@katharostech.com>
+  Source:   https://github.com/katharostech/cfg_aliases
+
+chacha20 0.10.2
+  License:  MIT OR Apache-2.0
+  Authors:  RustCrypto Developers
+  Source:   https://github.com/RustCrypto/stream-ciphers
+
+chrono 0.4.45
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/chronotope/chrono
+
+cipher 0.4.4
+  License:  MIT OR Apache-2.0
+  Authors:  RustCrypto Developers
+  Source:   https://github.com/RustCrypto/traits
+
+clap 4.6.7
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/clap-rs/clap
+
+clap_builder 4.6.7
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/clap-rs/clap
+
+clap_derive 4.6.7
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/clap-rs/clap
+
+clap_lex 1.1.1
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/clap-rs/clap
+
+cmake 0.1.58
+  License:  MIT OR Apache-2.0
+  Authors:  Alex Crichton <alex@alexcrichton.com>
+  Source:   https://github.com/rust-lang/cmake-rs
+
+colorchoice 1.0.5
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/rust-cli/anstyle.git
+
+combine 4.6.8
+  License:  MIT
+  Authors:  Markus Westerlind <marwes91@gmail.com>
+  Source:   https://github.com/Marwes/combine
+
+const-oid 0.10.3
+  License:  Apache-2.0 OR MIT
+  Authors:  RustCrypto Developers
+  Source:   https://github.com/RustCrypto/formats
+
+content_inspector 0.2.4
+  License:  MIT/Apache-2.0
+  Authors:  David Peter <mail@david-peter.de>
+  Source:   https://github.com/sharkdp/content_inspector
+
+core-foundation 0.10.1
+  License:  MIT OR Apache-2.0
+  Authors:  The Servo Project Developers
+  Source:   https://github.com/servo/core-foundation-rs
+
+core-foundation-sys 0.8.7
+  License:  MIT OR Apache-2.0
+  Authors:  The Servo Project Developers
+  Source:   https://github.com/servo/core-foundation-rs
+
+core_detect 1.0.0
+  License:  MIT/Apache-2.0
+  Authors:  Thom Chiovoloni <chiovolonit@gmail.com>
+  Source:   https://github.com/thomcc/core_detect
+
+cpufeatures 0.2.17
+  License:  MIT OR Apache-2.0
+  Authors:  RustCrypto Developers
+  Source:   https://github.com/RustCrypto/utils
+
+cpufeatures 0.3.1
+  License:  MIT OR Apache-2.0
+  Authors:  RustCrypto Developers
+  Source:   https://github.com/RustCrypto/utils
+
+crc32fast 1.5.2
+  License:  MIT OR Apache-2.0
+  Authors:  Sam Rijs <srijs@airpost.net>, Alex Crichton <alex@alexcrichton.com>
+  Source:   https://github.com/srijs/rust-crc32fast
+
+crossbeam-deque 0.8.8
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/crossbeam-rs/crossbeam
+
+crossbeam-epoch 0.9.21
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/crossbeam-rs/crossbeam
+
+crossbeam-utils 0.8.23
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/crossbeam-rs/crossbeam
+
+crypto-common 0.1.7
+  License:  MIT OR Apache-2.0
+  Authors:  RustCrypto Developers
+  Source:   https://github.com/RustCrypto/traits
+
+crypto-common 0.2.2
+  License:  MIT OR Apache-2.0
+  Authors:  RustCrypto Developers
+  Source:   https://github.com/RustCrypto/traits
+
+darling 0.24.1
+  License:  MIT
+  Authors:  Ted Driggs <ted.driggs@outlook.com>
+  Source:   https://github.com/TedDriggs/darling
+
+darling_core 0.24.1
+  License:  MIT
+  Authors:  Ted Driggs <ted.driggs@outlook.com>
+  Source:   https://github.com/TedDriggs/darling
+
+darling_macro 0.24.1
+  License:  MIT
+  Authors:  Ted Driggs <ted.driggs@outlook.com>
+  Source:   https://github.com/TedDriggs/darling
+
+digest 0.10.7
+  License:  MIT OR Apache-2.0
+  Authors:  RustCrypto Developers
+  Source:   https://github.com/RustCrypto/traits
+
+digest 0.11.3
+  License:  MIT OR Apache-2.0
+  Authors:  RustCrypto Developers
+  Source:   https://github.com/RustCrypto/traits
+
+displaydoc 0.2.7
+  License:  MIT OR Apache-2.0
+  Authors:  Jane Lusby <jlusby@yaah.dev>
+  Source:   https://github.com/yaahc/displaydoc
+
+dunce 1.0.5
+  License:  CC0-1.0 OR MIT-0 OR Apache-2.0
+  Authors:  Kornel <kornel@geekhood.net>
+  Source:   https://gitlab.com/kornelski/dunce
+
+dyn-clone 1.0.20
+  License:  MIT OR Apache-2.0
+  Authors:  David Tolnay <dtolnay@gmail.com>
+  Source:   https://github.com/dtolnay/dyn-clone
+
+ecb 0.1.2
+  License:  MIT
+  Authors:  RustCrypto Developers, magic-akari
+  Source:   https://github.com/magic-akari/ecb
+
+encoding_rs 0.8.42
+  License:  (Apache-2.0 OR MIT) AND BSD-3-Clause
+  Authors:  Henri Sivonen <hsivonen@hsivonen.fi>
+  Source:   https://github.com/hsivonen/encoding_rs
+
+encoding_rs_io 0.1.8
+  License:  MIT OR Apache-2.0
+  Authors:  Andrew Gallant <jamslam@gmail.com>
+  Source:   https://github.com/BurntSushi/encoding_rs_io
+
+enumflags2 0.7.12
+  License:  MIT OR Apache-2.0
+  Authors:  maik klein <maikklein@googlemail.com>, Maja Kądziołka <maya@compilercrim.es>
+  Source:   https://github.com/meithecatte/enumflags2
+
+enumflags2_derive 0.7.12
+  License:  MIT OR Apache-2.0
+  Authors:  maik klein <maikklein@googlemail.com>, Maja Kądziołka <maya@compilercrim.es>
+  Source:   https://github.com/meithecatte/enumflags2
+
+equivalent 1.0.2
+  License:  Apache-2.0 OR MIT
+  Authors:  N/A
+  Source:   https://github.com/indexmap-rs/equivalent
+
+errno 0.3.14
+  License:  MIT OR Apache-2.0
+  Authors:  Chris Wong <lambda.fairy@gmail.com>, Dan Gohman <dev@sunfishcode.online>
+  Source:   https://github.com/lambda-fairy/rust-errno
+
+fastrand 2.5.0
+  License:  Apache-2.0 OR MIT
+  Authors:  Stjepan Glavina <stjepang@gmail.com>
+  Source:   https://github.com/smol-rs/fastrand
+
+find-msvc-tools 0.1.14
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/rust-lang/cc-rs
+
+flate2 1.1.10
+  License:  MIT OR Apache-2.0
+  Authors:  Alex Crichton <alex@alexcrichton.com>, Josh Triplett <josh@joshtriplett.org>
+  Source:   https://github.com/rust-lang/flate2-rs
+
+fnv 1.0.7
+  License:  Apache-2.0 / MIT
+  Authors:  Alex Crichton <alex@alexcrichton.com>
+  Source:   https://github.com/servo/rust-fnv
+
+form_urlencoded 1.2.2
+  License:  MIT OR Apache-2.0
+  Authors:  The rust-url developers
+  Source:   https://github.com/servo/rust-url
+
+fs-set-times 0.20.4
+  License:  Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+  Authors:  Dan Gohman <dev@sunfishcode.online>
+  Source:   https://github.com/bytecodealliance/fs-set-times
+
+fs_extra 1.3.0
+  License:  MIT
+  Authors:  Denis Kurilenko <webdesus@gmail.com>
+  Source:   https://github.com/webdesus/fs_extra
+
+futures 0.3.34
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/rust-lang/futures-rs
+
+futures-channel 0.3.34
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/rust-lang/futures-rs
+
+futures-core 0.3.34
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/rust-lang/futures-rs
+
+futures-executor 0.3.34
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/rust-lang/futures-rs
+
+futures-io 0.3.34
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/rust-lang/futures-rs
+
+futures-macro 0.3.34
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/rust-lang/futures-rs
+
+futures-sink 0.3.34
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/rust-lang/futures-rs
+
+futures-task 0.3.34
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/rust-lang/futures-rs
+
+futures-util 0.3.34
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/rust-lang/futures-rs
+
+generic-array 0.14.7
+  License:  MIT
+  Authors:  Bartłomiej Kamiński <fizyk20@gmail.com>, Aaron Trent <novacrazy@gmail.com>
+  Source:   https://github.com/fizyk20/generic-array.git
+
+getrandom 0.2.17
+  License:  MIT OR Apache-2.0
+  Authors:  The Rand Project Developers
+  Source:   https://github.com/rust-random/getrandom
+
+getrandom 0.4.3
+  License:  MIT OR Apache-2.0
+  Authors:  The Rand Project Developers
+  Source:   https://github.com/rust-random/getrandom
+
+globset 0.4.20
+  License:  Unlicense OR MIT
+  Authors:  Andrew Gallant <jamslam@gmail.com>
+  Source:   https://github.com/BurntSushi/ripgrep/tree/master/crates/globset
+
+grep-matcher 0.1.10
+  License:  Unlicense OR MIT
+  Authors:  Andrew Gallant <jamslam@gmail.com>
+  Source:   https://github.com/BurntSushi/ripgrep/tree/master/crates/matcher
+
+grep-regex 0.1.15
+  License:  Unlicense OR MIT
+  Authors:  Andrew Gallant <jamslam@gmail.com>
+  Source:   https://github.com/BurntSushi/ripgrep/tree/master/crates/regex
+
+grep-searcher 0.1.18
+  License:  Unlicense OR MIT
+  Authors:  Andrew Gallant <jamslam@gmail.com>
+  Source:   https://github.com/BurntSushi/ripgrep/tree/master/crates/searcher
+
+hashbrown 0.17.1
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/rust-lang/hashbrown
+
+heck 0.5.0
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/withoutboats/heck
+
+http 1.5.0
+  License:  MIT OR Apache-2.0
+  Authors:  Alex Crichton <alex@alexcrichton.com>, Carl Lerche <me@carllerche.com>, Sean McArthur <sean@seanmonstar.com>
+  Source:   https://github.com/hyperium/http
+
+http-body 1.1.0
+  License:  MIT
+  Authors:  Carl Lerche <me@carllerche.com>, Lucio Franco <luciofranco14@gmail.com>, Sean McArthur <sean@seanmonstar.com>
+  Source:   https://github.com/hyperium/http-body
+
+http-body-util 0.1.5
+  License:  MIT
+  Authors:  Carl Lerche <me@carllerche.com>, Lucio Franco <luciofranco14@gmail.com>, Sean McArthur <sean@seanmonstar.com>
+  Source:   https://github.com/hyperium/http-body
+
+httparse 1.10.1
+  License:  MIT OR Apache-2.0
+  Authors:  Sean McArthur <sean@seanmonstar.com>
+  Source:   https://github.com/seanmonstar/httparse
+
+httpdate 1.0.3
+  License:  MIT OR Apache-2.0
+  Authors:  Pyfisch <pyfisch@posteo.org>
+  Source:   https://github.com/pyfisch/httpdate
+
+humantime 2.4.0
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/chronotope/humantime
+
+hybrid-array 0.4.15
+  License:  MIT OR Apache-2.0
+  Authors:  RustCrypto Developers
+  Source:   https://github.com/RustCrypto/hybrid-array
+
+hyper 1.11.1
+  License:  MIT
+  Authors:  Sean McArthur <sean@seanmonstar.com>
+  Source:   https://github.com/hyperium/hyper
+
+hyper-rustls 0.27.10
+  License:  Apache-2.0 OR ISC OR MIT
+  Authors:  N/A
+  Source:   https://github.com/rustls/hyper-rustls
+
+hyper-util 0.1.21
+  License:  MIT
+  Authors:  Sean McArthur <sean@seanmonstar.com>
+  Source:   https://github.com/hyperium/hyper-util
+
+iana-time-zone 0.1.65
+  License:  MIT OR Apache-2.0
+  Authors:  Andrew Straw <strawman@astraw.com>, René Kijewski <rene.kijewski@fu-berlin.de>, Ryan Lopopolo <rjl@hyperbo.la>
+  Source:   https://github.com/strawlab/iana-time-zone
+
+iana-time-zone-haiku 0.1.2
+  License:  MIT OR Apache-2.0
+  Authors:  René Kijewski <crates.io@k6i.de>
+  Source:   https://github.com/strawlab/iana-time-zone
+
+icu_collections 2.3.0
+  License:  Unicode-3.0
+  Authors:  The ICU4X Project Developers
+  Source:   https://github.com/unicode-org/icu4x
+
+icu_locale_core 2.3.0
+  License:  Unicode-3.0
+  Authors:  The ICU4X Project Developers
+  Source:   https://github.com/unicode-org/icu4x
+
+icu_normalizer 2.3.0
+  License:  Unicode-3.0
+  Authors:  The ICU4X Project Developers
+  Source:   https://github.com/unicode-org/icu4x
+
+icu_normalizer_data 2.3.0
+  License:  Unicode-3.0
+  Authors:  The ICU4X Project Developers
+  Source:   https://github.com/unicode-org/icu4x
+
+icu_properties 2.3.0
+  License:  Unicode-3.0
+  Authors:  The ICU4X Project Developers
+  Source:   https://github.com/unicode-org/icu4x
+
+icu_properties_data 2.3.0
+  License:  Unicode-3.0
+  Authors:  The ICU4X Project Developers
+  Source:   https://github.com/unicode-org/icu4x
+
+icu_provider 2.3.1
+  License:  Unicode-3.0
+  Authors:  The ICU4X Project Developers
+  Source:   https://github.com/unicode-org/icu4x
+
+ident_case 1.0.1
+  License:  MIT/Apache-2.0
+  Authors:  Ted Driggs <ted.driggs@outlook.com>
+  Source:   https://github.com/TedDriggs/ident_case
+
+idna 1.1.0
+  License:  MIT OR Apache-2.0
+  Authors:  The rust-url developers
+  Source:   https://github.com/servo/rust-url/
+
+idna_adapter 1.2.2
+  License:  Apache-2.0 OR MIT
+  Authors:  The rust-url developers
+  Source:   https://github.com/hsivonen/idna_adapter
+
+ignore 0.4.33
+  License:  Unlicense OR MIT
+  Authors:  Andrew Gallant <jamslam@gmail.com>
+  Source:   https://github.com/BurntSushi/ripgrep/tree/master/crates/ignore
+
+indexmap 2.14.2
+  License:  Apache-2.0 OR MIT
+  Authors:  N/A
+  Source:   https://github.com/indexmap-rs/indexmap
+
+infer 0.16.0
+  License:  MIT
+  Authors:  Bojan <dbojan@gmail.com>
+  Source:   https://github.com/bojand/infer
+
+inout 0.1.4
+  License:  MIT OR Apache-2.0
+  Authors:  RustCrypto Developers
+  Source:   https://github.com/RustCrypto/utils
+
+io-extras 0.19.1
+  License:  Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+  Authors:  Dan Gohman <dev@sunfishcode.online>
+  Source:   https://github.com/sunfishcode/io-extras
+
+io-lifetimes 2.0.4
+  License:  Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+  Authors:  Dan Gohman <dev@sunfishcode.online>
+  Source:   https://github.com/sunfishcode/io-lifetimes
+
+io-lifetimes 3.0.2
+  License:  Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+  Authors:  Dan Gohman <dev@sunfishcode.online>
+  Source:   https://github.com/sunfishcode/io-lifetimes
+
+ipnet 2.12.2
+  License:  MIT OR Apache-2.0
+  Authors:  Kris Price <kris@krisprice.nz>
+  Source:   https://github.com/krisprice/ipnet
+
+is_terminal_polyfill 1.70.2
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/polyfill-rs/is_terminal_polyfill
+
+itoa 1.0.18
+  License:  MIT OR Apache-2.0
+  Authors:  David Tolnay <dtolnay@gmail.com>
+  Source:   https://github.com/dtolnay/itoa
+
+jni 0.22.4
+  License:  MIT OR Apache-2.0
+  Authors:  jni team
+  Source:   https://github.com/jni-rs/jni-rs
+
+jni-macros 0.22.4
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/jni-rs/jni-rs
+
+jni-sys 0.4.1
+  License:  MIT OR Apache-2.0
+  Authors:  Steven Fackler <sfackler@gmail.com>, Robert Bragg <robert@sixbynine.org>
+  Source:   https://github.com/jni-rs/jni-sys
+
+jni-sys-macros 0.4.1
+  License:  MIT OR Apache-2.0
+  Authors:  Robert Bragg <robert@sixbynine.org>
+  Source:   https://github.com/jni-rs/jni-sys
+
+jobserver 0.1.35
+  License:  MIT OR Apache-2.0
+  Authors:  Alex Crichton <alex@alexcrichton.com>
+  Source:   https://github.com/rust-lang/jobserver-rs
+
+js-sys 0.3.106
+  License:  MIT OR Apache-2.0
+  Authors:  The wasm-bindgen Developers
+  Source:   https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys
+
+landlock 0.4.8
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/landlock-lsm/rust-landlock
+
+lazy_static 1.5.1
+  License:  MIT OR Apache-2.0
+  Authors:  Marvin Löbel <loebel.marvin@gmail.com>
+  Source:   https://github.com/rust-lang-nursery/lazy-static.rs
+
+libc 0.2.189
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/rust-lang/libc
+
+libmimalloc-sys 0.1.49
+  License:  MIT
+  Authors:  Octavian Oncescu <octavonce@gmail.com>
+  Source:   https://github.com/purpleprotocol/mimalloc_rust/tree/master/libmimalloc-sys
+
+linux-raw-sys 0.12.1
+  License:  Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+  Authors:  Dan Gohman <dev@sunfishcode.online>
+  Source:   https://github.com/sunfishcode/linux-raw-sys
+
+litemap 0.8.3
+  License:  Unicode-3.0
+  Authors:  The ICU4X Project Developers
+  Source:   https://github.com/unicode-org/icu4x
+
+log 0.4.34
+  License:  MIT OR Apache-2.0
+  Authors:  The Rust Project Developers
+  Source:   https://github.com/rust-lang/log
+
+lopdf 0.42.0
+  License:  MIT
+  Authors:  Junfeng Liu <china.liujunfeng@gmail.com>, Emulator <emulator@hotmail.it>
+  Source:   https://github.com/J-F-Liu/lopdf.git
+
+lru 0.19.2
+  License:  MIT
+  Authors:  Jerome Froelich <jeromefroelic@hotmail.com>
+  Source:   https://github.com/jeromefroe/lru-rs.git
+
+lru-slab 0.1.3
+  License:  MIT OR Apache-2.0 OR Zlib
+  Authors:  Benjamin Saunders <ben.e.saunders@gmail.com>
+  Source:   https://github.com/Ralith/lru-slab
+
+matchers 0.2.0
+  License:  MIT
+  Authors:  Eliza Weisman <eliza@buoyant.io>
+  Source:   https://github.com/hawkw/matchers
+
+matchit 0.8.4
+  License:  MIT AND BSD-3-Clause
+  Authors:  Ibraheem Ahmed <ibraheem@ibraheem.ca>
+  Source:   https://github.com/ibraheemdev/matchit
+
+maybe-owned 0.3.4
+  License:  MIT OR Apache-2.0
+  Authors:  Philipp korber <philippkorber@gmail.com>, darkstalker <slayerbeast@gmail.com>, daboross <daboross@daboross.net>, Zac Burns (That3Percent) <that3percent@gmail.com>
+  Source:   https://github.com/rustonaut/maybe-owned
+
+md-5 0.10.6
+  License:  MIT OR Apache-2.0
+  Authors:  RustCrypto Developers
+  Source:   https://github.com/RustCrypto/hashes
+
+mdream 2.3.0
+  License:  MIT
+  Authors:  N/A
+  Source:   https://github.com/harlan-zw/mdream
+
+memchr 2.8.3
+  License:  Unlicense OR MIT
+  Authors:  Andrew Gallant <jamslam@gmail.com>, bluss
+  Source:   https://github.com/BurntSushi/memchr
+
+memmap2 0.9.12
+  License:  MIT OR Apache-2.0
+  Authors:  Dan Burkert <dan@danburkert.com>, Yevhenii Reizner <razrfalcon@gmail.com>, The Contributors
+  Source:   https://github.com/RazrFalcon/memmap2-rs
+
+mimalloc 0.1.52
+  License:  MIT
+  Authors:  Octavian Oncescu <octavonce@gmail.com>, Vincent Rouillé <vincent@speedy37.fr>, Thom Chiovoloni <chiovolonit@gmail.com>
+  Source:   https://github.com/purpleprotocol/mimalloc_rust
+
+mime 0.3.17
+  License:  MIT OR Apache-2.0
+  Authors:  Sean McArthur <sean@seanmonstar.com>
+  Source:   https://github.com/hyperium/mime
+
+miniz_oxide 0.9.1
+  License:  MIT OR Zlib OR Apache-2.0
+  Authors:  Frommi <daniil.liferenko@gmail.com>, oyvindln <oyvindln@users.noreply.github.com>, Rich Geldreich richgel99@gmail.com
+  Source:   https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide
+
+mio 1.2.3
+  License:  MIT
+  Authors:  Carl Lerche <me@carllerche.com>, Thomas de Zeeuw <thomasdezeeuw@gmail.com>, Tokio Contributors <team@tokio.rs>
+  Source:   https://github.com/tokio-rs/mio
+
+multiversion_no_op 1.0.0
+  License:  Apache-2.0 OR MIT
+  Authors:  Henri Sivonen <hsivonen@hsivonen.fi>
+  Source:   https://github.com/hsivonen/multiversion_no_op
+
+nix 0.31.3
+  License:  MIT
+  Authors:  N/A
+  Source:   https://github.com/nix-rust/nix
+
+nom 8.0.0
+  License:  MIT
+  Authors:  contact@geoffroycouprie.com
+  Source:   https://github.com/rust-bakery/nom
+
+nu-ansi-term 0.50.3
+  License:  MIT
+  Authors:  ogham@bsago.me, Ryan Scheel (Havvy) <ryan.havvy@gmail.com>, Josh Triplett <josh@joshtriplett.org>, The Nushell Project Developers
+  Source:   https://github.com/nushell/nu-ansi-term
+
+num-traits 0.2.19
+  License:  MIT OR Apache-2.0
+  Authors:  The Rust Project Developers
+  Source:   https://github.com/rust-num/num-traits
+
+once_cell 1.21.4
+  License:  MIT OR Apache-2.0
+  Authors:  Aleksey Kladov <aleksey.kladov@gmail.com>
+  Source:   https://github.com/matklad/once_cell
+
+once_cell_polyfill 1.70.2
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/polyfill-rs/once_cell_polyfill
+
+openssl-probe 0.2.1
+  License:  MIT OR Apache-2.0
+  Authors:  Alex Crichton <alex@alexcrichton.com>
+  Source:   https://github.com/rustls/openssl-probe
+
+pastey 0.2.3
+  License:  MIT OR Apache-2.0
+  Authors:  Aditya Kumar <git@adityais.dev>, David Tolnay <dtolnay@gmail.com>
+  Source:   https://github.com/as1100k/pastey
+
+path-clean 1.0.1
+  License:  MIT OR Apache-2.0
+  Authors:  Dan Reeves <hey@danreev.es>
+  Source:   https://github.com/danreeves/path-clean
+
+percent-encoding 2.3.2
+  License:  MIT OR Apache-2.0
+  Authors:  The rust-url developers
+  Source:   https://github.com/servo/rust-url/
+
+pin-project-lite 0.2.17
+  License:  Apache-2.0 OR MIT
+  Authors:  N/A
+  Source:   https://github.com/taiki-e/pin-project-lite
+
+pkg-config 0.3.34
+  License:  MIT OR Apache-2.0
+  Authors:  Alex Crichton <alex@alexcrichton.com>
+  Source:   https://github.com/rust-lang/pkg-config-rs
+
+potential_utf 0.1.6
+  License:  Unicode-3.0
+  Authors:  The ICU4X Project Developers
+  Source:   https://github.com/unicode-org/icu4x
+
+proc-macro-crate 3.5.0
+  License:  MIT OR Apache-2.0
+  Authors:  Bastian Köcher <git@kchr.de>
+  Source:   https://github.com/bkchr/proc-macro-crate
+
+proc-macro2 1.0.107
+  License:  MIT OR Apache-2.0
+  Authors:  David Tolnay <dtolnay@gmail.com>, Alex Crichton <alex@alexcrichton.com>
+  Source:   https://github.com/dtolnay/proc-macro2
+
+process-wrap 10.0.1
+  License:  Apache-2.0 OR MIT
+  Authors:  Félix Saparelli <felix@passcod.name>
+  Source:   https://github.com/watchexec/process-wrap
+
+quinn 0.11.12
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/quinn-rs/quinn
+
+quinn-proto 0.11.19
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/quinn-rs/quinn
+
+quinn-udp 0.5.16
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/quinn-rs/quinn
+
+quote 1.0.47
+  License:  MIT OR Apache-2.0
+  Authors:  David Tolnay <dtolnay@gmail.com>
+  Source:   https://github.com/dtolnay/quote
+
+r-efi 6.0.0
+  License:  MIT OR Apache-2.0 OR LGPL-2.1-or-later
+  Authors:  N/A
+  Source:   https://github.com/r-efi/r-efi
+
+rand 0.10.3
+  License:  MIT OR Apache-2.0
+  Authors:  The Rand Project Developers, The Rust Project Developers
+  Source:   https://github.com/rust-random/rand
+
+rand_core 0.10.1
+  License:  MIT OR Apache-2.0
+  Authors:  The Rand Project Developers
+  Source:   https://github.com/rust-random/rand_core
+
+rand_pcg 0.10.2
+  License:  MIT OR Apache-2.0
+  Authors:  The Rand Project Developers
+  Source:   https://github.com/rust-random/rngs
+
+rangemap 1.8.0
+  License:  MIT/Apache-2.0
+  Authors:  Jeff Parsons <jeff@parsons.io>
+  Source:   https://github.com/jeffparsons/rangemap
+
+ref-cast 1.0.27
+  License:  MIT OR Apache-2.0
+  Authors:  David Tolnay <dtolnay@gmail.com>
+  Source:   https://github.com/dtolnay/ref-cast
+
+ref-cast-impl 1.0.27
+  License:  MIT OR Apache-2.0
+  Authors:  David Tolnay <dtolnay@gmail.com>
+  Source:   https://github.com/dtolnay/ref-cast
+
+regex 1.13.1
+  License:  MIT OR Apache-2.0
+  Authors:  The Rust Project Developers, Andrew Gallant <jamslam@gmail.com>
+  Source:   https://github.com/rust-lang/regex
+
+regex-automata 0.4.18
+  License:  MIT OR Apache-2.0
+  Authors:  The Rust Project Developers, Andrew Gallant <jamslam@gmail.com>
+  Source:   https://github.com/rust-lang/regex
+
+regex-syntax 0.8.11
+  License:  MIT OR Apache-2.0
+  Authors:  The Rust Project Developers, Andrew Gallant <jamslam@gmail.com>
+  Source:   https://github.com/rust-lang/regex
+
+reqwest 0.13.5
+  License:  MIT OR Apache-2.0
+  Authors:  Sean McArthur <sean@seanmonstar.com>
+  Source:   https://github.com/seanmonstar/reqwest
+
+ring 0.17.14
+  License:  Apache-2.0 AND ISC
+  Authors:  N/A
+  Source:   https://github.com/briansmith/ring
+
+rmcp 3.9.0
+  License:  Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/modelcontextprotocol/rust-sdk/
+
+rmcp-macros 3.9.0
+  License:  Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/modelcontextprotocol/rust-sdk/
+
+rustc-hash 2.1.3
+  License:  Apache-2.0 OR MIT
+  Authors:  The Rust Project Developers
+  Source:   https://github.com/rust-lang/rustc-hash
+
+rustc_version 0.4.1
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/djc/rustc-version-rs
+
+rustix 1.1.6
+  License:  Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+  Authors:  Dan Gohman <dev@sunfishcode.online>, Jakub Konka <kubkon@jakubkonka.com>
+  Source:   https://github.com/bytecodealliance/rustix
+
+rustix-linux-procfs 0.1.1
+  License:  Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+  Authors:  Dan Gohman <dev@sunfishcode.online>
+  Source:   https://github.com/sunfishcode/rustix-linux-procfs
+
+rustls 0.23.46
+  License:  Apache-2.0 OR ISC OR MIT
+  Authors:  N/A
+  Source:   https://github.com/rustls/rustls
+
+rustls-native-certs 0.8.4
+  License:  Apache-2.0 OR ISC OR MIT
+  Authors:  N/A
+  Source:   https://github.com/rustls/rustls-native-certs
+
+rustls-pki-types 1.15.1
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/rustls/pki-types
+
+rustls-platform-verifier 0.7.1
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/rustls/rustls-platform-verifier
+
+rustls-platform-verifier-android 0.2.0
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/rustls/rustls-platform-verifier
+
+rustls-webpki 0.103.16
+  License:  ISC
+  Authors:  N/A
+  Source:   https://github.com/rustls/webpki
+
+rustversion 1.0.23
+  License:  MIT OR Apache-2.0
+  Authors:  David Tolnay <dtolnay@gmail.com>
+  Source:   https://github.com/dtolnay/rustversion
+
+ryu 1.0.23
+  License:  Apache-2.0 OR BSL-1.0
+  Authors:  David Tolnay <dtolnay@gmail.com>
+  Source:   https://github.com/dtolnay/ryu
+
+same-file 1.0.6
+  License:  Unlicense/MIT
+  Authors:  Andrew Gallant <jamslam@gmail.com>
+  Source:   https://github.com/BurntSushi/same-file
+
+schannel 0.1.29
+  License:  MIT
+  Authors:  Steven Fackler <sfackler@gmail.com>, Steffen Butzer <steffen.butzer@outlook.com>
+  Source:   https://github.com/steffengy/schannel-rs
+
+schemars 1.2.2
+  License:  MIT
+  Authors:  Graham Esau <gesau@hotmail.co.uk>
+  Source:   https://github.com/GREsau/schemars
+
+schemars_derive 1.2.2
+  License:  MIT
+  Authors:  Graham Esau <gesau@hotmail.co.uk>
+  Source:   https://github.com/GREsau/schemars
+
+scopeguard 1.2.0
+  License:  MIT OR Apache-2.0
+  Authors:  bluss
+  Source:   https://github.com/bluss/scopeguard
+
+seccompiler 0.5.0
+  License:  Apache-2.0 OR BSD-3-Clause
+  Authors:  Amazon Firecracker Team <firecracker-maintainers@amazon.com>
+  Source:   https://github.com/rust-vmm/seccompiler
+
+security-framework 3.7.0
+  License:  MIT OR Apache-2.0
+  Authors:  Steven Fackler <sfackler@gmail.com>, Kornel <kornel@geekhood.net>
+  Source:   https://github.com/kornelski/rust-security-framework
+
+security-framework-sys 2.17.0
+  License:  MIT OR Apache-2.0
+  Authors:  Steven Fackler <sfackler@gmail.com>, Kornel <kornel@geekhood.net>
+  Source:   https://github.com/kornelski/rust-security-framework
+
+semver 1.0.28
+  License:  MIT OR Apache-2.0
+  Authors:  David Tolnay <dtolnay@gmail.com>
+  Source:   https://github.com/dtolnay/semver
+
+serde 1.0.229
+  License:  MIT OR Apache-2.0
+  Authors:  Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
+  Source:   https://github.com/serde-rs/serde
+
+serde_core 1.0.229
+  License:  MIT OR Apache-2.0
+  Authors:  Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
+  Source:   https://github.com/serde-rs/serde
+
+serde_derive 1.0.229
+  License:  MIT OR Apache-2.0
+  Authors:  Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
+  Source:   https://github.com/serde-rs/serde
+
+serde_derive_internals 0.30.0
+  License:  MIT OR Apache-2.0
+  Authors:  Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
+  Source:   https://github.com/serde-rs/serde
+
+serde_json 1.0.151
+  License:  MIT OR Apache-2.0
+  Authors:  Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
+  Source:   https://github.com/serde-rs/json
+
+serde_path_to_error 0.1.20
+  License:  MIT OR Apache-2.0
+  Authors:  David Tolnay <dtolnay@gmail.com>
+  Source:   https://github.com/dtolnay/path-to-error
+
+serde_urlencoded 0.7.1
+  License:  MIT/Apache-2.0
+  Authors:  Anthony Ramine <n.oxyde@gmail.com>
+  Source:   https://github.com/nox/serde_urlencoded
+
+sha2 0.10.9
+  License:  MIT OR Apache-2.0
+  Authors:  RustCrypto Developers
+  Source:   https://github.com/RustCrypto/hashes
+
+sha2 0.11.1
+  License:  MIT OR Apache-2.0
+  Authors:  RustCrypto Developers
+  Source:   https://github.com/RustCrypto/hashes
+
+sharded-slab 0.1.7
+  License:  MIT
+  Authors:  Eliza Weisman <eliza@buoyant.io>
+  Source:   https://github.com/hawkw/sharded-slab
+
+shlex 1.3.0
+  License:  MIT OR Apache-2.0
+  Authors:  comex <comexk@gmail.com>, Fenhl <fenhl@fenhl.net>, Adrian Taylor <adetaylor@chromium.org>, Alex Touchet <alextouchet@outlook.com>, Daniel Parks <dp+git@oxidized.org>, Garrett Berg <googberg@gmail.com>
+  Source:   https://github.com/comex/rust-shlex
+
+shlex 2.0.1
+  License:  MIT OR Apache-2.0
+  Authors:  comex <comexk@gmail.com>, Fenhl <fenhl@fenhl.net>, Adrian Taylor <adetaylor@chromium.org>, Alex Touchet <alextouchet@outlook.com>, Daniel Parks <dp+git@oxidized.org>, Garrett Berg <googberg@gmail.com>
+  Source:   https://github.com/comex/rust-shlex
+
+signal-hook-registry 1.4.8
+  License:  MIT OR Apache-2.0
+  Authors:  Michal 'vorner' Vaner <vorner@vorner.cz>, Masaki Hara <ackie.h.gmai@gmail.com>
+  Source:   https://github.com/vorner/signal-hook
+
+simd-adler32 0.3.10
+  License:  MIT
+  Authors:  Marvin Countryman <me@maar.vin>
+  Source:   https://github.com/mcountryman/simd-adler32
+
+simd_cesu8 1.2.0
+  License:  Apache-2.0 OR MIT
+  Authors:  Sean C. Roach <me@seancroach.dev>
+  Source:   https://github.com/seancroach/simd_cesu8
+
+simdutf8 0.1.5
+  License:  MIT OR Apache-2.0
+  Authors:  Hans Kratz <hans@appfour.com>
+  Source:   https://github.com/rusticstuff/simdutf8
+
+similar 2.7.0
+  License:  Apache-2.0
+  Authors:  Armin Ronacher <armin.ronacher@active-4.com>, Pierre-Étienne Meunier <pe@pijul.org>, Brandon Williams <bwilliams.eng@gmail.com>
+  Source:   https://github.com/mitsuhiko/similar
+
+slab 0.4.12
+  License:  MIT
+  Authors:  Carl Lerche <me@carllerche.com>
+  Source:   https://github.com/tokio-rs/slab
+
+smallvec 1.16.2
+  License:  MIT OR Apache-2.0
+  Authors:  The Servo Project Developers
+  Source:   https://github.com/servo/rust-smallvec
+
+socket2 0.6.5
+  License:  MIT OR Apache-2.0
+  Authors:  Alex Crichton <alex@alexcrichton.com>, Thomas de Zeeuw <thomasdezeeuw@gmail.com>
+  Source:   https://github.com/rust-lang/socket2
+
+stable_deref_trait 1.2.1
+  License:  MIT OR Apache-2.0
+  Authors:  Robert Grosse <n210241048576@gmail.com>
+  Source:   https://github.com/storyyeller/stable_deref_trait
+
+streaming-iterator 0.1.9
+  License:  MIT OR Apache-2.0
+  Authors:  Steven Fackler <sfackler@gmail.com>
+  Source:   https://github.com/sfackler/streaming-iterator
+
+stringprep 0.1.5
+  License:  MIT/Apache-2.0
+  Authors:  Steven Fackler <sfackler@gmail.com>
+  Source:   https://github.com/sfackler/rust-stringprep
+
+strsim 0.11.1
+  License:  MIT
+  Authors:  Danny Guo <danny@dannyguo.com>, maxbachmann <oss@maxbachmann.de>
+  Source:   https://github.com/rapidfuzz/strsim-rs
+
+subtle 2.6.1
+  License:  BSD-3-Clause
+  Authors:  Isis Lovecruft <isis@patternsinthevoid.net>, Henry de Valence <hdevalence@hdevalence.ca>
+  Source:   https://github.com/dalek-cryptography/subtle
+
+syn 2.0.119
+  License:  MIT OR Apache-2.0
+  Authors:  David Tolnay <dtolnay@gmail.com>
+  Source:   https://github.com/dtolnay/syn
+
+syn 3.0.6
+  License:  MIT OR Apache-2.0
+  Authors:  David Tolnay <dtolnay@gmail.com>
+  Source:   https://github.com/dtolnay/syn
+
+sync_wrapper 1.0.2
+  License:  Apache-2.0
+  Authors:  Actyx AG <developer@actyx.io>
+  Source:   https://github.com/Actyx/sync_wrapper
+
+synstructure 0.14.0
+  License:  MIT
+  Authors:  Nika Layzell <nika@thelayzells.com>
+  Source:   https://github.com/mystor/synstructure
+
+tempfile 3.27.0
+  License:  MIT OR Apache-2.0
+  Authors:  Steven Allen <steven@stebalien.com>, The Rust Project Developers, Ashley Mannix <ashleymannix@live.com.au>, Jason White <me@jasonwhite.io>
+  Source:   https://github.com/Stebalien/tempfile
+
+thiserror 2.0.21
+  License:  MIT OR Apache-2.0
+  Authors:  David Tolnay <dtolnay@gmail.com>
+  Source:   https://github.com/dtolnay/thiserror
+
+thiserror-impl 2.0.21
+  License:  MIT OR Apache-2.0
+  Authors:  David Tolnay <dtolnay@gmail.com>
+  Source:   https://github.com/dtolnay/thiserror
+
+thread_local 1.1.10
+  License:  MIT OR Apache-2.0
+  Authors:  Amanieu d'Antras <amanieu@gmail.com>
+  Source:   https://github.com/Amanieu/thread_local-rs
+
+tinystr 0.8.4
+  License:  Unicode-3.0
+  Authors:  The ICU4X Project Developers
+  Source:   https://github.com/unicode-org/icu4x
+
+tinyvec 1.13.3
+  License:  Zlib OR Apache-2.0 OR MIT
+  Authors:  Lokathor <zefria@gmail.com>
+  Source:   https://github.com/Lokathor/tinyvec
+
+tokio 1.53.1
+  License:  MIT
+  Authors:  Tokio Contributors <team@tokio.rs>
+  Source:   https://github.com/tokio-rs/tokio
+
+tokio-macros 2.7.2
+  License:  MIT
+  Authors:  Tokio Contributors <team@tokio.rs>
+  Source:   https://github.com/tokio-rs/tokio
+
+tokio-rustls 0.26.6
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/rustls/tokio-rustls
+
+tokio-stream 0.1.19
+  License:  MIT
+  Authors:  Tokio Contributors <team@tokio.rs>
+  Source:   https://github.com/tokio-rs/tokio
+
+tokio-util 0.7.19
+  License:  MIT
+  Authors:  Tokio Contributors <team@tokio.rs>
+  Source:   https://github.com/tokio-rs/tokio
+
+toml_datetime 1.1.1+spec-1.1.0
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/toml-rs/toml
+
+toml_edit 0.25.15+spec-1.1.0
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/toml-rs/toml
+
+toml_parser 1.1.3+spec-1.1.0
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/toml-rs/toml
+
+tower 0.5.3
+  License:  MIT
+  Authors:  Tower Maintainers <team@tower-rs.com>
+  Source:   https://github.com/tower-rs/tower
+
+tower-http 0.6.11
+  License:  MIT
+  Authors:  Tower Maintainers <team@tower-rs.com>
+  Source:   https://github.com/tower-rs/tower-http
+
+tower-layer 0.3.3
+  License:  MIT
+  Authors:  Tower Maintainers <team@tower-rs.com>
+  Source:   https://github.com/tower-rs/tower
+
+tower-service 0.3.3
+  License:  MIT
+  Authors:  Tower Maintainers <team@tower-rs.com>
+  Source:   https://github.com/tower-rs/tower
+
+tracing 0.1.44
+  License:  MIT
+  Authors:  Eliza Weisman <eliza@buoyant.io>, Tokio Contributors <team@tokio.rs>
+  Source:   https://github.com/tokio-rs/tracing
+
+tracing-attributes 0.1.31
+  License:  MIT
+  Authors:  Tokio Contributors <team@tokio.rs>, Eliza Weisman <eliza@buoyant.io>, David Barsky <dbarsky@amazon.com>
+  Source:   https://github.com/tokio-rs/tracing
+
+tracing-core 0.1.36
+  License:  MIT
+  Authors:  Tokio Contributors <team@tokio.rs>
+  Source:   https://github.com/tokio-rs/tracing
+
+tracing-log 0.2.0
+  License:  MIT
+  Authors:  Tokio Contributors <team@tokio.rs>
+  Source:   https://github.com/tokio-rs/tracing
+
+tracing-serde 0.2.0
+  License:  MIT
+  Authors:  Tokio Contributors <team@tokio.rs>
+  Source:   https://github.com/tokio-rs/tracing
+
+tracing-subscriber 0.3.23
+  License:  MIT
+  Authors:  Eliza Weisman <eliza@buoyant.io>, David Barsky <me@davidbarsky.com>, Tokio Contributors <team@tokio.rs>
+  Source:   https://github.com/tokio-rs/tracing
+
+tree-sitter 0.27.0
+  License:  MIT
+  Authors:  Max Brunsfeld <maxbrunsfeld@gmail.com>, Amaan Qureshi <amaanq12@gmail.com>
+  Source:   https://github.com/tree-sitter/tree-sitter
+
+tree-sitter-bash 0.25.1
+  License:  MIT
+  Authors:  Max Brunsfeld <maxbrunsfeld@gmail.com>, Amaan Qureshi <amaanq12@gmail.com>
+  Source:   https://github.com/tree-sitter/tree-sitter-bash
+
+tree-sitter-c 0.24.2
+  License:  MIT
+  Authors:  Max Brunsfeld <maxbrunsfeld@gmail.com>, Amaan Qureshi <amaanq12@gmail.com>
+  Source:   https://github.com/tree-sitter/tree-sitter-c
+
+tree-sitter-c-sharp 0.23.5
+  License:  MIT
+  Authors:  Max Brunsfeld <maxbrunsfeld@gmail.com>, Amaan Qureshi <amaanq12@gmail.com>
+  Source:   https://github.com/tree-sitter/tree-sitter-c-sharp
+
+tree-sitter-cpp 0.23.4
+  License:  MIT
+  Authors:  Max Brunsfeld <maxbrunsfeld@gmail.com>, Amaan Qureshi <amaanq12@gmail.com>
+  Source:   https://github.com/tree-sitter/tree-sitter-cpp
+
+tree-sitter-css 0.25.0
+  License:  MIT
+  Authors:  Max Brunsfeld <maxbrunsfeld@gmail.com>, Amaan Qureshi <contact@amaanq.com>
+  Source:   https://github.com/tree-sitter/tree-sitter-css
+
+tree-sitter-dart 0.2.0
+  License:  MIT
+  Authors:  Kasper Overgård Nielsen <kasper@byolimit.com>
+  Source:   https://github.com/nielsenko/tree-sitter-dart
+
+tree-sitter-elixir 0.3.5
+  License:  Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/elixir-lang/tree-sitter-elixir
+
+tree-sitter-go 0.25.0
+  License:  MIT
+  Authors:  Max Brunsfeld <maxbrunsfeld@gmail.com>, Amaan Qureshi <amaanq12@gmail.com>
+  Source:   https://github.com/tree-sitter/tree-sitter-go
+
+tree-sitter-haskell 0.23.1
+  License:  MIT
+  Authors:  Max Brunsfeld <maxbrunsfeld@gmail.com>
+  Source:   https://github.com/tree-sitter/tree-sitter-haskell
+
+tree-sitter-hcl 1.1.0
+  License:  Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/tree-sitter-grammars/tree-sitter-hcl
+
+tree-sitter-html 0.23.2
+  License:  MIT
+  Authors:  Max Brunsfeld <maxbrunsfeld@gmail.com>, Amaan Qureshi <amaanq12@gmail.com>
+  Source:   https://github.com/tree-sitter/tree-sitter-html
+
+tree-sitter-java 0.23.5
+  License:  MIT
+  Authors:  Ayman Nadeem <aymannadeem@github.com>, Max Brunsfeld <maxbrunsfeld@gmail.com>, Amaan Qureshi <amaanq12@gmail.com>
+  Source:   https://github.com/tree-sitter/tree-sitter-java
+
+tree-sitter-javascript 0.25.0
+  License:  MIT
+  Authors:  Max Brunsfeld <maxbrunsfeld@gmail.com>, Amaan Qureshi <amaanq12@gmail.com>
+  Source:   https://github.com/tree-sitter/tree-sitter-javascript
+
+tree-sitter-json 0.24.8
+  License:  MIT
+  Authors:  Max Brunsfeld <maxbrunsfeld@gmail.com>, Amaan Qureshi <amaanq12@gmail.com>
+  Source:   https://github.com/tree-sitter/tree-sitter-json
+
+tree-sitter-kotlin-sg 0.4.1
+  License:  MIT
+  Authors:  N/A
+  Source:   https://github.com/ast-grep/tree-sitter-kotlin
+
+tree-sitter-language 0.1.8
+  License:  MIT
+  Authors:  Max Brunsfeld <maxbrunsfeld@gmail.com>, Amaan Qureshi <amaanq12@gmail.com>
+  Source:   https://github.com/tree-sitter/tree-sitter
+
+tree-sitter-lua 0.5.0
+  License:  MIT
+  Authors:  Munif Tanjim <hello@muniftanjim.dev>
+  Source:   https://github.com/tree-sitter-grammars/tree-sitter-lua
+
+tree-sitter-md 0.5.3
+  License:  MIT
+  Authors:  MDeiml
+  Source:   https://github.com/tree-sitter-grammars/tree-sitter-markdown
+
+tree-sitter-nix 0.3.0
+  License:  MIT
+  Authors:  N/A
+  Source:   https://github.com/nix-community/tree-sitter-nix
+
+tree-sitter-php 0.24.2
+  License:  MIT
+  Authors:  Max Brunsfeld <maxbrunsfeld@gmail.com>, Amaan Qureshi <amaanq12@gmail.com>
+  Source:   https://github.com/tree-sitter/tree-sitter-php
+
+tree-sitter-python 0.25.0
+  License:  MIT
+  Authors:  Max Brunsfeld <maxbrunsfeld@gmail.com>, Amaan Qureshi <amaanq12@gmail.com>
+  Source:   https://github.com/tree-sitter/tree-sitter-python
+
+tree-sitter-ruby 0.23.1
+  License:  MIT
+  Authors:  Max Brunsfeld <maxbrunsfeld@gmail.com>, Amaan Qureshi <amaanq12@gmail.com>
+  Source:   https://github.com/tree-sitter/tree-sitter-ruby
+
+tree-sitter-rust 0.24.2
+  License:  MIT
+  Authors:  Max Brunsfeld <maxbrunsfeld@gmail.com>, Amaan Qureshi <amaanq12@gmail.com>
+  Source:   https://github.com/tree-sitter/tree-sitter-rust
+
+tree-sitter-scala 0.26.2
+  License:  MIT
+  Authors:  Max Brunsfeld <maxbrunsfeld@gmail.com>
+  Source:   https://github.com/tree-sitter/tree-sitter-scala
+
+tree-sitter-solidity 1.2.13
+  License:  MIT
+  Authors:  N/A
+  Source:   https://github.com/JoranHonig/tree-sitter-solidity
+
+tree-sitter-swift 0.7.3
+  License:  MIT
+  Authors:  N/A
+  Source:   https://github.com/alex-pinkus/tree-sitter-swift
+
+tree-sitter-typescript 0.23.2
+  License:  MIT
+  Authors:  Max Brunsfeld <maxbrunsfeld@gmail.com>, Amaan Qureshi <amaanq12@gmail.com>
+  Source:   https://github.com/tree-sitter/tree-sitter-typescript
+
+tree-sitter-yaml 0.7.2
+  License:  MIT
+  Authors:  Ika <ikatyang@gmail.com>, Amaan Qureshi <amaanq12@gmail.com>
+  Source:   https://github.com/tree-sitter-grammars/tree-sitter-yaml
+
+try-lock 0.2.5
+  License:  MIT
+  Authors:  Sean McArthur <sean@seanmonstar.com>
+  Source:   https://github.com/seanmonstar/try-lock
+
+ttf-parser 0.25.1
+  License:  MIT OR Apache-2.0
+  Authors:  Caleb Maclennan <caleb@alerque.com>, Laurenz Stampfl <laurenz.stampfl@gmail.com>, Yevhenii Reizner <razrfalcon@gmail.com>, خالد حسني (Khaled Hosny) <khaled@aliftype.com>
+  Source:   https://github.com/harfbuzz/ttf-parser
+
+typenum 1.20.1
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/paholg/typenum
+
+unicode-bidi 0.3.18
+  License:  MIT OR Apache-2.0
+  Authors:  The Servo Project Developers
+  Source:   https://github.com/servo/unicode-bidi
+
+unicode-ident 1.0.26
+  License:  (MIT OR Apache-2.0) AND Unicode-3.0
+  Authors:  David Tolnay <dtolnay@gmail.com>
+  Source:   https://github.com/dtolnay/unicode-ident
+
+unicode-normalization 0.1.25
+  License:  MIT OR Apache-2.0
+  Authors:  kwantam <kwantam@gmail.com>, Manish Goregaokar <manishsmail@gmail.com>
+  Source:   https://github.com/unicode-rs/unicode-normalization
+
+unicode-properties 0.1.4
+  License:  MIT/Apache-2.0
+  Authors:  Charles Lew <crlf0710@gmail.com>, Manish Goregaokar <manishsmail@gmail.com>
+  Source:   https://github.com/unicode-rs/unicode-properties
+
+untrusted 0.9.0
+  License:  ISC
+  Authors:  Brian Smith <brian@briansmith.org>
+  Source:   https://github.com/briansmith/untrusted
+
+url 2.5.8
+  License:  MIT OR Apache-2.0
+  Authors:  The rust-url developers
+  Source:   https://github.com/servo/rust-url
+
+utf8_iter 1.0.4
+  License:  Apache-2.0 OR MIT
+  Authors:  Henri Sivonen <hsivonen@hsivonen.fi>
+  Source:   https://github.com/hsivonen/utf8_iter
+
+utf8parse 0.2.2
+  License:  Apache-2.0 OR MIT
+  Authors:  Joe Wilm <joe@jwilm.com>, Christian Duerr <contact@christianduerr.com>
+  Source:   https://github.com/alacritty/vte
+
+uuid 1.26.1
+  License:  Apache-2.0 OR MIT
+  Authors:  Ashley Mannix<ashleymannix@live.com.au>, Dylan DPC<dylan.dpc@gmail.com>, Hunar Roop Kahlon<hunar.roop@gmail.com>
+  Source:   https://github.com/uuid-rs/uuid
+
+valuable 0.1.1
+  License:  MIT
+  Authors:  N/A
+  Source:   https://github.com/tokio-rs/valuable
+
+version_check 0.9.5
+  License:  MIT/Apache-2.0
+  Authors:  Sergio Benitez <sb@sergio.bz>
+  Source:   https://github.com/SergioBenitez/version_check
+
+walkdir 2.5.0
+  License:  Unlicense/MIT
+  Authors:  Andrew Gallant <jamslam@gmail.com>
+  Source:   https://github.com/BurntSushi/walkdir
+
+want 0.3.1
+  License:  MIT
+  Authors:  Sean McArthur <sean@seanmonstar.com>
+  Source:   https://github.com/seanmonstar/want
+
+wasi 0.11.1+wasi-snapshot-preview1
+  License:  Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+  Authors:  The Cranelift Project Developers
+  Source:   https://github.com/bytecodealliance/wasi
+
+wasm-bindgen 0.2.129
+  License:  MIT OR Apache-2.0
+  Authors:  The wasm-bindgen Developers
+  Source:   https://github.com/wasm-bindgen/wasm-bindgen
+
+wasm-bindgen-futures 0.4.79
+  License:  MIT OR Apache-2.0
+  Authors:  The wasm-bindgen Developers
+  Source:   https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/futures
+
+wasm-bindgen-macro 0.2.129
+  License:  MIT OR Apache-2.0
+  Authors:  The wasm-bindgen Developers
+  Source:   https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/macro
+
+wasm-bindgen-macro-support 0.2.129
+  License:  MIT OR Apache-2.0
+  Authors:  The wasm-bindgen Developers
+  Source:   https://github.com/wasm-bindgen/wasm-bindgen/tree/main/crates/macro-support
+
+wasm-bindgen-shared 0.2.129
+  License:  MIT OR Apache-2.0
+  Authors:  The wasm-bindgen Developers
+  Source:   https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/shared
+
+wasm-streams 0.5.0
+  License:  MIT OR Apache-2.0
+  Authors:  Mattias Buelens <mattias@buelens.com>
+  Source:   https://github.com/MattiasBuelens/wasm-streams/
+
+web-sys 0.3.106
+  License:  MIT OR Apache-2.0
+  Authors:  The wasm-bindgen Developers
+  Source:   https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/web-sys
+
+web-time 1.1.0
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/daxpedda/web-time
+
+webpki-root-certs 1.0.11
+  License:  CDLA-Permissive-2.0
+  Authors:  N/A
+  Source:   https://github.com/rustls/webpki-roots
+
+webpki-roots 1.0.12
+  License:  CDLA-Permissive-2.0
+  Authors:  N/A
+  Source:   https://github.com/rustls/webpki-roots
+
+weezl 0.1.12
+  License:  MIT OR Apache-2.0
+  Authors:  The image-rs Developers
+  Source:   https://github.com/image-rs/weezl
+
+winapi-util 0.1.11
+  License:  Unlicense OR MIT
+  Authors:  Andrew Gallant <jamslam@gmail.com>
+  Source:   https://github.com/BurntSushi/winapi-util
+
+windows 0.62.2
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/microsoft/windows-rs
+
+windows-collections 0.3.2
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/microsoft/windows-rs
+
+windows-core 0.62.2
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/microsoft/windows-rs
+
+windows-future 0.3.2
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/microsoft/windows-rs
+
+windows-implement 0.60.2
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/microsoft/windows-rs
+
+windows-interface 0.59.3
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/microsoft/windows-rs
+
+windows-link 0.2.1
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/microsoft/windows-rs
+
+windows-numerics 0.3.1
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/microsoft/windows-rs
+
+windows-result 0.4.1
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/microsoft/windows-rs
+
+windows-strings 0.5.1
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/microsoft/windows-rs
+
+windows-sys 0.52.0
+  License:  MIT OR Apache-2.0
+  Authors:  Microsoft
+  Source:   https://github.com/microsoft/windows-rs
+
+windows-sys 0.61.2
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/microsoft/windows-rs
+
+windows-targets 0.52.6
+  License:  MIT OR Apache-2.0
+  Authors:  Microsoft
+  Source:   https://github.com/microsoft/windows-rs
+
+windows-threading 0.2.1
+  License:  MIT OR Apache-2.0
+  Authors:  N/A
+  Source:   https://github.com/microsoft/windows-rs
+
+windows_aarch64_gnullvm 0.52.6
+  License:  MIT OR Apache-2.0
+  Authors:  Microsoft
+  Source:   https://github.com/microsoft/windows-rs
+
+windows_aarch64_msvc 0.52.6
+  License:  MIT OR Apache-2.0
+  Authors:  Microsoft
+  Source:   https://github.com/microsoft/windows-rs
+
+windows_i686_gnu 0.52.6
+  License:  MIT OR Apache-2.0
+  Authors:  Microsoft
+  Source:   https://github.com/microsoft/windows-rs
+
+windows_i686_gnullvm 0.52.6
+  License:  MIT OR Apache-2.0
+  Authors:  Microsoft
+  Source:   https://github.com/microsoft/windows-rs
+
+windows_i686_msvc 0.52.6
+  License:  MIT OR Apache-2.0
+  Authors:  Microsoft
+  Source:   https://github.com/microsoft/windows-rs
+
+windows_x86_64_gnu 0.52.6
+  License:  MIT OR Apache-2.0
+  Authors:  Microsoft
+  Source:   https://github.com/microsoft/windows-rs
+
+windows_x86_64_gnullvm 0.52.6
+  License:  MIT OR Apache-2.0
+  Authors:  Microsoft
+  Source:   https://github.com/microsoft/windows-rs
+
+windows_x86_64_msvc 0.52.6
+  License:  MIT OR Apache-2.0
+  Authors:  Microsoft
+  Source:   https://github.com/microsoft/windows-rs
+
+winnow 1.0.4
+  License:  MIT
+  Authors:  N/A
+  Source:   https://github.com/winnow-rs/winnow
+
+winx 0.36.5
+  License:  Apache-2.0 WITH LLVM-exception
+  Authors:  Jakub Konka <kubkon@jakubkonka.com>, Dan Gohman <dev@sunfishcode.online>
+  Source:   https://github.com/sunfishcode/winx
+
+writeable 0.6.4
+  License:  Unicode-3.0
+  Authors:  The ICU4X Project Developers
+  Source:   https://github.com/unicode-org/icu4x
+
+yoke 0.8.3
+  License:  Unicode-3.0
+  Authors:  Manish Goregaokar <manishsmail@gmail.com>
+  Source:   https://github.com/unicode-org/icu4x
+
+yoke-derive 0.8.4
+  License:  Unicode-3.0
+  Authors:  Manish Goregaokar <manishsmail@gmail.com>
+  Source:   https://github.com/unicode-org/icu4x
+
+zerofrom 0.1.8
+  License:  Unicode-3.0
+  Authors:  The ICU4X Project Developers
+  Source:   https://github.com/unicode-org/icu4x
+
+zerofrom-derive 0.1.8
+  License:  Unicode-3.0
+  Authors:  Manish Goregaokar <manishsmail@gmail.com>
+  Source:   https://github.com/unicode-org/icu4x
+
+zeroize 1.9.0
+  License:  Apache-2.0 OR MIT
+  Authors:  The RustCrypto Project Developers
+  Source:   https://github.com/RustCrypto/utils
+
+zerotrie 0.2.5
+  License:  Unicode-3.0
+  Authors:  The ICU4X Project Developers
+  Source:   https://github.com/unicode-org/icu4x
+
+zerovec 0.11.8
+  License:  Unicode-3.0
+  Authors:  The ICU4X Project Developers
+  Source:   https://github.com/unicode-org/icu4x
+
+zerovec-derive 0.11.6
+  License:  Unicode-3.0
+  Authors:  Manish Goregaokar <manishsmail@gmail.com>
+  Source:   https://github.com/unicode-org/icu4x
+
+zlib-rs 0.6.8
+  License:  Zlib
+  Authors:  N/A
+  Source:   https://github.com/trifectatechfoundation/zlib-rs
+
+zmij 1.0.23
+  License:  MIT
+  Authors:  David Tolnay <dtolnay@gmail.com>
+  Source:   https://github.com/dtolnay/zmij
+
+zstd 0.13.6
+  License:  BSD-3-Clause
+  Authors:  Alexandre Bury <alexandre.bury@gmail.com>
+  Source:   https://github.com/gyscos/zstd-rs
+
+zstd-safe 7.4.2
+  License:  BSD-3-Clause
+  Authors:  Alexandre Bury <alexandre.bury@gmail.com>
+  Source:   https://github.com/gyscos/zstd-rs
+
+zstd-sys 2.2.0+zstd.1.6.0
+  License:  BSD-3-Clause AND BSD-2-Clause
+  Authors:  Alexandre Bury <alexandre.bury@gmail.com>
+  Source:   https://github.com/gyscos/zstd-rs

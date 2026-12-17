@@ -120,5 +120,15 @@ Config precedence is env > `~/.castor/config.json` > defaults; the file is stric
 
 - [usecastor.dev](https://usecastor.dev) and the benchmark write-up at [usecastor.dev/proof](https://usecastor.dev/proof/)
 - [SECURITY.md](https://github.com/usecastor/castor/blob/main/SECURITY.md): containment model, sandbox knobs, vulnerability reporting
-- [CONTRIBUTING.md](https://github.com/usecastor/castor/blob/main/CONTRIBUTING.md): development workflow and PR requirements
-- [LICENSE](https://github.com/usecastor/castor/blob/main/LICENSE): AGPL-3.0; commercial licensing in [LICENSE-COMMERCIAL.md](https://github.com/usecastor/castor/blob/main/LICENSE-COMMERCIAL.md)
+- [CONTRIBUTING.md](https://github.com/usecastor/castor/blob/main/CONTRIBUTING.md): development workflow, CLA, and PR requirements
+- [LICENSE](https://github.com/usecastor/castor/blob/main/LICENSE): AGPL-3.0-only; commercial licensing in [LICENSE-COMMERCIAL.md](https://github.com/usecastor/castor/blob/main/LICENSE-COMMERCIAL.md)
+
+## License
+
+Copyright (c) 2026 Muhammad Abdullah Ali (@ApatheticMioz)
+
+Castor is free software licensed under the **GNU Affero General Public License v3.0 only** (see [LICENSE](https://github.com/usecastor/castor/blob/main/LICENSE)). Alternative commercial licenses are available for organizations that cannot meet AGPL-3.0 terms — see [LICENSE-COMMERCIAL.md](https://github.com/usecastor/castor/blob/main/LICENSE-COMMERCIAL.md).
+
+Castor is an autonomous coding agent: it executes shell commands, file writes, and network requests on your behalf within configurable sandbox boundaries — review its actions and outputs, and keep credentials scoped accordingly.
+
+All third-party product names and trademarks are the property of their respective owners; usecastor is not affiliated with or endorsed by them.

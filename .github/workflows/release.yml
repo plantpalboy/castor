@@ -136,7 +136,10 @@ jobs:
         run: |
           mkdir -p dist
           ARCHIVE="castor-v${{ steps.meta.outputs.version }}-linux-x64.tar.gz"
-          tar -czf "dist/${ARCHIVE}" -C target/release castor
+          mkdir -p dist/stage
+          cp target/release/castor dist/stage/
+          cp LICENSE LICENSE-COMMERCIAL.md NOTICE THIRD-PARTY-LICENSES.txt dist/stage/
+          tar -czf "dist/${ARCHIVE}" -C dist/stage castor LICENSE LICENSE-COMMERCIAL.md NOTICE THIRD-PARTY-LICENSES.txt
           (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
 
       - name: Package Windows archive
@@ -145,7 +148,10 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $archive = "castor-v${{ steps.meta.outputs.version }}-win32-x64.zip"
-          Compress-Archive -Path "target/release/castor.exe" -DestinationPath "dist/$archive" -Force
+          New-Item -ItemType Directory -Force -Path dist/stage | Out-Null
+          Copy-Item "target/release/castor.exe" dist/stage/
+          Copy-Item LICENSE, LICENSE-COMMERCIAL.md, NOTICE, THIRD-PARTY-LICENSES.txt dist/stage/
+          Compress-Archive -Path (Get-ChildItem dist/stage | ForEach-Object FullName) -DestinationPath "dist/$archive" -Force
           $hash = (Get-FileHash -Path "dist/$archive" -Algorithm SHA256).Hash.ToLowerInvariant()
           $shaPath = Join-Path (Resolve-Path "dist").Path "$archive.sha256"
           [System.IO.File]::WriteAllText($shaPath, "$hash  $archive`n")

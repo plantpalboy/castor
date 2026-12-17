@@ -77,8 +77,10 @@ allow = [
     "Unicode-3.0",
     "CC0-1.0",
     "Zlib",
+    # Root `castor` crate is AGPL-3.0-only; cargo-deny checks workspace
+    # members against this allow list ([licenses.private].ignore = false),
+    # so AGPL must stay. No third-party copyleft license is allowed.
     "AGPL-3.0-only",
-    "GPL-3.0-or-later",
     "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.8

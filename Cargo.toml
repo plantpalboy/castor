@@ -1,8 +1,9 @@
 [package]
 name = "castor"
-version = "2.1.0"
+version = "2.1.1"
 edition = "2024"
 license = "AGPL-3.0-only"
+authors = ["Muhammad Abdullah Ali (@ApatheticMioz) <abdullah@usecastor.dev>"]
 description = "Castor: Rust MCP toolchain"
 repository = "https://github.com/usecastor/castor"
 homepage = "https://usecastor.dev"
@@ -79,7 +80,7 @@ thiserror = "2.0.21"
 regex = "1"
 schemars = "1.2.2"
 async-trait = "0.1.92"
-html2md = "0.2"
+mdream = "2.3"
 chrono = "0.4"
 humantime = "2.1"
 # Capability-rooted file access (openat-anchored opens) for the sandbox's

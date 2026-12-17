@@ -193,8 +193,17 @@ We use [Conventional Commits](https://www.conventionalcommits.org/):
 - `perf:` performance optimizations (latency, VRAM, throughput).
 - `ci:` / `chore:` / `build:` for infrastructure, housekeeping, and packaging.
 
+### Contributor License Agreement (CLA)
+
+All contributions require signing the [Contributor License Agreement](https://github.com/usecastor/.github/blob/main/CLA.md).
+
+- **You keep your copyright.** The CLA is not a copyright transfer.
+- Signing grants Muhammad Abdullah Ali (@ApatheticMioz), operating as usecastor, and his successors and assigns (including any successor legal entity) a perpetual, transferable license to distribute your contributions under both AGPL-3.0-only and alternative commercial licenses. This is what keeps Castor AGPL-3.0-only for the community while making commercial licensing (see [LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md)) legally possible.
+- PRs from unsigned contributors cannot be merged.
+
 ### PR Checklist
 Before requesting review, confirm:
+- [ ] You have signed the [CLA](https://github.com/usecastor/.github/blob/main/CLA.md).
 - [ ] `cargo test --all-features` is 100% green.
 - [ ] `cargo clippy --all-targets --all-features -- -D warnings` passes with zero warnings.
 - [ ] `cargo fmt -- --check` passes cleanly.
