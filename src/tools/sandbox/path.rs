@@ -124,8 +124,17 @@ pub(crate) fn membership(path: &Path, canonical_root: &Path, root_is_ci: bool) -
 
 /// Public seam for [`volume_is_case_insensitive`] (used by
 /// `SandboxPolicy` at construction to precompute root verdicts).
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn volume_is_case_insensitive_pub(root: &Path) -> bool {
     volume_is_case_insensitive(root)
+}
+
+/// Conservative fallback for platforms without a probe (e.g. macOS): treat
+/// the store as case-sensitive. This only ever narrows matched spellings —
+/// the same direction the Linux probe's no-letters default errs.
+#[cfg(not(any(windows, target_os = "linux")))]
+pub(crate) fn volume_is_case_insensitive_pub(_root: &Path) -> bool {
+    false
 }
 
 /// Forward-slash, lowercased form of a path (Windows separators normalized to
