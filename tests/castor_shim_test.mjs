@@ -43,7 +43,22 @@ test("expectedAsset maps supported platforms and rejects unsupported ones", () =
     format: "zip",
   });
 
-  assert.equal(expectedAsset("darwin", "arm64", "1.5.0"), null);
+  assert.deepEqual(expectedAsset("darwin", "arm64", "1.5.0"), {
+    target: "darwin-arm64",
+    archiveName: "castor-v1.5.0-darwin-arm64.tar.gz",
+    sha256Name: "castor-v1.5.0-darwin-arm64.tar.gz.sha256",
+    binaryName: "castor",
+    format: "tar.gz",
+  });
+
+  assert.deepEqual(expectedAsset("darwin", "x64", "1.5.0"), {
+    target: "darwin-x64",
+    archiveName: "castor-v1.5.0-darwin-x64.tar.gz",
+    sha256Name: "castor-v1.5.0-darwin-x64.tar.gz.sha256",
+    binaryName: "castor",
+    format: "tar.gz",
+  });
+
   assert.equal(expectedAsset("linux", "arm64", "1.5.0"), null);
 });
 

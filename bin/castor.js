@@ -46,6 +46,16 @@ export function pickNewest(paths) {
 }
 
 export function expectedAsset(platform, arch, version) {
+  if (platform === "darwin" && (arch === "arm64" || arch === "x64")) {
+    const archiveName = `castor-v${version}-darwin-${arch}.tar.gz`;
+    return {
+      target: `darwin-${arch}`,
+      archiveName,
+      sha256Name: `${archiveName}.sha256`,
+      binaryName: "castor",
+      format: "tar.gz",
+    };
+  }
   if (arch !== "x64") return null;
   if (platform === "linux") {
     const archiveName = `castor-v${version}-linux-x64.tar.gz`;

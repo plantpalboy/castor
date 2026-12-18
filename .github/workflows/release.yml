@@ -93,6 +93,10 @@ jobs:
             target: linux-x64
           - os: windows-latest
             target: win32-x64
+          - os: macos-14
+            target: darwin-arm64
+          - os: macos-14
+            target: darwin-x64
     steps:
       - name: Configure git line endings
         shell: bash
@@ -126,9 +130,18 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
+      - name: Install Rust cross target (darwin-x64)
+        if: matrix.target == 'darwin-x64'
+        run: rustup target add x86_64-apple-darwin
+
       - name: Build release binary
         shell: bash
-        run: cargo build --release --locked
+        run: |
+          if [ "${{ matrix.target }}" = "darwin-x64" ]; then
+            cargo build --release --locked --target x86_64-apple-darwin
+          else
+            cargo build --release --locked
+          fi
 
       - name: Package Linux archive
         if: matrix.target == 'linux-x64'
@@ -141,6 +154,24 @@ jobs:
           cp LICENSE LICENSE-COMMERCIAL.md NOTICE THIRD-PARTY-LICENSES.txt dist/stage/
           tar -czf "dist/${ARCHIVE}" -C dist/stage castor LICENSE LICENSE-COMMERCIAL.md NOTICE THIRD-PARTY-LICENSES.txt
           (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          rm -rf dist/stage
+
+      - name: Package macOS archive
+        if: startsWith(matrix.target, 'darwin')
+        shell: bash
+        run: |
+          mkdir -p dist
+          ARCHIVE="castor-v${{ steps.meta.outputs.version }}-${{ matrix.target }}.tar.gz"
+          if [ "${{ matrix.target }}" = "darwin-x64" ]; then
+            BIN="target/x86_64-apple-darwin/release/castor"
+          else
+            BIN="target/release/castor"
+          fi
+          mkdir -p dist/stage
+          cp "$BIN" dist/stage/castor
+          cp LICENSE LICENSE-COMMERCIAL.md NOTICE THIRD-PARTY-LICENSES.txt dist/stage/
+          tar -czf "dist/${ARCHIVE}" -C dist/stage castor LICENSE LICENSE-COMMERCIAL.md NOTICE THIRD-PARTY-LICENSES.txt
+          (cd dist && shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
           rm -rf dist/stage
 
       - name: Package Windows archive
