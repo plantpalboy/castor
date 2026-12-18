@@ -1,6 +1,7 @@
 {
   "name": "mcp-castor",
-  "version": "2.1.1",
+  "version": "2.1.11",
+  "mcpName": "io.github.usecastor/castor",
   "author": "Muhammad Abdullah Ali (@ApatheticMioz) <abdullah@usecastor.dev>",
   "description": "Local-first Rust MCP coding harness. A cloud peer plans and reviews; a sandboxed local coworker executes. Works with any OpenAI-compatible serving engine: Seppia, llama.cpp, llamAmpere, vLLM, SGLang, LM Studio, Ollama, Strata.",
   "type": "module",

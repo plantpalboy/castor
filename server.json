@@ -1,0 +1,23 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.usecastor/castor",
+  "title": "Castor",
+  "description": "Local-first Rust MCP coding harness: cloud peer plans, sandboxed local coworker executes.",
+  "version": "2.1.11",
+  "websiteUrl": "https://usecastor.dev",
+  "repository": {
+    "url": "https://github.com/usecastor/castor",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "mcp-castor",
+      "version": "2.1.11",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

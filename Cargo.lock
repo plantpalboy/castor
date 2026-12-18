@@ -385,7 +385,7 @@ dependencies = [
 
 [[package]]
 name = "castor"
-version = "2.1.1"
+version = "2.1.11"
 dependencies = [
  "ast-grep-core",
  "ast-grep-language",

@@ -244,10 +244,22 @@ jobs:
         run: |
           PKG_VERSION="$(node -p "JSON.parse(require('fs').readFileSync('package.json', 'utf8')).version")"
           CARGO_VERSION="$(grep -m1 '^version' Cargo.toml | sed -e 's/version[[:space:]]*=//g' -e 's/[[:space:]]//g' -e 's/"//g')"
-          echo "package.json: $PKG_VERSION"
-          echo "Cargo.toml:   $CARGO_VERSION"
+          SERVER_VERSION="$(node -p "JSON.parse(require('fs').readFileSync('server.json', 'utf8')).version")"
+          SERVER_PKG_VERSION="$(node -p "JSON.parse(require('fs').readFileSync('server.json', 'utf8')).packages[0].version")"
+          echo "package.json:        $PKG_VERSION"
+          echo "Cargo.toml:          $CARGO_VERSION"
+          echo "server.json:         $SERVER_VERSION"
+          echo "server.json package: $SERVER_PKG_VERSION"
           if [ "$PKG_VERSION" != "$CARGO_VERSION" ]; then
             echo "::error::Version lock broken: package.json ($PKG_VERSION) != Cargo.toml ($CARGO_VERSION)"
+            exit 1
+          fi
+          if [ "$PKG_VERSION" != "$SERVER_VERSION" ]; then
+            echo "::error::Version lock broken: package.json ($PKG_VERSION) != server.json ($SERVER_VERSION)"
+            exit 1
+          fi
+          if [ "$PKG_VERSION" != "$SERVER_PKG_VERSION" ]; then
+            echo "::error::Version lock broken: package.json ($PKG_VERSION) != server.json packages[0] ($SERVER_PKG_VERSION)"
             exit 1
           fi
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
@@ -308,3 +320,35 @@ jobs:
             -H "X-GitHub-Api-Version: 2022-11-28" \
             https://api.github.com/repos/usecastor/usecastor.github.io/dispatches \
             -d "{\"event_type\":\"castor-release\",\"client_payload\":{\"tag\":\"$TAG\",\"version\":\"$VERSION\"}}"
+
+  publish-mcp-registry:
+    name: Publish to Official MCP Registry
+    needs: [publish]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download mcp-publisher
+        run: |
+          curl -sL https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_linux_amd64.tar.gz | tar xz
+
+      - name: Login via GitHub OIDC
+        run: ./mcp-publisher login github-oidc
+
+      - name: Publish to Official MCP Registry (with retries)
+        run: |
+          for i in $(seq 1 6); do
+            if ./mcp-publisher publish; then
+              echo "Published to Official MCP Registry on attempt $i"
+              exit 0
+            fi
+            echo "publish attempt $i failed (npm registry propagation lag?); retrying in 45s"
+            sleep 45
+          done
+          exit 1
