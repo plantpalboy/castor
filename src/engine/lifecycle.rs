@@ -896,6 +896,7 @@ impl EngineLifecycle {
     /// both the recorded pid and this process.
     /// Effective engine port: the loopback port named by `base_url` when the
     /// URL parses to a loopback host, else `config.ports.engine`.
+    #[cfg(any(windows, test))]
     fn effective_engine_port(&self) -> u16 {
         if let Some(base) = self.config.base_url.as_deref()
             && let Ok(url) = reqwest::Url::parse(base)
