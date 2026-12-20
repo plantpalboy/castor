@@ -250,8 +250,7 @@ impl Locks {
         };
 
         // 2. Exists: reject if still active.
-        let mut stale: Option<LockInfo> = None;
-        if let Some(info) = read_lock_stable(&path) {
+        let stale: Option<LockInfo> = if let Some(info) = read_lock_stable(&path) {
             if is_held(&info) {
                 return Ok(AcquireResult::HeldBy { pid: info.pid });
             }
@@ -262,8 +261,37 @@ impl Locks {
             if info.pid == 0 && now.saturating_sub(info.held_at) < LOCK_CREATION_GRACE_MS {
                 return Ok(AcquireResult::HeldBy { pid: 0 });
             }
-            stale = Some(info);
-        }
+            Some(info)
+        } else {
+            // The file is missing or persistently unreadable (zero-byte,
+            // corrupt JSON, NUL-filled). Distinguish a racer gap (NotFound)
+            // from corrupt garbage left on disk: the former is reported as
+            // held, the latter self-heals once its mtime is older than the
+            // in-creation grace window.
+            match fs::metadata(&path) {
+                Err(_) => return Ok(AcquireResult::HeldBy { pid: 0 }),
+                Ok(meta) => {
+                    let mtime_ms = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    if now.saturating_sub(mtime_ms) < LOCK_CREATION_GRACE_MS {
+                        return Ok(AcquireResult::HeldBy { pid: 0 });
+                    }
+                    // Treat the corrupt file as a stale pid-0 record stamped
+                    // with its mtime so it flows through the normal
+                    // tombstone-rename + exclusive-create reclaim path.
+                    Some(LockInfo {
+                        pid: 0,
+                        held_at: mtime_ms,
+                        ttl_ms: 0,
+                        scope: None,
+                    })
+                }
+            }
+        };
         let Some(stale) = stale else {
             // No lockfile at all: a racer created (or removed) one in the
             // gap — report it as held rather than racing the create below.
@@ -865,6 +893,41 @@ mod tests {
             "empty recent lockfile must be treated as in-creation, got {res:?}"
         );
         assert!(path.exists(), "the creator's file must not be touched");
+    }
+
+    #[test]
+    fn corrupt_or_nul_lockfile_is_reclaimed_after_grace() {
+        let (dir, _guard) = tmp_dir();
+        let locks = Locks::new(&dir);
+        let cases: [(&str, Vec<u8>); 3] = [
+            ("zero_byte", Vec::new()),
+            ("nul_filled", vec![0u8; 67]),
+            ("invalid_json", b"{not valid json".to_vec()),
+        ];
+        for (name, content) in cases {
+            let path = locks.path(name);
+            std::fs::write(&path, &content).unwrap();
+            // Backdate the file mtime beyond the in-creation grace window.
+            let backdated = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(backdated)
+                .unwrap();
+            let res = locks.acquire(name, 60_000).unwrap();
+            assert_eq!(
+                res,
+                AcquireResult::Acquired,
+                "backdated corrupt lockfile {name} must be reclaimed"
+            );
+            let info = read_lock(&path).unwrap().unwrap();
+            assert_eq!(info.pid, std::process::id(), "{name}: fresh valid pid");
+            assert!(
+                dir.join(format!("{name}.lock.tombstone")).exists(),
+                "{name}: corrupt lockfile must be moved to a tombstone"
+            );
+        }
     }
 
     #[test]
