@@ -189,21 +189,37 @@ pub fn resolve_deadline(spec: &JobSpec) -> Option<std::time::Duration> {
         .map(std::time::Duration::from_millis)
 }
 
-/// Probe the workspace repository's HEAD commit and dirty state without blocking
-/// worker launch. Returns `(None, None)` immediately when `.git` is absent, or
-/// runs `rev-parse HEAD` and `status --porcelain --untracked-files=no`
+/// Probe the repository containing `cwd`'s HEAD commit and dirty state
+/// without blocking worker launch. `cwd` is the dispatch's explicit working
+/// directory and may be a nested subdirectory of a git repo: containment is
+/// checked with `rev-parse --is-inside-work-tree` (not a `.git` marker on
+/// `cwd` itself), and the dirty check is scoped with `-- .` so changes in
+/// unrelated sibling directories do not mark a clean subdir dirty. Returns
+/// `(None, None)` when `cwd` is not inside a work tree, or runs
+/// `rev-parse HEAD` and `status --porcelain --untracked-files=no -- .`
 /// concurrently with a 1500 ms wall-clock budget.
 pub async fn probe_git_provenance(
-    workspace_root: &std::path::Path,
+    cwd: &std::path::Path,
 ) -> (Option<String>, Option<bool>) {
-    if !workspace_root.join(".git").exists() {
-        return (None, None);
+    let inside = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await;
+    match inside {
+        Ok(out)
+            if out.status.success()
+                && String::from_utf8_lossy(&out.stdout).trim() == "true" => {}
+        _ => return (None, None),
     }
 
     let head_fut = async {
         tokio::process::Command::new("git")
             .arg("-C")
-            .arg(workspace_root)
+            .arg(cwd)
             .args(["rev-parse", "HEAD"])
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true)
@@ -213,8 +229,8 @@ pub async fn probe_git_provenance(
     let status_fut = async {
         tokio::process::Command::new("git")
             .arg("-C")
-            .arg(workspace_root)
-            .args(["status", "--porcelain", "--untracked-files=no"])
+            .arg(cwd)
+            .args(["status", "--porcelain", "--untracked-files=no", "--", "."])
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true)
             .output()
@@ -245,34 +261,6 @@ pub async fn probe_git_provenance(
     };
 
     (base_commit, git_dirty)
-}
-
-/// Canonicalize the workspace root by walking up from the provided path
-/// to find the repository boundary (.git, Cargo.toml, package.json).
-/// Falls back to the provided path if no root marker is found.
-pub fn find_workspace_root(p: &std::path::Path) -> std::path::PathBuf {
-    let mut cur = if p.is_file() {
-        p.parent().unwrap_or(p).to_path_buf()
-    } else {
-        p.to_path_buf()
-    };
-    loop {
-        if cur.join(".git").exists()
-            || cur.join("Cargo.toml").exists()
-            || cur.join("package.json").exists()
-        {
-            return cur;
-        }
-        if let Some(parent) = cur.parent() {
-            if parent == cur {
-                break;
-            }
-            cur = parent.to_path_buf();
-        } else {
-            break;
-        }
-    }
-    p.to_path_buf()
 }
 
 /// Build the worker system prompt in strict low-churn → high-churn KV prefix
@@ -835,7 +823,14 @@ pub async fn run_job_with_engine(
     //    filesystem (workspace root, skills, skeleton) — no engine call and
     //    no lease is taken, so it never blocks dispatch.
     let host_raw_path = crate::platform::to_host_path(&spec.cwd);
-    let workspace_root = find_workspace_root(&host_raw_path);
+    // Anchor strictly to the dispatch's explicit cwd: never walk up to a
+    // parent `.git`/`Cargo.toml`/`package.json` boundary, which would widen
+    // the sandbox roots, the prompt skeleton, and git provenance beyond the
+    // caller's stated scope. Operators who want repo-wide access pass the
+    // repo root as `cwd` or use `sandbox_extra_read_paths` /
+    // `sandbox_extra_write_paths`.
+    let workspace_root =
+        dunce::canonicalize(&host_raw_path).unwrap_or_else(|_| host_raw_path.clone());
 
     // Discover and index skills (the highest-churn part of the prefix).
     let skill_dirs = [
@@ -2842,6 +2837,59 @@ mod tests {
         // Modifying a tracked file flips git_dirty to Some(true).
         std::fs::write(repo.path().join("tracked.txt"), "v2\n").unwrap();
         let (head2, dirty2) = probe_git_provenance(repo.path()).await;
+        assert_eq!(head2, head);
+        assert_eq!(dirty2, Some(true));
+    }
+
+    /// A nested `cwd` inside a git repo is probed through the repo that
+    /// contains it (not a `.git` marker on the subdir itself), and the
+    /// dirty check is scoped with `-- .`: a dirty sibling must not mark a
+    /// clean subdir dirty, while a change inside the subdir must.
+    #[tokio::test]
+    async fn probe_git_provenance_from_subdir_scopes_dirty_to_subdir() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let run_git = |dir: &std::path::Path, args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .status()
+                .expect("git command should run");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(root, &["init"]);
+        run_git(root, &["config", "user.email", "castor@example.com"]);
+        run_git(root, &["config", "user.name", "Castor Test"]);
+        std::fs::write(root.join("sibling.txt"), "sibling v1\n").unwrap();
+        let sub = root.join("a").join("b").join("task1");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("tracked.txt"), "v1\n").unwrap();
+        run_git(root, &["add", "sibling.txt", "a/b/task1/tracked.txt"]);
+        run_git(root, &["commit", "-m", "initial"]);
+
+        // Dirty only the sibling: the subdir is clean.
+        std::fs::write(root.join("sibling.txt"), "sibling v2\n").unwrap();
+        let (head, dirty) = probe_git_provenance(&sub).await;
+        assert!(
+            head.as_ref()
+                .is_some_and(|s| s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit())),
+            "expected 40-char SHA from subdir probe, got {head:?}"
+        );
+        assert_eq!(
+            dirty,
+            Some(false),
+            "sibling dirt must not mark a clean subdir dirty"
+        );
+
+        // An untracked file inside the subdir does not mark dirty either
+        // (--untracked-files=no).
+        std::fs::write(sub.join("untracked.txt"), "temp\n").unwrap();
+        assert_eq!(probe_git_provenance(&sub).await.1, Some(false));
+
+        // Modifying a tracked file inside the subdir flips dirty.
+        std::fs::write(sub.join("tracked.txt"), "v2\n").unwrap();
+        let (head2, dirty2) = probe_git_provenance(&sub).await;
         assert_eq!(head2, head);
         assert_eq!(dirty2, Some(true));
     }

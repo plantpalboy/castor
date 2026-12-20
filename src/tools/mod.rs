@@ -1062,6 +1062,96 @@ mod tests {
         }
     }
 
+    /// The worker anchors the executor at the dispatch's explicit `cwd`
+    /// (canonicalized, no walk-up to a parent `.git`/`Cargo.toml`), so an
+    /// executor rooted at a subdirectory of a parent repo must deny
+    /// `list_dir`/`read_file`/`write_file` against the parent and `../`
+    /// escapes, while normal relative and in-cwd operations keep working.
+    #[tokio::test]
+    async fn executor_rooted_at_subdir_denies_parent_escapes() {
+        let (parent, _guard) = temp_workspace();
+        std::fs::create_dir_all(parent.join(".git")).unwrap();
+        std::fs::write(parent.join("parent.txt"), "parent-secret\n").unwrap();
+        let sub = parent.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("marker.txt"), "hello-sub\n").unwrap();
+
+        let executor = CompositeExecutor::new(&sub, None).expect("failed to create executor");
+        let parent_slash = parent.display().to_string().replace('\\', "/");
+
+        // In-cwd relative read and listing work.
+        let in_cwd = executor
+            .execute("read_file", r#"{"path":"marker.txt"}"#)
+            .await
+            .expect("in-cwd relative read must succeed");
+        assert!(in_cwd.text.contains("hello-sub"), "{in_cwd:?}");
+        let listed = executor
+            .execute("list_dir", r#"{"path":"."}"#)
+            .await
+            .expect("in-cwd list_dir must succeed");
+        assert!(listed.text.contains("marker.txt"), "{listed:?}");
+
+        // Absolute parent paths are denied (read and list).
+        let parent_abs = json!({"path": parent_slash}).to_string();
+        assert!(
+            matches!(
+                executor.execute("list_dir", &parent_abs).await,
+                Err(ToolError::Execute { .. })
+            ),
+            "list_dir(parent) must be denied for a subdir-rooted executor"
+        );
+        let parent_file = json!({"path": format!("{parent_slash}/parent.txt")}).to_string();
+        assert!(
+            matches!(
+                executor.execute("read_file", &parent_file).await,
+                Err(ToolError::Execute { .. })
+            ),
+            "read_file(parent/parent.txt) must be denied"
+        );
+
+        // `../` escapes are denied for reads, lists, and writes.
+        assert!(
+            matches!(
+                executor.execute("read_file", r#"{"path":"../parent.txt"}"#).await,
+                Err(ToolError::Execute { .. })
+            ),
+            "read_file(../parent.txt) must be denied"
+        );
+        assert!(
+            matches!(
+                executor.execute("list_dir", r#"{"path":".."}"#).await,
+                Err(ToolError::Execute { .. })
+            ),
+            "list_dir(..) must be denied"
+        );
+        assert!(
+            matches!(
+                executor
+                    .execute(
+                        "write_file",
+                        r#"{"path":"../escape.txt","content":"escaped"}"#,
+                    )
+                    .await,
+                Err(ToolError::Execute { .. })
+            ),
+            "write_file(../escape.txt) must be denied"
+        );
+        assert!(!parent.join("escape.txt").exists(), "escape write landed");
+
+        // In-cwd writes still land.
+        executor
+            .execute(
+                "write_file",
+                r#"{"path":"edited.txt","content":"in-sub"}"#,
+            )
+            .await
+            .expect("in-cwd write must succeed");
+        assert_eq!(
+            std::fs::read_to_string(sub.join("edited.txt")).unwrap(),
+            "in-sub"
+        );
+    }
+
     #[tokio::test]
     async fn composite_executor_executes_fs_and_bash() {
         let (ws, _guard) = temp_workspace();

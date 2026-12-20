@@ -6,7 +6,7 @@
 //! `## Commands Executed` receipt to the worker's final text. Read-only
 //! tasks (no workspace changes) omit the diff section entirely.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use serde_json::Value;
@@ -29,12 +29,16 @@ const CACHE_DIRS: [&str; 5] = [
 ];
 
 /// Pre-dispatch workspace baseline: whether git answered, plus the baseline
-/// untracked set. `None` (or `untracked == None`) means "skip git cleanly".
+/// untracked set scoped to `cwd`'s subtree (`-- .`). `None` (or
+/// `untracked == None`) means "skip git cleanly".
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Baseline {
     /// `Some` only when git is available and `cwd` sits inside a repo.
     pub repo: bool,
-    /// Baseline untracked paths (repo-relative); `None` when unavailable.
+    /// Baseline untracked paths (git-toplevel-relative, scoped to `cwd`'s
+    /// subtree); `None` when unavailable. Porcelain v1 paths are
+    /// toplevel-relative even when `git -C <subdir>` is run, so these must
+    /// be resolved against the repo toplevel, never against `cwd`.
     pub untracked: Option<Vec<String>>,
 }
 
@@ -58,7 +62,7 @@ impl Baseline {
         let untracked_out = match Command::new("git")
             .arg("-C")
             .arg(cwd)
-            .args(["status", "--porcelain", "--untracked-files=all"])
+            .args(["status", "--porcelain", "--untracked-files=all", "--", "."])
             .output()
         {
             Ok(o) if o.status.success() => o.stdout,
@@ -104,17 +108,46 @@ fn git(cwd: &Path, args: &[&str]) -> Option<String> {
     }
 }
 
+/// The git toplevel containing `cwd`, or `None` when `cwd` is not inside a
+/// work tree. Porcelain paths and `git diff` headers are toplevel-relative,
+/// so callers resolve them against this root, never against `cwd` itself.
+fn repo_toplevel(cwd: &Path) -> Option<PathBuf> {
+    let out = git(cwd, &["rev-parse", "--show-toplevel"])?;
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
+}
+
+/// Whether `rel` is a safe, repo-relative path: relative, with no `..`
+/// component. Guards every `toplevel.join(rel)` on git-supplied paths so a
+/// malformed or hostile porcelain entry can never escape the repo root.
+fn is_safe_repo_relative(rel: &str) -> bool {
+    let p = Path::new(rel);
+    !p.is_absolute()
+        && !p
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+}
+
 /// Bounded unified diff of one newly created text file (`/dev/null` vs the
 /// file), with the noisy `diff --git`/`index` headers stripped. `None` for
-/// binary or non-UTF-8 content.
-fn new_file_preview(cwd: &Path, rel: &str) -> Option<String> {
-    let bytes = std::fs::read(cwd.join(rel)).ok()?;
+/// binary or non-UTF-8 content. `rel` is toplevel-relative (see
+/// [`Baseline::untracked`]), so it is resolved against `toplevel`, not
+/// against a subdirectory `cwd`.
+fn new_file_preview(toplevel: &Path, rel: &str) -> Option<String> {
+    if !is_safe_repo_relative(rel) {
+        return None;
+    }
+    let bytes = std::fs::read(toplevel.join(rel)).ok()?;
     if bytes.contains(&0) || String::from_utf8(bytes).is_err() {
         return None;
     }
     let out = Command::new("git")
         .arg("-C")
-        .arg(cwd)
+        .arg(toplevel)
         .args([
             "--no-pager",
             "diff",
@@ -365,27 +398,40 @@ pub fn format_commands_section(entries: &[CommandEntry]) -> String {
 }
 
 /// Build the `## Workspace Diff` section for a completed task in the git repo
-/// at `cwd`, compared against the pre-dispatch baseline. Returns an empty
-/// string only when the working tree is genuinely read-only — no tracked
-/// changes and no new untracked files — or git is unavailable, so zero tokens
-/// are spent on the section. A follow-up or correction slice over an already
-/// dirty repo still reports the ground-truth `git diff HEAD` state so the
-/// orchestrator can verify what remains modified after any edit or revert.
+/// containing `cwd`, compared against the pre-dispatch baseline. The status
+/// and `diff HEAD` queries are scoped to `cwd`'s subtree (`-- .`), so when
+/// `cwd` is a nested subdirectory of a repo, unrelated sibling changes are
+/// excluded; when `cwd` is the repo root, `-- .` is a no-op. Returns an
+/// empty string only when the `cwd` subtree is genuinely read-only — no
+/// tracked changes and no new untracked files — or git is unavailable, so
+/// zero tokens are spent on the section. A follow-up or correction slice
+/// over an already dirty `cwd` subtree still reports the ground-truth
+/// `git diff HEAD -- .` state so the orchestrator can verify what remains
+/// modified after any edit or revert.
 pub fn build_workspace_diff_section(cwd: &Path, baseline: &Baseline) -> String {
     if !baseline.repo {
         return String::new();
     }
-    let status = match git(cwd, &["status", "--porcelain", "--untracked-files=all"]) {
+    let status = match git(
+        cwd,
+        &["status", "--porcelain", "--untracked-files=all", "--", "."],
+    ) {
         Some(s) => s,
         None => return String::new(),
     };
+    // Porcelain paths are toplevel-relative even for a subdirectory `cwd`
+    // (verified empirically), so resolve every path below against the
+    // toplevel — never `cwd.join(path)`, which would double-join a
+    // subdirectory. Fall back to `cwd` only if the toplevel probe fails
+    // (status just succeeded, so this is defensive).
+    let toplevel = repo_toplevel(cwd).unwrap_or_else(|| cwd.to_path_buf());
     // Changed set = current status minus the pristine baseline snapshot:
     // files this task touched that were not already dirty/untracked at
     // dispatch. New untracked files (outside cache dirs) count even when the
     // task did not create them, so a fresh file is never invisible.
     let changed: Vec<String> = status
         .lines()
-        .filter(|l| !is_cache_path(Path::new(l.get(3..).unwrap_or(""))))
+        .filter(|l| !is_cache_path(&toplevel.join(l.get(3..).unwrap_or(""))))
         .filter(|l| {
             !baseline
                 .untracked
@@ -394,14 +440,14 @@ pub fn build_workspace_diff_section(cwd: &Path, baseline: &Baseline) -> String {
         })
         .map(|l| l.to_string())
         .collect();
-    // Ground truth of the whole working tree: tracked changes against HEAD
+    // Ground truth of the `cwd` subtree: tracked changes against HEAD
     // (not just this task's own writes) plus any new untracked file. This is
-    // what makes a follow-up slice over an already-dirty repo still report
-    // the real workspace state; the section is omitted only when BOTH are
+    // what makes a follow-up slice over an already-dirty subtree still
+    // report the real state; the section is omitted only when BOTH are
     // empty (genuinely read-only).
     let head_diff = git(
         cwd,
-        &["--no-pager", "diff", "--no-color", "--no-ext-diff", "HEAD"],
+        &["--no-pager", "diff", "--no-color", "--no-ext-diff", "HEAD", "--", "."],
     )
     .unwrap_or_default();
     let has_new_untracked = changed.iter().any(|l| l.starts_with("??"));
@@ -417,7 +463,7 @@ pub fn build_workspace_diff_section(cwd: &Path, baseline: &Baseline) -> String {
     let status_lines: Vec<&str> = if changed.is_empty() && !head_diff.trim().is_empty() {
         status
             .lines()
-            .filter(|l| !is_cache_path(Path::new(l.get(3..).unwrap_or(""))))
+            .filter(|l| !is_cache_path(&toplevel.join(l.get(3..).unwrap_or(""))))
             .collect()
     } else {
         changed.iter().map(String::as_str).collect()
@@ -439,17 +485,20 @@ pub fn build_workspace_diff_section(cwd: &Path, baseline: &Baseline) -> String {
     // staged and unstaged changes in one pass, and pre-existing changes the
     // baseline could not know about).
     let mut diff = head_diff;
-    // No-index preview of each newly created untracked text file.
+    // No-index preview of each newly created untracked text file. `path` is
+    // toplevel-relative, so resolve it against `toplevel` (never `cwd`)
+    // and refuse `..`-escaping entries outright.
     for l in &changed {
         let path = l.get(3..).unwrap_or("");
         if !l.starts_with("??")
-            || std::fs::metadata(cwd.join(path))
+            || !is_safe_repo_relative(path)
+            || std::fs::metadata(toplevel.join(path))
                 .map(|m| !m.is_file())
                 .unwrap_or(true)
         {
             continue;
         }
-        if let Some(text) = new_file_preview(cwd, path) {
+        if let Some(text) = new_file_preview(&toplevel, path) {
             if !diff.is_empty() {
                 diff.push('\n');
             }
@@ -589,6 +638,67 @@ mod tests {
         let untracked = b.untracked.unwrap();
         assert!(untracked.iter().any(|p| p == "new.txt"), "{untracked:?}");
         assert!(!untracked.iter().any(|p| p.contains("__pycache__")));
+    }
+
+    /// From a nested `cwd` inside a git repo, the baseline and the diff
+    /// section are scoped to the `cwd` subtree (`-- .`): a dirty sibling
+    /// must be invisible, while a modified tracked file and a new untracked
+    /// file inside the subdir must be reported. Porcelain paths are
+    /// toplevel-relative, so the new-file preview must resolve against the
+    /// repo toplevel, not `cwd` (a `cwd.join(path)` would double-join).
+    #[test]
+    fn diff_section_from_subdir_excludes_siblings_and_previews_new_files() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().to_path_buf();
+        git_ok(&root, &["init", "-q"]);
+        git_ok(&root, &["config", "user.email", "t@t"]);
+        git_ok(&root, &["config", "user.name", "t"]);
+        std::fs::write(root.join("sibling.txt"), "sibling v1\n").unwrap();
+        let sub = root.join("a").join("b").join("task1");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("tracked.txt"), "v1\n").unwrap();
+        git_ok(&root, &["add", "sibling.txt", "a/b/task1/tracked.txt"]);
+        git_ok(&root, &["commit", "-qm", "init"]);
+
+        let baseline = Baseline::capture(&sub);
+        assert!(baseline.repo);
+        assert_eq!(baseline.untracked.as_deref(), Some(&[][..]));
+
+        // Dirty only the sibling: the subdir section stays empty.
+        std::fs::write(root.join("sibling.txt"), "sibling v2\n").unwrap();
+        std::fs::write(root.join("sibling_new.txt"), "sib\n").unwrap();
+        assert!(
+            build_workspace_diff_section(&sub, &baseline).is_empty(),
+            "sibling dirt must not leak into a subdir receipt"
+        );
+
+        // Change inside the subdir: reported, sibling still excluded.
+        std::fs::write(sub.join("tracked.txt"), "v2\n").unwrap();
+        std::fs::write(sub.join("new.txt"), "fn sub_new() {}\n").unwrap();
+        let section = build_workspace_diff_section(&sub, &baseline);
+        assert!(section.starts_with("## Workspace Diff"), "{section}");
+        assert!(section.contains("-v1") && section.contains("+v2"), "{section}");
+        assert!(section.contains("a/b/task1/new.txt"), "{section}");
+        assert!(
+            section.contains("fn sub_new()"),
+            "new-file preview must resolve against the toplevel: {section}"
+        );
+        assert!(
+            !section.contains("sibling"),
+            "sibling must not appear in a subdir receipt: {section}"
+        );
+
+        // Baseline from the subdir stores toplevel-relative paths.
+        let baseline2 = Baseline::capture(&sub);
+        let untracked = baseline2.untracked.unwrap();
+        assert!(
+            untracked.iter().any(|p| p == "a/b/task1/new.txt"),
+            "porcelain paths are toplevel-relative: {untracked:?}"
+        );
+        assert!(
+            !untracked.iter().any(|p| p.contains("sibling")),
+            "baseline must be scoped to the subdir: {untracked:?}"
+        );
     }
 
     #[test]
