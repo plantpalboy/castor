@@ -53,7 +53,7 @@ pub enum Command {
         /// Override the state dir root
         #[arg(long)]
         state_dir: Option<String>,
-        /// Override the listen port (default: 18030)
+        /// Override the listen port (default: 18022)
         #[arg(long)]
         port: Option<u16>,
     },
@@ -625,7 +625,7 @@ async fn run_headless_mcp(args: &RunArgs) -> Result<i32, Box<dyn std::error::Err
 }
 
 /// Default listen port of the `castor trace` visualizer web server.
-const TRACE_PORT: u16 = 18030;
+const TRACE_PORT: u16 = 18022;
 
 /// Dispatch `castor config`: effective-config rendering, JSON rendering, or
 /// one key read/write against `<state_dir>/config.json`.

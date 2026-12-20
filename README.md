@@ -63,7 +63,7 @@ The same settings can live in `~/.castor/config.json`:
 }
 ```
 
-Once registered, check in with `castor stats` for the telemetry card or `castor trace` for the interactive trace viewer on port 18030.
+Once registered, check in with `castor stats` for the telemetry card or `castor trace` for the interactive trace viewer on port 18022.
 
 ## How it works
 
@@ -104,7 +104,7 @@ Writes from `write_file` and `edit_file` pass an AST syntax gate before they rea
 | `castor run "<task>"` | one headless agent task; prints the result |
 | `castor status` | status / long-poll HTTP server (singleton) |
 | `castor wait <task-id>` | long-poll a background task to completion |
-| `castor trace` | interactive trace viewer on port 18030 |
+| `castor trace` | interactive trace viewer on port 18022 |
 | `castor server <status\|start\|stop>` | engine lifecycle |
 | `castor config [get\|set\|unset]` | print or modify the effective config |
 | `castor install --client <name>` | register with detected MCP clients |

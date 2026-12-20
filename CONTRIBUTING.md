@@ -136,7 +136,7 @@ src/
     mod.rs               # Task management subsystem
     registry.rs          # Task lifecycle, disk mirror synchronization, and persistence
     wait.rs              # Long-poll HTTP wait endpoint (:18021) + status server
-    trace.rs             # Trace visualizer web server (:18030)
+    trace.rs             # Trace visualizer web server (:18022)
     semaphore.rs         # File-backed cross-process slot semaphore
   engine/
     mod.rs               # Provider interface and HTTP client

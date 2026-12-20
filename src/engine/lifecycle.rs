@@ -847,8 +847,16 @@ impl EngineLifecycle {
                 "engine.pid names a process from another OS/pid namespace or a stale boot (shared Windows/WSL state dir); the record was cleared without probing or signalling it. Stop the engine on its own host, or configure a stop_command for this one".into(),
             ));
         }
-        if self.read_pid_record().is_some() {
-            return self.kill_recorded_tree().await;
+        if let Some(rec) = self.read_pid_record() {
+            self.kill_recorded_tree().await?;
+            // The recorded root is dead, but the engine may still answer
+            // (e.g. a detached grandchild survived the wrapper kill): only
+            // report stopped once the canary is actually unresponsive,
+            // falling back to killing the port owner captured beforehand.
+            if self.canary().await {
+                return self.kill_port_owner(rec.pid).await;
+            }
+            return Ok(());
         }
         // No recorded ownership and no stop command: refuse to guess — but
         // only after checking the port, so an engine that is genuinely still
@@ -865,7 +873,9 @@ impl EngineLifecycle {
     }
 
     async fn run_stop_command(&self, cmd: &str) -> Result<(), LifecycleError> {
-        let out = tokio::time::timeout(Duration::from_secs(60), Self::shell_command(cmd).output())
+        let mut command = Self::shell_command(cmd);
+        command.kill_on_drop(true);
+        let out = tokio::time::timeout(Duration::from_secs(60), command.output())
             .await
             .map_err(|_| LifecycleError::Stop("stop command timed out".into()))??;
         if !out.status.success() {
@@ -884,9 +894,22 @@ impl EngineLifecycle {
     /// only once the port stops answering. The `recorded_pid` argument guards
     /// against recycled-pid squatters: the discovered owner must differ from
     /// both the recorded pid and this process.
+    /// Effective engine port: the loopback port named by `base_url` when the
+    /// URL parses to a loopback host, else `config.ports.engine`.
+    fn effective_engine_port(&self) -> u16 {
+        if let Some(base) = self.config.base_url.as_deref()
+            && let Ok(url) = reqwest::Url::parse(base)
+            && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "::1" | "[::1]"))
+            && let Some(port) = url.port_or_known_default()
+        {
+            return port;
+        }
+        self.config.ports.engine
+    }
+
     #[cfg(windows)]
     async fn kill_port_owner(&self, recorded_pid: u32) -> Result<(), LifecycleError> {
-        let port = self.config.ports.engine;
+        let port = self.effective_engine_port();
         if port == 0 {
             return Err(LifecycleError::Stop(
                 "engine still healthy but ports.engine is unset; cannot identify the port owner"
@@ -1034,7 +1057,8 @@ impl EngineLifecycle {
             }
             tokio::time::sleep(self.poll_interval).await;
         }
-        self.remove_pid_record();
+        // Preserve ownership until death is verified: a failed kill must
+        // leave engine.pid recoverable by a later stop.
         Err(LifecycleError::Stop(format!(
             "engine process {pid} still alive after kill"
         )))
@@ -2496,6 +2520,106 @@ mod tests {
         }
     }
 
+    #[test]
+    fn effective_engine_port_prefers_loopback_base_url() {
+        let (state, _guard) = tmp_state();
+        let mut cfg = test_config(&state, None, None);
+        cfg.ports.engine = 18020;
+
+        cfg.base_url = Some("http://127.0.0.1:19999/v1".into());
+        assert_eq!(
+            EngineLifecycle::new(&cfg, &state).effective_engine_port(),
+            19999
+        );
+
+        cfg.base_url = Some("http://localhost:19998/v1".into());
+        assert_eq!(
+            EngineLifecycle::new(&cfg, &state).effective_engine_port(),
+            19998
+        );
+
+        cfg.base_url = Some("http://[::1]:19997/v1".into());
+        assert_eq!(
+            EngineLifecycle::new(&cfg, &state).effective_engine_port(),
+            19997
+        );
+
+        // Default port for the scheme when the URL omits it.
+        cfg.base_url = Some("http://127.0.0.1/v1".into());
+        assert_eq!(
+            EngineLifecycle::new(&cfg, &state).effective_engine_port(),
+            80
+        );
+
+        // Non-loopback host, absent, or unparseable base_url fall back to
+        // the configured engine port.
+        for base in [
+            Some("http://example.com:8080/v1".to_string()),
+            None,
+            Some("not-a-url".to_string()),
+        ] {
+            cfg.base_url = base;
+            assert_eq!(
+                EngineLifecycle::new(&cfg, &state).effective_engine_port(),
+                18020
+            );
+        }
+    }
+
+    /// A live recorded root whose kill leaves the canary still healthy (e.g.
+    /// a detached grandchild survived the wrapper kill) must NOT be reported
+    /// as stopped: stop falls through to the port-owner path and errors when
+    /// the port owner cannot be killed.
+    #[tokio::test]
+    async fn stop_does_not_report_stopped_while_canary_still_healthy() {
+        let _memo_guard = MEMO_TEST_LOCK.lock().await;
+        clear_health_memo();
+        let (state, _guard) = tmp_state();
+        let (_base, port) = start_mock(vec!["test-model".into()], 0).await;
+        let mut sleeper = if cfg!(windows) {
+            std::process::Command::new("cmd")
+                .args(["/c", "ping", "-n", "60", "127.0.0.1", ">nul"])
+                .spawn()
+                .unwrap()
+        } else {
+            let mut c = std::process::Command::new("sleep");
+            c.arg("60");
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                c.process_group(0);
+            }
+            c.spawn().unwrap()
+        };
+        let record = json!({
+            "pid": sleeper.id(),
+            "scope": crate::platform::host_scope(),
+        });
+        #[cfg(target_os = "linux")]
+        let record = {
+            let mut record = record;
+            record["boot_id"] = json!(crate::platform::linux_boot_id());
+            record["own_group"] = json!(true);
+            record
+        };
+        std::fs::write(state.root().join("engine.pid"), record.to_string()).unwrap();
+        let mut cfg = test_config(&state, None, None);
+        cfg.ports.engine = port;
+        let lc = EngineLifecycle::new(&cfg, &state)
+            .with_poll_interval(Duration::from_millis(20))
+            .with_stop_verify_timeout(Duration::from_secs(1));
+        let err = lc.stop().await.unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("still")
+                || msg.contains("ownership")
+                || msg.contains("refusing")
+                || msg.contains("owning pid"),
+            "stop must not report success while the canary still answers: {msg}"
+        );
+        let _ = sleeper.wait();
+    }
+
     #[tokio::test]
     async fn stop_clears_pid_record_only_after_verified_death() {
         let _memo_guard = MEMO_TEST_LOCK.lock().await;
@@ -2508,7 +2632,34 @@ mod tests {
         let pidfile = state.root().join("engine.pid");
         // ready_after=2: the first canary 404s so boot actually launches (and
         // records ownership); the poll loop then sees the engine healthy.
-        let (_base, port) = start_mock(vec!["test-model".into()], 2).await;
+        // The mock is shutdownable so the test can retire it with the kill:
+        // a still-healthy canary after the recorded-tree kill now falls
+        // through to the port-owner path by design.
+        let counter = Arc::new(AtomicU64::new(0));
+        let app = Router::new().route(
+            "/v1/models",
+            get(move || {
+                let counter = counter.clone();
+                async move {
+                    let n = counter.fetch_add(1, Ordering::SeqCst);
+                    if n < 2 {
+                        (axum::http::StatusCode::NOT_FOUND, "not ready").into_response()
+                    } else {
+                        Json(json!({"data": [{"id": "test-model"}]})).into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+        });
         let sleep_cmd = test_sleep(30.0);
         let mut cfg = test_config(&state, Some(&sleep_cmd), None);
         cfg.ports.engine = port;
@@ -2517,6 +2668,14 @@ mod tests {
             .with_boot_timeout(Duration::from_millis(500));
         lc.boot().await.unwrap();
         assert!(pidfile.exists(), "boot should record ownership");
+        let _ = shutdown_tx.send(());
+        // Wait for the mock listener to release its port before stopping.
+        for _ in 0..100 {
+            if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         lc.stop().await.unwrap();
         assert!(
             !pidfile.exists(),
