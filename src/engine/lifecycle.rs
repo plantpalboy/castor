@@ -1634,6 +1634,63 @@ mod tests {
         (format!("http://127.0.0.1:{}", addr.port()), addr.port())
     }
 
+    /// Like [`start_mock`], but the server can be retired via the returned
+    /// shutdown sender. Tests that expect `stop()` to succeed after `boot()`
+    /// must retire the mock before stopping: an in-process mock still
+    /// answering the post-kill canary is indistinguishable from a detached
+    /// engine surviving the kill, so the stop rightly falls through to the
+    /// port-owner path (which refuses to guess on Unix).
+    async fn start_shutdownable_mock(
+        models: Vec<String>,
+        ready_after: u64,
+    ) -> (u16, tokio::sync::oneshot::Sender<()>) {
+        let counter = Arc::new(AtomicU64::new(0));
+        let app = Router::new().route(
+            "/v1/models",
+            get(move || {
+                let counter = counter.clone();
+                let models = models.clone();
+                async move {
+                    let n = counter.fetch_add(1, Ordering::SeqCst);
+                    if n < ready_after {
+                        (axum::http::StatusCode::NOT_FOUND, "not ready").into_response()
+                    } else {
+                        Json(json!({
+                            "data": models.iter().map(|id| json!({"id": id})).collect::<Vec<_>>()
+                        }))
+                        .into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+        });
+        (port, shutdown_tx)
+    }
+
+    /// Wait (bounded) for a retired mock's listener to release its port, so
+    /// the next canary probe observes a dead endpoint instead of a draining
+    /// listener.
+    async fn wait_for_port_release(port: u16) {
+        for _ in 0..100 {
+            if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// Mock OpenAI/vLLM-style engine: `/v1/health` 404s (not a llama.cpp
     /// endpoint) while `/v1/models` returns 200 listing `models`.
     async fn start_openai_mock(models: Vec<String>) -> String {
@@ -2636,31 +2693,7 @@ mod tests {
         // The mock is shutdownable so the test can retire it with the kill:
         // a still-healthy canary after the recorded-tree kill now falls
         // through to the port-owner path by design.
-        let counter = Arc::new(AtomicU64::new(0));
-        let app = Router::new().route(
-            "/v1/models",
-            get(move || {
-                let counter = counter.clone();
-                async move {
-                    let n = counter.fetch_add(1, Ordering::SeqCst);
-                    if n < 2 {
-                        (axum::http::StatusCode::NOT_FOUND, "not ready").into_response()
-                    } else {
-                        Json(json!({"data": [{"id": "test-model"}]})).into_response()
-                    }
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app)
-                .with_graceful_shutdown(async {
-                    let _ = shutdown_rx.await;
-                })
-                .await;
-        });
+        let (port, shutdown_tx) = start_shutdownable_mock(vec!["test-model".into()], 2).await;
         let sleep_cmd = test_sleep(30.0);
         let mut cfg = test_config(&state, Some(&sleep_cmd), None);
         cfg.ports.engine = port;
@@ -2671,12 +2704,7 @@ mod tests {
         assert!(pidfile.exists(), "boot should record ownership");
         let _ = shutdown_tx.send(());
         // Wait for the mock listener to release its port before stopping.
-        for _ in 0..100 {
-            if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        wait_for_port_release(port).await;
         lc.stop().await.unwrap();
         assert!(
             !pidfile.exists(),
@@ -2725,7 +2753,11 @@ mod tests {
         // Engine becomes healthy after 2 canary requests; the launch command
         // records its own pid in a SEPARATE marker so we can verify the group
         // was killed without colliding with Castor's own `engine.pid` record.
-        let (_base, port) = start_mock(vec!["test-model".into()], 2).await;
+        // The mock is shutdownable and must be retired before `stop()`: a
+        // still-healthy in-process mock answers the post-kill canary, which
+        // correctly falls through to the Unix port-owner path (refusing to
+        // guess) instead of reporting the group kill as a successful stop.
+        let (port, shutdown_tx) = start_shutdownable_mock(vec!["test-model".into()], 2).await;
         let pidfile = state.root().join("launcher.pid");
         // The launch command `exec`s `sleep 30`, so the spawned shell IS the
         // process group leader (and the pid Castor records in `engine.pid`).
@@ -2759,6 +2791,9 @@ mod tests {
         );
         assert!(crate::platform::pid_alive(pid), "child should be alive");
 
+        let _ = shutdown_tx.send(());
+        // Wait for the mock listener to release its port before stopping.
+        wait_for_port_release(port).await;
         lc.stop().await.unwrap();
         // Reap the in-process child handle so /proc/{pid} is fully gone (a
         // killed-but-unreaped child lingers as a zombie in /proc).
