@@ -48,8 +48,6 @@ pub(super) struct SessionRollup {
     engine_prompt_turns: u64,
     engine_decode_tokens: u64,
     engine_decode_ms: f64,
-    headline_decode_tps: Option<f64>,
-    headline_prefill_tps: Option<f64>,
     max_prompt_tokens: u64,
     max_reasoning_tokens: u64,
     // Certified v2 cohort (headline performance metrics only; the lifetime
@@ -86,12 +84,6 @@ impl SessionRollup {
         self.engine_prompt_turns += other.engine_prompt_turns;
         self.engine_decode_tokens += other.engine_decode_tokens;
         self.engine_decode_ms += other.engine_decode_ms;
-        if other.headline_decode_tps.is_some() {
-            self.headline_decode_tps = other.headline_decode_tps;
-        }
-        if other.headline_prefill_tps.is_some() {
-            self.headline_prefill_tps = other.headline_prefill_tps;
-        }
         self.max_prompt_tokens = self.max_prompt_tokens.max(other.max_prompt_tokens);
         self.max_reasoning_tokens = self.max_reasoning_tokens.max(other.max_reasoning_tokens);
         self.v2_sessions += other.v2_sessions;
@@ -580,8 +572,6 @@ pub fn derive_stats(state_dir: &Path, opts: &StatsOptions) -> Stats {
             .round() as u64,
         engine_prefill_ms: session_rollup.engine_prompt_ms,
         engine_decode_ms: session_rollup.engine_decode_ms,
-        headline_decode_tps: session_rollup.headline_decode_tps,
-        headline_prefill_tps: session_rollup.headline_prefill_tps,
         daily: if opts.by_day {
             Some(session_rollup.daily)
         } else {
@@ -666,9 +656,8 @@ pub fn derive_stats(state_dir: &Path, opts: &StatsOptions) -> Stats {
 
     // Headline velocity is engine-reported only and scoped to the newest
     // config cohort: the certified v2 cohort when it carries engine-timed
-    // turns, otherwise the overall native engine-reported turns (the
-    // fallback keeps pre-cutoff-only installs reporting their real speed).
-    // Older sessions on retired hardware never blend into the headline.
+    // turns, otherwise the overall native engine-reported turns. Older
+    // sessions on retired hardware never blend into the headline.
     // Aggregation is token-weighted, so a one-token request with a 1 ms
     // window cannot dominate the mean.
     let (hl_decode_tokens, hl_decode_ms, hl_prompt_tokens, hl_prompt_ms) =
@@ -692,23 +681,12 @@ pub fn derive_stats(state_dir: &Path, opts: &StatsOptions) -> Stats {
             Some((hl_decode_tokens as f64 / (hl_decode_ms / 1000.0) * 10.0).round() / 10.0);
     }
     if hl_prompt_ms > 0.0 && hl_prompt_tokens > 0 {
-        stats.engine_prefill_tps =
+        stats.prefill_tps =
             Some((hl_prompt_tokens as f64 / (hl_prompt_ms / 1000.0) * 10.0).round() / 10.0);
     }
     if session_rollup.engine_prompt_turns > 0 {
         stats.avg_prefill_ms = Some(
             (session_rollup.engine_prompt_ms / session_rollup.engine_prompt_turns as f64).round(),
-        );
-    }
-    // Ingestion vs prefill: prefill divides engine fresh tokens by engine
-    // prefill time (cache reads excluded by the engine); ingestion divides
-    // ALL prompt tokens — cache reads included — by the same window. The
-    // numerator is the only difference; never conflate the two labels.
-    if session_rollup.engine_prompt_ms > 0.0 {
-        stats.effective_ingestion_tps = Some(
-            (stats.total_prompt_tokens as f64 / (session_rollup.engine_prompt_ms / 1000.0) * 10.0)
-                .round()
-                / 10.0,
         );
     }
 
@@ -762,16 +740,6 @@ pub fn derive_stats(state_dir: &Path, opts: &StatsOptions) -> Stats {
             };
             (median * 10.0).round() / 10.0
         });
-        // Effective prefill: ALL prompt tokens (cache reads included) over
-        // engine prompt seconds — an ingestion measure that rises with the
-        // cache hit rate, never conflated with the fresh-token prefill_tps.
-        // Unmeasured stays `None`: an ingestion rate is never zero-filled.
-        let effective_prefill_tps = (session_rollup.v2_engine_prompt_ms > 0.0).then(|| {
-            (session_rollup.v2_prompt_tokens as f64 / (session_rollup.v2_engine_prompt_ms / 1000.0)
-                * 10.0)
-                .round()
-                / 10.0
-        });
         stats.v2_cohort = Some(V2CohortStats {
             sessions: session_rollup.v2_sessions,
             turns: session_rollup.v2_turns,
@@ -783,7 +751,6 @@ pub fn derive_stats(state_dir: &Path, opts: &StatsOptions) -> Stats {
             decode_p95_tps,
             decode_peak_tps,
             prefill_tps,
-            effective_prefill_tps,
             median_ttft_ms,
         });
     }
@@ -1236,8 +1203,8 @@ pub fn format_stats_card_styled(stats: &Stats, color: bool) -> String {
     }
     out.push('\n');
 
-    let card_decode = stats.headline_decode_tps.or(stats.avg_decode_tps);
-    let card_prefill = stats.headline_prefill_tps.or(stats.engine_prefill_tps);
+    let card_decode = stats.avg_decode_tps;
+    let card_prefill = stats.prefill_tps;
     if card_decode.is_some() || card_prefill.is_some() {
         let heading = "SERVING ENGINE VELOCITY";
         out.push_str(&format!("{}{}{}\n", p.bold, heading, p.reset));
@@ -1253,13 +1220,6 @@ pub fn format_stats_card_styled(stats: &Stats, color: bool) -> String {
                 "  {:<22} {:>14}\n",
                 "Prefill Speed",
                 format!("{} t/s", fmt_rate(prefill)),
-            ));
-        }
-        if let Some(eff) = stats.effective_ingestion_tps {
-            out.push_str(&format!(
-                "  {:<22} {:>14}\n",
-                "Effective Ingestion",
-                format!("{} t/s", fmt_rate(eff)),
             ));
         }
         out.push('\n');
@@ -1574,7 +1534,7 @@ fn parse_task_record(path: &Path) -> Option<(String, Option<u64>, Option<u64>)> 
 
 /// Bumped when the cached value shape changes, so stale cache entries are
 /// discarded instead of deserialized into the new shape.
-pub(super) const TELEMETRY_CACHE_VERSION: u32 = 14;
+pub(super) const TELEMETRY_CACHE_VERSION: u32 = 15;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct TelemetryCache {
@@ -2358,7 +2318,7 @@ mod tests {
         // never blend into the velocity accumulators. The live session
         // published no engine timings, so no velocity may be derived.
         assert_eq!(stats.avg_decode_tps, None);
-        assert_eq!(stats.engine_prefill_tps, None);
+        assert_eq!(stats.prefill_tps, None);
         assert_eq!(stats.engine_decode_ms, 0.0);
         assert_eq!(stats.engine_prefill_ms, 0.0);
 
@@ -2402,8 +2362,7 @@ mod tests {
             total_reasoning_tokens: 10_000,
             total_completion_tokens: 100_000,
             avg_decode_tps: Some(268.0),
-            engine_prefill_tps: Some(1_400.0),
-            effective_ingestion_tps: Some(15_000.0),
+            prefill_tps: Some(1_400.0),
             ..Default::default()
         };
         let card = format_stats_card(&stats);
@@ -2441,7 +2400,7 @@ mod tests {
         assert!(card.contains("Decode Speed"), "card: {card}");
         assert!(card.contains("268.0 t/s"), "card: {card}");
         assert!(card.contains("Prefill Speed"), "card: {card}");
-        assert!(card.contains("Effective Ingestion"), "card: {card}");
+        assert!(!card.contains("Effective Ingestion"), "card: {card}");
     }
 
     /// A live session's engine-reported velocity survives the archived
@@ -2460,10 +2419,10 @@ mod tests {
         );
 
         let stats = derive_stats(&state, &Default::default());
-        // Live cohort only: 250 fresh tokens / 0.5 s = 500 t/s prefill,
-        // 100 decode tokens / 1 s = 100 t/s decode. The archived 0.01 t/s
-        // hardware must not drag either figure down.
-        assert_eq!(stats.engine_prefill_tps, Some(500.0));
+        // Live cohort only: 1000 prompt tokens / 0.5 s = 2000 t/s effective
+        // prefill, 100 decode tokens / 1 s = 100 t/s decode. The archived
+        // baseline must not drag either figure down.
+        assert_eq!(stats.prefill_tps, Some(2000.0));
         assert_eq!(stats.avg_decode_tps, Some(100.0));
         assert_eq!(stats.avg_prefill_ms, Some(500.0));
         assert_eq!(stats.engine_prefill_ms, 500.0);
@@ -2802,7 +2761,7 @@ mod tests {
             total_turns: 100,
             live_sessions: 5,
             avg_decode_tps: Some(111.2),
-            engine_prefill_tps: Some(914.0),
+            prefill_tps: Some(914.0),
             avg_prefill_ms: Some(420.0),
             ..Default::default()
         };
@@ -2838,9 +2797,9 @@ mod tests {
 
         let stats = derive_stats(&state, &Default::default());
         // The client-only turn contributes nothing; the engine turn is
-        // token-weighted.
+        // token-weighted. Effective prefill: 2000 prompt tokens / 0.25 s.
         assert_eq!(stats.avg_decode_tps, Some(50.0));
-        assert_eq!(stats.engine_prefill_tps, Some(1600.0));
+        assert_eq!(stats.prefill_tps, Some(8000.0));
         assert_eq!(stats.avg_prefill_ms, Some(250.0));
         assert_eq!(stats.inference_compute_ms, 3250);
 
@@ -2859,7 +2818,7 @@ mod tests {
             "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-11-01T00:00:00.000Z\",\"metrics\":{\"prompt_tokens\":5000,\"completion_tokens\":1000,\"engine_prompt_tokens\":5000,\"engine_prompt_ms\":50000.0,\"engine_decode_tokens\":1000,\"engine_decode_ms\":10000.0}}\n",
         );
         // Current engine, post-cutoff: 5200 tokens / 20 s = 260 t/s decode,
-        // 2600 fresh tokens / 2 s = 1300 t/s prefill.
+        // 3000 prompt tokens / 2 s = 1500 t/s effective prefill.
         write(
             &state.join("sessions/current/events.jsonl"),
             "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-12-11T05:00:00.000Z\",\"metrics\":{\"prompt_tokens\":3000,\"cached_tokens\":400,\"completion_tokens\":5200,\"engine_prompt_tokens\":2600,\"engine_prompt_ms\":2000.0,\"engine_decode_tokens\":5200,\"engine_decode_ms\":20000.0}}\n",
@@ -2867,7 +2826,7 @@ mod tests {
 
         let stats = derive_stats(&state, &Default::default());
         assert_eq!(stats.avg_decode_tps, Some(260.0));
-        assert_eq!(stats.engine_prefill_tps, Some(1300.0));
+        assert_eq!(stats.prefill_tps, Some(1500.0));
         // The lifetime volume ledger still counts both sessions.
         assert_eq!(stats.total_turns, 2);
         assert_eq!(stats.inference_compute_ms, 10000 + 50000 + 20000 + 2000);
@@ -2879,7 +2838,7 @@ mod tests {
     /// the overall native engine-reported turns — pre-cutoff-only installs
     /// still report their real speed.
     #[test]
-    fn headline_velocity_falls_back_to_all_engine_timed_turns_without_v2() {
+    fn headline_velocity_uses_all_engine_timed_turns_without_v2() {
         let (state, _guard) = tmp_state();
         write(
             &state.join("sessions/legacy/events.jsonl"),
@@ -2889,53 +2848,42 @@ mod tests {
         let stats = derive_stats(&state, &Default::default());
         assert!(stats.v2_cohort.is_none());
         assert_eq!(stats.avg_decode_tps, Some(100.0));
-        assert_eq!(stats.engine_prefill_tps, Some(500.0));
+        assert_eq!(stats.prefill_tps, Some(1000.0));
 
         let _ = fs::remove_dir_all(&state);
     }
 
-    /// A loud client-side burst (500 tokens in 1.25 s) is not a hardware
-    /// measurement: without engine timings the velocity fields stay `None` and
-    /// GPU compute stays zero, even when the session never writes a `final`.
-    /// A live ingestion rate of ~15.6k t/s must render as `15.6k t/s`, never
-    /// the `9.9k t/s` that truncating through `fmt_scaled(n as u64)` would
-    /// produce, and the ingestion row must state it is not prefill speed.
+    /// Effective prefill renders compactly with no truncated fmt_scaled
+    /// conversion and no duplicate ingestion row.
     #[test]
-    fn styled_card_renders_ingestion_rate_without_truncation() {
+    fn styled_card_renders_effective_prefill_without_truncation() {
         let stats = Stats {
             total_turns: 10,
-            engine_prefill_tps: Some(933.3),
-            effective_ingestion_tps: Some(15_628.6),
+            prefill_tps: Some(15_628.6),
             ..Default::default()
         };
         let card = format_stats_card_styled(&stats, false);
         assert!(card.contains("15.6k t/s"), "card: {card}");
         assert!(!card.contains("9.9k t/s"), "card: {card}");
+        assert!(card.contains("Prefill Speed"), "card: {card}");
         assert!(
-            card.contains("Effective Ingestion"),
-            "ingestion row must keep its bare label: {card}"
-        );
-        assert!(
-            !card.contains("not prefill speed"),
-            "the disclaimer parenthetical must be gone: {card}"
+            !card.contains("Effective Ingestion"),
+            "prefill is already effective prefill: {card}"
         );
     }
 
-    /// Prefill divides engine fresh tokens by engine prefill time; ingestion
-    /// divides ALL prompt tokens (cache reads included) by the same window.
+    /// Prefill divides ALL prompt tokens by the engine-reported prefill time.
     #[test]
-    fn ingestion_and_prefill_use_distinct_numerators() {
+    fn prefill_uses_effective_prompt_tokens() {
         let (state, _guard) = tmp_state();
         write(
             &state.join("sessions/s1/events.jsonl"),
-            "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-10-06T10:00:00.000Z\",\"metrics\":{\"prompt_tokens\":1000,\"cached_tokens\":800,\"completion_tokens\":50,\"engine_prompt_tokens\":200,\"engine_prompt_ms\":1000.0,\"engine_decode_tokens\":50,\"engine_decode_ms\":2000.0}}\n",
+            "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-12-11T05:00:00.000Z\",\"metrics\":{\"prompt_tokens\":1000,\"cached_tokens\":800,\"completion_tokens\":50,\"engine_prompt_tokens\":200,\"engine_prompt_ms\":1000.0,\"engine_decode_tokens\":50,\"engine_decode_ms\":2000.0}}\n",
         );
 
         let stats = derive_stats(&state, &Default::default());
-        // Prefill: fresh tokens only → 200 / 1s = 200 t/s.
-        assert_eq!(stats.engine_prefill_tps, Some(200.0));
-        // Ingestion: cache reads included → 1000 / 1s = 1000 t/s.
-        assert_eq!(stats.effective_ingestion_tps, Some(1000.0));
+        // Effective prefill: all 1000 prompt tokens / 1 s = 1000 t/s.
+        assert_eq!(stats.prefill_tps, Some(1000.0));
 
         let _ = fs::remove_dir_all(&state);
     }
@@ -2950,7 +2898,7 @@ mod tests {
 
         let stats = derive_stats(&state, &Default::default());
         assert_eq!(stats.avg_decode_tps, None);
-        assert_eq!(stats.engine_prefill_tps, None);
+        assert_eq!(stats.prefill_tps, None);
         assert_eq!(stats.inference_compute_ms, 0);
 
         let _ = fs::remove_dir_all(&state);
@@ -3065,8 +3013,7 @@ mod tests {
     /// verified against hand-computed values:
     /// - decode: 4230 tokens / 32 s = 132.2 tok/s (token-weighted; the tiny
     ///   30-token request still contributes its tokens and time)
-    /// - prefill: 2300 fresh tokens / 23 s = 100 tok/s
-    /// - effective prefill: 5050 prompt tokens / 23 s = 219.6 tok/s
+    /// - prefill: 5050 prompt tokens / 23 s = 219.6 tok/s
     /// - cache hit: 4750 / 5050 = 94.1%
     /// - p95/peak over {25, 50, 200, 400} (the 30-token request is excluded):
     ///   p95 index = ceil(4 * 0.95) = 4th sample = 450; peak = 450
@@ -3100,9 +3047,8 @@ mod tests {
         assert_eq!(cohort.tokens, 5050 + 1580);
         assert_eq!(cohort.cache_hit_pct, Some(94.1));
         assert_eq!(cohort.decode_tps, Some(132.2));
-        assert_eq!(cohort.prefill_tps, Some(100.0));
         // Effective prefill: all 5050 prompt tokens / 23 engine prompt seconds.
-        assert_eq!(cohort.effective_prefill_tps, Some(219.6));
+        assert_eq!(cohort.prefill_tps, Some(219.6));
         assert_eq!(cohort.decode_p95_tps, Some(450.0));
         assert_eq!(cohort.decode_peak_tps, Some(450.0));
         assert_eq!(cohort.median_ttft_ms, Some(300.0));
@@ -3136,9 +3082,8 @@ mod tests {
         assert_eq!(cohort.sessions, 1);
         assert_eq!(cohort.turns, 1);
         assert_eq!(cohort.decode_tps, Some(200.0));
-        assert_eq!(cohort.prefill_tps, Some(100.0));
-        // 100 prompt tokens / 0.5 engine prompt seconds = 200 tok/s.
-        assert_eq!(cohort.effective_prefill_tps, Some(200.0));
+        // Effective prefill: 100 prompt tokens / 0.5 engine prompt seconds.
+        assert_eq!(cohort.prefill_tps, Some(200.0));
         assert_eq!(cohort.cache_hit_pct, Some(50.0));
         assert_eq!(cohort.median_ttft_ms, Some(500.0));
         let _ = fs::remove_dir_all(&state);
@@ -3227,13 +3172,13 @@ mod tests {
         );
     }
 
-    /// An unmeasured effective prefill rate stays `None` (omitted from
-    /// JSON), never a zero-filled estimate.
+    /// An unmeasured prefill rate stays `None` (omitted from JSON), never a
+    /// zero-filled estimate.
     #[test]
-    fn effective_prefill_tps_stays_none_when_unmeasured() {
+    fn prefill_tps_stays_none_when_unmeasured() {
         let (state, _guard) = tmp_state();
         // A cohort turn with completion decode timing but no prompt window:
-        // the effective ingestion rate has no denominator and stays absent.
+        // prefill has no denominator and stays absent.
         write(
             &state.join("sessions/x/events.jsonl"),
             "{\"type\":\"dispatch\",\"turn\":1,\"timestamp\":\"2026-12-11T05:00:00.000Z\",\"metrics\":{\"prompt_tokens\":100,\"cached_tokens\":0,\"completion_tokens\":10,\"engine_decode_tokens\":10,\"engine_decode_ms\":1000.0}}
@@ -3241,10 +3186,10 @@ mod tests {
         );
         let stats = derive_stats(&state, &Default::default());
         let cohort = stats.v2_cohort.as_ref().expect("cohort present");
-        assert_eq!(cohort.effective_prefill_tps, None);
+        assert_eq!(cohort.prefill_tps, None);
         let body = serde_json::to_string(&stats).unwrap();
         assert!(
-            !body.contains("effective_prefill_tps"),
+            !body.contains("prefill_tps"),
             "an unmeasured rate must be omitted, not zero-filled: {body}"
         );
         let _ = fs::remove_dir_all(&state);

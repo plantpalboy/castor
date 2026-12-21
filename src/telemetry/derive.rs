@@ -69,8 +69,8 @@ pub(super) struct SessionAgg {
     pub(super) events_by_day: BTreeMap<String, DayEvents>,
     #[serde(default)]
     pub(super) is_final: bool,
-    /// Fresh prompt tokens the engine evaluated (cache misses), summed over
-    /// turns that reported engine timings.
+    /// All prompt tokens on turns that reported an engine prefill window
+    /// (effective-prefill numerator), summed.
     #[serde(default)]
     pub(super) engine_prompt_tokens: u64,
     /// Engine-reported prefill time (ms).
@@ -99,7 +99,8 @@ pub(super) struct SessionAgg {
     pub(super) v2_cached_tokens: u64,
     #[serde(default)]
     pub(super) v2_completion_tokens: u64,
-    /// Engine-fresh (uncached) prompt tokens on certified v2 turns.
+    /// All prompt tokens on certified v2 turns that reported an engine
+    /// prefill window (effective-prefill numerator), summed.
     #[serde(default)]
     pub(super) v2_engine_prompt_tokens: u64,
     #[serde(default)]
@@ -415,11 +416,12 @@ fn fold_dispatch(
     agg.max_prompt_tokens = agg.max_prompt_tokens.max(p);
     agg.max_reasoning_tokens = agg.max_reasoning_tokens.max(r);
 
-    let (ep, ep_ms, ed, ed_ms, ttft_ms) = ev.engine();
-    // Tokens and time must arrive together: a duration without a
-    // token count would poison the token-weighted rate.
-    if let (Some(n), Some(ms)) = (ep, ep_ms.filter(|x| x.is_finite() && *x > 0.0)) {
-        agg.engine_prompt_tokens += n;
+    let (_ep, ep_ms, ed, ed_ms, ttft_ms) = ev.engine();
+    let ep_ms = ep_ms.filter(|x| x.is_finite() && *x > 0.0);
+    // Effective prefill: ALL prompt tokens over the engine-reported prefill
+    // window. Both terms must be present; a missing count never contributes.
+    if let (Some(ms), true) = (ep_ms, p > 0) {
+        agg.engine_prompt_tokens += p;
         agg.engine_prompt_ms += ms;
         agg.engine_prompt_turns += 1;
     }
@@ -436,8 +438,8 @@ fn fold_dispatch(
         agg.v2_prompt_tokens += p;
         agg.v2_cached_tokens += cached.unwrap_or(0);
         agg.v2_completion_tokens += comp;
-        if let (Some(n), Some(t)) = (ep, ep_ms.filter(|x| x.is_finite() && *x > 0.0)) {
-            agg.v2_engine_prompt_tokens += n;
+        if let (Some(t), true) = (ep_ms, p > 0) {
+            agg.v2_engine_prompt_tokens += p;
             agg.v2_engine_prompt_ms += t;
         }
         if let (Some(n), Some(t)) = (ed, ed_ms.filter(|x| x.is_finite() && *x > 0.0)) {
@@ -664,7 +666,7 @@ mod tests {
         let agg = parse_session_events(ledger, None).expect("ledger parses");
         assert_eq!(agg.turns, 2);
         // Client timing is not aggregated anywhere.
-        assert_eq!(agg.engine_prompt_tokens, 500);
+        assert_eq!(agg.engine_prompt_tokens, 2000);
         assert_eq!(agg.engine_prompt_ms, 250.0);
         assert_eq!(agg.engine_prompt_turns, 1);
         assert_eq!(agg.engine_decode_tokens, 300);
@@ -713,7 +715,7 @@ mod tests {
         assert_eq!(agg.v2_prompt_tokens, 2100);
         assert_eq!(agg.v2_cached_tokens, 1800);
         assert_eq!(agg.v2_completion_tokens, 230);
-        assert_eq!(agg.v2_engine_prompt_tokens, 300);
+        assert_eq!(agg.v2_engine_prompt_tokens, 2100);
         assert_eq!(agg.v2_engine_prompt_ms, 110.0);
         assert_eq!(agg.v2_engine_decode_tokens, 1030);
         assert_eq!(agg.v2_engine_decode_ms, 5300.0);

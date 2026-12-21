@@ -2069,7 +2069,7 @@
                 <span class="agg-label">Agg decode</span>
                 <span class="agg-value emerald" id="headerDecodeSpeed">-- tok/s</span>
               </div>
-              <div class="agg-cell" title="Prefill throughput: uncached engine prompt tokens over engine prefill time">
+              <div class="agg-cell" title="Effective prefill throughput: ALL prompt tokens over engine prefill time">
                 <span class="agg-label">Prefill</span>
                 <span class="agg-value cyan" id="headerPrefillSpeed">-- tok/s</span>
               </div>
@@ -2210,7 +2210,7 @@
                 <span class="tel-kpi-k">Pure decode</span>
                 <span class="tel-kpi-v emerald" id="telDecodeSpeed">-- tok/s</span>
               </div>
-              <div class="tel-kpi" title="Prompt prefill rate: engine prompt tokens / engine prompt time">
+              <div class="tel-kpi" title="Effective prefill throughput: ALL prompt tokens / engine prefill time">
                 <span class="tel-kpi-k">Prefill Rate</span>
                 <span class="tel-kpi-v cyan" id="telPrefillSpeed">-- tok/s</span>
               </div>
@@ -2762,16 +2762,15 @@
       return null;
     }
 
-    // Prefill throughput, strictly from uncached engine prompt tokens:
-    // engine_prompt_tokens / engine_prompt_ms. Client-side prompt_tokens
-    // include KV-cache hits and TTFT includes engine queueing, so neither is
-    // ever divided into a rate; without engine prefill timing the rate is `--`.
+    // Effective prefill throughput: ALL prompt tokens reported by the engine
+    // over the engine-reported prefill window. Client wall clock is never a
+    // numerator or denominator; without engine prefill timing the rate is `--`.
     function computePrefillTps(metrics) {
       if (!metrics) return { tps: null, text: '--' };
-      const engineTokens = Number(metrics.engine_prompt_tokens || 0);
+      const promptTokens = Number(metrics.prompt_tokens || 0);
       const engineMs = Number(metrics.engine_prompt_ms || 0);
-      if (engineTokens > 0 && engineMs > 0) {
-        const tps = engineTokens / (engineMs / 1000.0);
+      if (promptTokens > 0 && engineMs > 0) {
+        const tps = promptTokens / (engineMs / 1000.0);
         return { tps, text: `${fmtTokens(tps)} tok/s` };
       }
       return { tps: null, text: '--' };
@@ -2846,13 +2845,12 @@
         sumComp += m.completion_tokens || 0;
         sumReason += m.reasoning_tokens || 0;
         sumCached += m.cached_tokens || 0;
-        // Prefill accounts only for uncached engine prompt work; cached KV
-        // hits are reported separately as the cache-hit rate.
-        const engineTokens = Number(m.engine_prompt_tokens || 0);
+        // Effective prefill: ALL prompt tokens over the engine prefill window.
+        const promptForPrefill = Number(m.prompt_tokens || 0);
         const engineMs = Number(m.engine_prompt_ms || 0);
-        if (engineTokens > 0 && engineMs > 0) {
+        if (promptForPrefill > 0 && engineMs > 0) {
           sumPrefillMs += engineMs;
-          sumPrefillTokens += engineTokens;
+          sumPrefillTokens += promptForPrefill;
         }
         // Aggregate decode is engine-measured only: tokens and window come
         // from the engine's own decode timing, never from client wall clock.
@@ -3971,8 +3969,7 @@
       const toolSuccessPct = totalTools > 0 ? (((totalTools - totalToolErrs) / totalTools) * 100).toFixed(1) : '100.0';
 
       // Headline performance metrics quote the certified v2 engine cohort
-      // (Qwen4-Strata, post 2026-12-05) when present; cumulative fields are
-      // the lifetime volume/economics ledger and only serve as fallback.
+      // when present; the lifetime cumulative fields cover pre-v2 installs.
       const v2 = (s.v2_cohort && Number(s.v2_cohort.sessions || 0) > 0) ? s.v2_cohort : null;
 
       el('fleetHeroHeadline').textContent = `$${netSavings.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} net savings vs cloud peer API`;
@@ -3980,11 +3977,14 @@
 
       const fmtTps = (n) => (n == null || !isFinite(n) || n <= 0 ? '--' : `${fmtTokens(n)} tok/s`);
       const cacheKpi = v2
-        ? { k: 'Cache Hit Rate', v: `${Number(v2.cache_hit_pct || 0).toFixed(1)}%`, sub: `Qwen4 · Strata · ${v2.sessions} sessions`, cls: 'emerald' }
+        ? { k: 'Cache Hit Rate', v: `${Number(v2.cache_hit_pct || 0).toFixed(1)}%`, sub: `${v2.sessions} sessions`, cls: 'emerald' }
         : { k: 'Cache Hit Rate', v: `${cachePct}%`, sub: `${fmtTokens(cachedTok)} / ${fmtTokens(promptTok)} prompt tokens`, cls: 'emerald' };
-      const decodeKpi = v2
-        ? { k: 'Decode', v: `${Math.round(v2.decode_tps || 0)} tok/s`, sub: `Effective prefill ${fmtTps(v2.effective_prefill_tps)}`, cls: 'cyan' }
-        : { k: 'Decode', v: fmtTps(Number(s.headline_decode_tps || s.avg_decode_tps || 0)), sub: `Prefill ${fmtTps(Number(s.headline_prefill_tps || 0))}`, cls: 'cyan' };
+      const decodeKpi = {
+        k: 'Decode',
+        v: fmtTps(v2 ? v2.decode_tps : s.avg_decode_tps),
+        sub: `Prefill ${fmtTps(v2 ? v2.prefill_tps : s.prefill_tps)}`,
+        cls: 'cyan',
+      };
 
       const kpis = [
         cacheKpi,

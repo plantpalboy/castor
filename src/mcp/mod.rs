@@ -1009,7 +1009,7 @@ impl CastorMcpServer {
                      - net_savings_usd: {:.2}\n\
                      - benchmark_model: {}\n\
                      - avg_decode_tps: {}\n\
-                     - engine_prefill_tps: {}\n",
+                     - prefill_tps: {}\n",
                     stats.total_prompt_tokens,
                     stats.total_completion_tokens,
                     stats.total_reasoning_tokens,
@@ -1035,7 +1035,7 @@ impl CastorMcpServer {
                         .map(|v| format!("{v:.1}"))
                         .unwrap_or_else(|| "unavailable".into()),
                     stats
-                        .engine_prefill_tps
+                        .prefill_tps
                         .map(|v| format!("{v:.1}"))
                         .unwrap_or_else(|| "unavailable".into())
                 );

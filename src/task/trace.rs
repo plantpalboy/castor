@@ -1051,11 +1051,11 @@ mod tests {
         );
     }
 
-    /// Prefill must be computed strictly from uncached engine prompt tokens
-    /// (`engine_prompt_tokens / engine_prompt_ms`), formatted compactly with
-    /// `fmtTokens` — never inflating the rate with cached tokens.
+    /// Prefill is effective prefill: ALL prompt tokens over the engine
+    /// prefill window (`prompt_tokens / engine_prompt_ms`), formatted
+    /// compactly with `fmtTokens`.
     #[test]
-    fn test_prefill_uses_uncached_engine_tokens_and_compact_formatting() {
+    fn test_prefill_uses_effective_prompt_tokens_and_compact_formatting() {
         assert!(
             TRACE_HTML.contains("computePrefillTps"),
             "prefill computation helper missing"
@@ -1065,8 +1065,8 @@ mod tests {
             .expect("computePrefillTps missing");
         let window = &TRACE_HTML[idx..idx + 800];
         assert!(
-            window.contains("engine_prompt_tokens"),
-            "prefill must use engine_prompt_tokens (uncached fresh tokens)"
+            window.contains("metrics.prompt_tokens"),
+            "prefill must use prompt_tokens (effective prefill numerator)"
         );
         assert!(
             window.contains("engine_prompt_ms"),
@@ -1076,10 +1076,9 @@ mod tests {
             window.contains("fmtTokens"),
             "prefill rate must be formatted compactly via fmtTokens (k/M suffixes)"
         );
-        // The cached-token-inflating aggregate formula must be gone.
         assert!(
-            !TRACE_HTML.contains("sumPrefillPrompt += m.prompt_tokens"),
-            "aggregate prefill must not sum cached-inflated prompt_tokens"
+            !window.contains("engine_prompt_tokens"),
+            "prefill helper must not use fresh-only engine_prompt_tokens"
         );
     }
 

@@ -33,8 +33,8 @@ Reported engine metrics must be exact, with an error margin under 0.1%:
 - Never approximate or fabricate: no `chars/3` estimates, no client-TTFT
   prefill fallbacks, no wall-clock decode fallbacks, no blended historical
   averages.
-- Use only exact engine-reported metrics: `timings`, `/v1/stats`, `/v1/logs`,
-  and `usage` fields.
+- Use only exact engine-reported metrics: inline response timing blocks and
+  standard `usage` fields.
 - `castor trace` and `castor stats` / ROI output stay clean and
   disclaimer-free: if a metric cannot be measured exactly, it is not
   reported.

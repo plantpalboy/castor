@@ -193,46 +193,6 @@ impl UnsupportedMemo {
 static STRATA_UNSUPPORTED_BASE_URLS: LazyLock<UnsupportedMemo> =
     LazyLock::new(UnsupportedMemo::default);
 
-/// Memoized engines that answered 404/405/501 to the Seppia `GET /stats`
-/// probe.
-static SEPPIA_UNSUPPORTED_BASE_URLS: LazyLock<UnsupportedMemo> =
-    LazyLock::new(UnsupportedMemo::default);
-
-/// Short-lived memo of Seppia enrichment probe *failures* (timeout, broken
-/// connection, bad JSON): non-Seppia engines pay one probe per TTL window
-/// instead of one per turn, while a recovered engine is retried again after
-/// the window expires.
-static SEPPIA_PROBE_FAILURE_MEMO: LazyLock<Mutex<BTreeMap<String, Instant>>> =
-    LazyLock::new(|| Mutex::new(BTreeMap::new()));
-
-/// TTL of the Seppia probe-failure memo.
-const SEPPIA_FAILURE_TTL: Duration = Duration::from_secs(30);
-
-fn seppia_failure_fresh(base: &str) -> bool {
-    SEPPIA_PROBE_FAILURE_MEMO
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(base)
-        .is_some_and(|marked| marked.elapsed() < SEPPIA_FAILURE_TTL)
-}
-
-#[cfg(not(test))]
-fn seppia_failure_mark(base: &str) {
-    SEPPIA_PROBE_FAILURE_MEMO
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(base.to_string(), Instant::now());
-}
-
-/// Test builds skip the failure memo entirely. The memo is keyed by
-/// `base_url` and is process-global, while every test binds an ephemeral
-/// loopback port: under load a port can be recycled onto a different
-/// test's server, and a stale failure mark (or a 404 unsupported memo)
-/// then silently suppresses the probe a later test asserts on. Production
-/// keeps the memo; tests must observe every probe they set up.
-#[cfg(test)]
-fn seppia_failure_mark(_base: &str) {}
-
 /// Outcome of the Strata `/messages/count_tokens` probe.
 enum StrataCount {
     /// Exact engine token count from `{"input_tokens": N}`.
@@ -446,8 +406,6 @@ pub enum TimingSource {
     Sglang,
     /// vLLM per-request `metrics{}` block (`--enable-per-request-metrics`).
     Vllm,
-    /// Seppia `GET /v1/stats` / `GET /v1/logs` exact per-request timing.
-    Seppia,
 }
 
 impl TimingSource {
@@ -458,7 +416,6 @@ impl TimingSource {
             Self::LlamaCpp => "llama.cpp",
             Self::Sglang => "sglang",
             Self::Vllm => "vllm",
-            Self::Seppia => "seppia",
         }
     }
 }
@@ -484,9 +441,10 @@ impl EngineTiming {
         self.prompt_ms.is_none() && self.decode_ms.is_none()
     }
 
-    /// Fresh-prefill throughput in tokens/second.
-    pub fn prefill_tps(&self) -> Option<f64> {
-        match (self.prompt_tokens, self.prompt_ms) {
+    /// Effective prefill throughput in tokens/second: ALL prompt tokens
+    /// reported by the engine over the engine-reported prefill window.
+    pub fn prefill_tps(&self, prompt_tokens: Option<u64>) -> Option<f64> {
+        match (prompt_tokens, self.prompt_ms) {
             (Some(n), Some(ms)) if n > 0 && ms > 0.0 => Some(n as f64 / (ms / 1000.0)),
             _ => None,
         }
@@ -520,6 +478,14 @@ pub struct Metrics {
     pub reasoning_tokens: Option<u64>,
     /// Per-request timings reported by the serving engine itself.
     pub engine: EngineTiming,
+}
+
+impl Metrics {
+    /// Effective prefill throughput in tokens/second: all prompt tokens
+    /// reported on the completion over the engine-reported prefill window.
+    pub fn prefill_tps(&self) -> Option<f64> {
+        self.engine.prefill_tps(self.prompt_tokens)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -835,9 +801,6 @@ impl EngineClient {
         // subsequent deltas continue the previous slot.
         let mut last_tool_call_index: Option<usize> = None;
         let mut engine_timing = EngineTiming::default();
-        // The completion's SSE `id` (`chatcmpl-...`): the key Seppia's
-        // `GET /v1/logs` uses to attribute an exact timing record.
-        let mut response_id: Option<String> = None;
         // Separate repetition detectors per stream kind: reasoning, content,
         // and tool-call arguments are distinct byte spaces, and one shared
         // window could synthesize cross-stream false periodicity when their
@@ -891,7 +854,6 @@ impl EngineClient {
                         self.dispatch_sse_payload(
                             &payload,
                             &mut engine_timing,
-                            &mut response_id,
                             &mut prompt_tokens,
                             &mut cached_tokens,
                             &mut completion_tokens,
@@ -921,7 +883,6 @@ impl EngineClient {
                         self.dispatch_sse_payload(
                             &payload,
                             &mut engine_timing,
-                            &mut response_id,
                             &mut prompt_tokens,
                             &mut cached_tokens,
                             &mut completion_tokens,
@@ -986,7 +947,6 @@ impl EngineClient {
             self.dispatch_sse_payload(
                 &payload,
                 &mut engine_timing,
-                &mut response_id,
                 &mut prompt_tokens,
                 &mut cached_tokens,
                 &mut completion_tokens,
@@ -1019,14 +979,6 @@ impl EngineClient {
         } else {
             Some(reasoning_content)
         };
-        enrich_engine_timing_seppia(
-            self,
-            &mut engine_timing,
-            response_id.as_deref(),
-            prompt_tokens,
-            completion_tokens,
-        )
-        .await;
         Ok(assemble(
             &content,
             rc,
@@ -1054,7 +1006,6 @@ impl EngineClient {
         &self,
         payload: &str,
         engine_timing: &mut EngineTiming,
-        response_id: &mut Option<String>,
         prompt_tokens: &mut Option<u64>,
         cached_tokens: &mut Option<u64>,
         completion_tokens: &mut Option<u64>,
@@ -1080,11 +1031,6 @@ impl EngineClient {
         };
         if let Some(error) = frame.get("error") {
             return Err(EngineError::Sse(format!("upstream error: {error}")));
-        }
-        if response_id.is_none()
-            && let Some(id) = frame.get("id").and_then(Value::as_str)
-        {
-            *response_id = Some(id.to_string());
         }
         if let Some(timing) = extract_engine_timing(&frame) {
             *engine_timing = timing;
@@ -1260,16 +1206,7 @@ impl EngineClient {
                     .filter(|s| !s.trim().is_empty())
             })
             .map(String::from);
-        let mut engine_timing = extract_engine_timing(&body).unwrap_or_default();
-        let response_id = body.get("id").and_then(Value::as_str);
-        enrich_engine_timing_seppia(
-            self,
-            &mut engine_timing,
-            response_id,
-            prompt_tokens,
-            completion_tokens,
-        )
-        .await;
+        let engine_timing = extract_engine_timing(&body).unwrap_or_default();
         Ok(assemble(
             &content,
             reasoning_content,
@@ -1286,53 +1223,21 @@ impl EngineClient {
     }
 }
 
-/// Extract per-request timings published by the serving engine.
+/// Extract exact per-request timings published inline by the serving engine.
 ///
-/// Supported shapes:
-/// - `llama.cpp`: `timings { cache_n, prompt_n, prompt_ms, predicted_n, predicted_ms }`
-/// - SGLang: `meta_info { prompt_tokens, cached_tokens, completion_tokens,
-///   e2e_latency, request_received_ts, request_scheduled_ts, prefill_finished_ts }`
-///
-/// Returns `None` when the payload carries neither block. A block is only
-/// accepted when its numeric fields are finite and non-negative; engines that
-/// publish no timings (vLLM's OpenAI surface, plain OpenAI-compatible servers)
-/// stay unavailable so no client-side number is promoted to a hardware metric.
+/// Supported engine-published timing blocks are read only from the completion
+/// response itself: `timings {}` (llama.cpp), `metrics {}` (vLLM per-request
+/// metrics), and `meta_info {}` (SGLang). Missing fields stay absent; no
+/// cross-field recovery, usage-derived estimate, or external probe is used.
 pub fn extract_engine_timing(v: &Value) -> Option<EngineTiming> {
     if let Some(t) = v.get("timings").and_then(Value::as_object) {
         let num = |k: &str| t.get(k).and_then(Value::as_f64).filter(|x| x.is_finite());
-        let uint = |k: &str| {
-            t.get(k)
-                .and_then(Value::as_u64)
-                .or_else(|| t.get(k).and_then(Value::as_f64).map(|x| x.max(0.0) as u64))
-        };
-        let prompt_ms = num("prompt_ms").filter(|x| *x > 0.0);
-        let cached = uint("cache_n");
-        let prompt_tokens = uint("prompt_n");
-        // A cache-dominated turn can arrive with the fresh-token count absent
-        // or zero while the engine still reports its prefill window. The
-        // tokens actually evaluated are the usage prompt tokens minus the
-        // cache reads, so a prefill rate stays computable instead of dropping
-        // to "no engine timing".
-        let usage_fresh = v.get("usage").and_then(Value::as_object).map(|u| {
-            let prompt = u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
-            let cached_read = u
-                .get("prompt_tokens_details")
-                .and_then(|d| d.get("cached_tokens"))
-                .and_then(Value::as_u64)
-                .or_else(|| u.get("cache_read_input_tokens").and_then(Value::as_u64))
-                .or_else(|| u.get("cached_prompt_tokens").and_then(Value::as_u64))
-                .or_else(|| u.get("cache_read_tokens").and_then(Value::as_u64))
-                .unwrap_or(0);
-            prompt.saturating_sub(cached_read)
-        });
+        let uint = |k: &str| t.get(k).and_then(Value::as_u64);
         let timing = EngineTiming {
             source: TimingSource::LlamaCpp,
-            prompt_tokens: match (prompt_tokens, usage_fresh) {
-                (Some(0) | None, Some(fallback)) if fallback > 0 => Some(fallback),
-                (n, _) => n,
-            },
-            prompt_ms,
-            cached_tokens: cached,
+            prompt_tokens: uint("prompt_n"),
+            prompt_ms: num("prompt_ms").filter(|x| *x > 0.0),
+            cached_tokens: uint("cache_n"),
             decode_tokens: uint("predicted_n"),
             decode_ms: num("predicted_ms").filter(|x| *x > 0.0),
         };
@@ -1340,25 +1245,24 @@ pub fn extract_engine_timing(v: &Value) -> Option<EngineTiming> {
             return Some(timing);
         }
     }
-    // vLLM per-request metrics (`--enable-per-request-metrics`). The block
-    // carries engine-measured queue, prefill (TTFT), and decode time.
     if let Some(m) = v.get("metrics").and_then(Value::as_object) {
         let num = |k: &str| m.get(k).and_then(Value::as_f64).filter(|x| x.is_finite());
         let gen_ms = num("generation_time_ms").filter(|x| *x > 0.0);
         let ttft_ms = num("time_to_first_token_ms").filter(|x| *x > 0.0);
+        let queue_ms = num("queue_time_ms").filter(|x| *x >= 0.0);
         if gen_ms.is_some() || ttft_ms.is_some() {
-            let queue_ms = num("queue_time_ms").unwrap_or(0.0).max(0.0);
             let parsed = v.get("usage").map(parse_usage_tokens).unwrap_or_default();
             let timing = EngineTiming {
                 source: TimingSource::Vllm,
                 prompt_tokens: match (parsed.prompt_tokens, parsed.cached_tokens) {
                     (Some(p), Some(c)) => p.checked_sub(c),
-                    (Some(p), None) => Some(p),
                     _ => None,
                 },
-                prompt_ms: ttft_ms
-                    .map(|t| (t - queue_ms).max(0.0))
-                    .filter(|x| *x > 0.0),
+                prompt_ms: match (ttft_ms, queue_ms) {
+                    (Some(t), Some(q)) if t >= q => Some(t - q),
+                    _ => None,
+                }
+                .filter(|x| *x > 0.0),
                 cached_tokens: parsed.cached_tokens,
                 decode_tokens: parsed.completion_tokens,
                 decode_ms: gen_ms,
@@ -1371,7 +1275,7 @@ pub fn extract_engine_timing(v: &Value) -> Option<EngineTiming> {
     if let Some(m) = v.get("meta_info").and_then(Value::as_object) {
         let num = |k: &str| m.get(k).and_then(Value::as_f64).filter(|x| x.is_finite());
         let received = num("request_received_ts");
-        let scheduled = num("request_scheduled_ts").or(received);
+        let scheduled = num("request_scheduled_ts");
         let prefill_done = num("prefill_finished_ts");
         let e2e_ms = num("e2e_latency").map(|s| s * 1000.0);
         let prompt_tokens = m.get("prompt_tokens").and_then(Value::as_u64);
@@ -1389,32 +1293,9 @@ pub fn extract_engine_timing(v: &Value) -> Option<EngineTiming> {
         };
         let timing = EngineTiming {
             source: TimingSource::Sglang,
-            prompt_tokens: {
-                // Mirror the llama.cpp arm: a cache-saturated prompt can omit
-                // the fresh-token count while the engine still reports its
-                // prefill window; usage prompt tokens minus cache reads
-                // recover the evaluated count.
-                let usage_fresh = v.get("usage").and_then(Value::as_object).map(|u| {
-                    let prompt = u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
-                    let cached_read = u
-                        .get("prompt_tokens_details")
-                        .and_then(|d| d.get("cached_tokens"))
-                        .and_then(Value::as_u64)
-                        .or_else(|| u.get("cache_read_input_tokens").and_then(Value::as_u64))
-                        .or_else(|| u.get("cached_prompt_tokens").and_then(Value::as_u64))
-                        .or_else(|| u.get("cache_read_tokens").and_then(Value::as_u64))
-                        .unwrap_or(0);
-                    prompt.saturating_sub(cached_read)
-                });
-                // `meta_info.prompt_tokens` is the gross prompt count, so
-                // the cache hits are subtracted from it. The usage-derived
-                // fallback is already net of cache reads and must NOT be
-                // subtracted again — that would erase the prefill numerator
-                // on cache-dominated turns.
-                match prompt_tokens {
-                    Some(gross) if gross > 0 => gross.checked_sub(cached_tokens.unwrap_or(0)),
-                    _ => usage_fresh,
-                }
+            prompt_tokens: match (prompt_tokens, cached_tokens) {
+                (Some(gross), Some(cached)) => gross.checked_sub(cached),
+                _ => None,
             },
             prompt_ms: prompt_ms.filter(|x| *x > 0.0),
             cached_tokens,
@@ -1428,7 +1309,10 @@ pub fn extract_engine_timing(v: &Value) -> Option<EngineTiming> {
     None
 }
 
-/// Extracted token usage metrics: (prompt_tokens, cached_tokens, completion_tokens, reasoning_tokens).
+/// Extracted exact token usage metrics from the standard `usage` object:
+/// `prompt_tokens`, `prompt_tokens_details.cached_tokens`,
+/// `completion_tokens`, and `completion_tokens_details.reasoning_tokens`.
+/// Missing fields stay `None`; no alternate key is guessed.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ParsedUsageTokens {
     pub prompt_tokens: Option<u64>,
@@ -1437,250 +1321,24 @@ pub struct ParsedUsageTokens {
     pub reasoning_tokens: Option<u64>,
 }
 
-/// Parse engine token usage metrics supporting 4-level fallback for cached prompt tokens.
+/// Parse exact engine-reported token usage fields.
 pub fn parse_usage_tokens(usage: &Value) -> ParsedUsageTokens {
     let prompt_tokens = usage.get("prompt_tokens").and_then(Value::as_u64);
     let cached_tokens = usage
         .get("prompt_tokens_details")
         .and_then(|d| d.get("cached_tokens"))
-        .and_then(Value::as_u64)
-        .or_else(|| usage.get("cache_read_input_tokens").and_then(Value::as_u64))
-        .or_else(|| usage.get("cached_prompt_tokens").and_then(Value::as_u64))
-        .or_else(|| usage.get("cache_read_tokens").and_then(Value::as_u64));
+        .and_then(Value::as_u64);
     let completion_tokens = usage.get("completion_tokens").and_then(Value::as_u64);
     let reasoning_tokens = usage
         .get("completion_tokens_details")
         .and_then(|d| d.get("reasoning_tokens"))
-        .and_then(Value::as_u64)
-        .or_else(|| usage.get("reasoning_tokens").and_then(Value::as_u64));
+        .and_then(Value::as_u64);
 
     ParsedUsageTokens {
         prompt_tokens,
         cached_tokens,
         completion_tokens,
         reasoning_tokens,
-    }
-}
-
-/// Timeout for the Seppia `/v1/stats` and `/v1/logs` enrichment probes.
-const SEPPIA_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
-
-/// Outcome of the Seppia timing-enrichment probe.
-enum SeppiaEnrich {
-    /// `GET /v1/stats` answered with a `last_request` block that exactly
-    /// attributes this completion's prompt and generated token counts.
-    Stats(Value),
-    /// `last_request` does not attribute this completion (a concurrent
-    /// request overwrote it); the caller may fall back to `GET /v1/logs`.
-    StatsMismatch,
-    /// The engine answered 404/405/501: no Seppia timing surface.
-    Unsupported,
-    /// Any other probe failure (timeout, connection error, bad JSON). The
-    /// completion proceeds without engine timing enrichment.
-    Failed,
-}
-
-/// One exact per-request timing record parsed from a Seppia surface.
-struct SeppiaTiming {
-    prompt_tokens: u64,
-    reused_tokens: u64,
-    generated_tokens: u64,
-    prefill_s: f64,
-    decode_s: f64,
-}
-
-fn seppia_timing_from_value(v: &Value) -> Option<SeppiaTiming> {
-    let uint = |k: &str| v.get(k).and_then(Value::as_u64);
-    let float = |k: &str| v.get(k).and_then(Value::as_f64).filter(|x| x.is_finite());
-    Some(SeppiaTiming {
-        prompt_tokens: uint("prompt_tokens")?,
-        reused_tokens: uint("reused_tokens").unwrap_or(0),
-        generated_tokens: uint("generated_tokens")?,
-        prefill_s: float("prefill_s")?,
-        decode_s: float("decode_s")?,
-    })
-}
-
-/// Probe `GET {base_url}/stats` for this completion's exact engine timing.
-async fn seppia_probe_stats(client: &EngineClient, response_id: Option<&str>) -> SeppiaEnrich {
-    let url = format!("{}/stats", client.base_url.trim_end_matches('/'));
-    let mut req = client.http.get(&url).timeout(SEPPIA_PROBE_TIMEOUT);
-    if let Some(key) = &client.api_key {
-        req = req.bearer_auth(key);
-    }
-    let resp = match req.send().await {
-        Ok(r) => r,
-        Err(_) => return SeppiaEnrich::Failed,
-    };
-    match resp.status().as_u16() {
-        404 | 405 | 501 => return SeppiaEnrich::Unsupported,
-        200..=299 => {}
-        _ => return SeppiaEnrich::Failed,
-    }
-    let body: Value = match resp.json().await {
-        Ok(v) => v,
-        Err(_) => return SeppiaEnrich::Failed,
-    };
-    let Some(last) = body.get("last_request") else {
-        return SeppiaEnrich::Failed;
-    };
-    // A `response_id` echo lets a concurrent request that overwrote
-    // `last_request` be detected before its numbers are trusted.
-    if let (Some(want), Some(got)) = (response_id, last.get("response_id").and_then(Value::as_str))
-        && want != got
-    {
-        return SeppiaEnrich::StatsMismatch;
-    }
-    SeppiaEnrich::Stats(last.clone())
-}
-
-/// Probe `GET {base_url}/logs` for this completion's exact per-request
-/// timing record. The surface answers with a JSON envelope
-/// `{"logs":[{"seq":…,"time":…,"level":…,"msg":"…"}, …]}`; the
-/// per-request record rides in each entry's `msg`, so the envelope is
-/// unwrapped before the reverse scan. A plain-text surface is tolerated: a
-/// body that is not JSON is scanned line by line.
-async fn seppia_probe_logs(client: &EngineClient, response_id: &str) -> Option<SeppiaTiming> {
-    let url = format!("{}/logs", client.base_url.trim_end_matches('/'));
-    let mut req = client.http.get(&url).timeout(SEPPIA_PROBE_TIMEOUT);
-    if let Some(key) = &client.api_key {
-        req = req.bearer_auth(key);
-    }
-    let resp = req.send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let body = resp.text().await.ok()?;
-    let messages: Vec<String> = match serde_json::from_str::<Value>(&body) {
-        Ok(v) => v
-            .get("logs")
-            .and_then(Value::as_array)
-            .map(|logs| {
-                logs.iter()
-                    .filter_map(|e| e.get("msg").and_then(Value::as_str))
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default(),
-        Err(_) => body.lines().map(str::to_string).collect(),
-    };
-    // Newest entry first: the matching request is the most recent one.
-    for msg in messages.iter().rev() {
-        if !msg.contains(response_id) {
-            continue;
-        }
-        if let Some(t) = seppia_timing_from_log_msg(msg) {
-            return Some(t);
-        }
-    }
-    None
-}
-
-/// Parse the space-separated `key=value` fields of one Seppia per-request
-/// log record: `request id=… reuse=… reused=… prefilled=… generated=…
-/// prefill_s=… decode_s=…`. `prefilled` is the fresh-token count and `reused` the cached prefix, so
-/// the record's total prompt is their sum. Any missing numeric field yields `None`.
-fn seppia_timing_from_log_msg(msg: &str) -> Option<SeppiaTiming> {
-    let field = |key: &str| -> Option<f64> {
-        let start = msg.find(&format!("{key}="))? + key.len() + 1;
-        let rest = &msg[start..];
-        let end = rest.find([' ', ',', '\n', '\r']).unwrap_or(rest.len());
-        rest[..end].trim().parse::<f64>().ok()
-    };
-    let uint_field = |key: &str| -> Option<u64> { field(key).map(|v| v.max(0.0) as u64) };
-    let prefilled = uint_field("prefilled")?;
-    let reused = uint_field("reused").unwrap_or(0);
-    Some(SeppiaTiming {
-        prompt_tokens: prefilled.saturating_add(reused),
-        reused_tokens: reused,
-        generated_tokens: uint_field("generated")?,
-        prefill_s: field("prefill_s")?,
-        decode_s: field("decode_s")?,
-    })
-}
-
-/// Merge an exact Seppia timing record into the engine timing block, gated
-/// on exact attribution against the usage counts this completion reported.
-/// Returns whether the record was applied: `false` means the record does not
-/// attribute to this completion (a concurrent request won the slot), so the
-/// caller may retry the probe.
-fn apply_seppia_timing(
-    timing: &mut EngineTiming,
-    t: &SeppiaTiming,
-    prompt_tokens: Option<u64>,
-    completion_tokens: Option<u64>,
-) -> bool {
-    if let Some(p) = prompt_tokens
-        && t.prompt_tokens != p
-    {
-        return false;
-    }
-    if let Some(c) = completion_tokens
-        && t.generated_tokens != c
-    {
-        return false;
-    }
-    let fresh = t.prompt_tokens.saturating_sub(t.reused_tokens);
-    if fresh > 0 && t.prefill_s > 0.0 {
-        timing.prompt_tokens = Some(fresh);
-        timing.prompt_ms = Some(t.prefill_s * 1000.0);
-    }
-    if t.generated_tokens > 0 && t.decode_s > 0.0 {
-        timing.decode_tokens = Some(t.generated_tokens);
-        timing.decode_ms = Some(t.decode_s * 1000.0);
-    }
-    // The Seppia source is marked only when at least one exact timing half
-    // (prefill or decode seconds) is non-zero; an all-zero record
-    // contributes nothing and keeps the prior source.
-    if t.prefill_s > 0.0 || t.decode_s > 0.0 {
-        timing.source = TimingSource::Seppia;
-    }
-    true
-}
-
-/// Enrich a completion's engine timing from Seppia's exact per-request
-/// telemetry when the inline `timings` block is absent: `GET /v1/stats`
-/// first, falling back to `GET /v1/logs` keyed on the completion's SSE
-/// `id` when `last_request` no longer attributes this completion. Engines
-/// answering 404/405/501 are memoized so the probe never repeats for them.
-async fn enrich_engine_timing_seppia(
-    client: &EngineClient,
-    timing: &mut EngineTiming,
-    response_id: Option<&str>,
-    prompt_tokens: Option<u64>,
-    completion_tokens: Option<u64>,
-) {
-    if timing.prompt_ms.is_some() || timing.decode_ms.is_some() {
-        return;
-    }
-    let base = client.base_url.trim_end_matches('/').to_string();
-    if SEPPIA_UNSUPPORTED_BASE_URLS.contains(&base) || seppia_failure_fresh(&base) {
-        return;
-    }
-    // The fallback is a single fast probe: one attempt, no retry loop. When
-    // the engine has not committed its per-request record yet, the completion
-    // proceeds without enrichment — an exact metric is either measured
-    // exactly or left absent.
-    match seppia_probe_stats(client, response_id).await {
-        SeppiaEnrich::Stats(last) => {
-            if let Some(t) = seppia_timing_from_value(&last) {
-                apply_seppia_timing(timing, &t, prompt_tokens, completion_tokens);
-            }
-        }
-        SeppiaEnrich::StatsMismatch => {
-            if let Some(id) = response_id
-                && let Some(t) = seppia_probe_logs(client, id).await
-            {
-                apply_seppia_timing(timing, &t, prompt_tokens, completion_tokens);
-            }
-        }
-        SeppiaEnrich::Unsupported => {
-            SEPPIA_UNSUPPORTED_BASE_URLS.insert(&base);
-        }
-        // A failed probe is memoized for a short TTL so a non-Seppia engine
-        // never pays the probe timeout on every single turn, while an engine
-        // that recovers is retried again once the window expires.
-        SeppiaEnrich::Failed => seppia_failure_mark(&base),
     }
 }
 
@@ -1952,7 +1610,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
-    use axum::routing::{get, post};
+    use axum::routing::post;
     use futures_util::stream;
 
     fn test_config(base_url: &str) -> Config {
@@ -2252,7 +1910,8 @@ mod tests {
         assert_eq!(t.prompt_tokens, Some(100));
         assert_eq!(t.cached_tokens, Some(236));
         assert_eq!(t.decode_tokens, Some(100));
-        assert_eq!(t.prefill_tps(), Some(2000.0));
+        assert_eq!(t.prefill_tps(Some(100)), Some(2000.0));
+        assert_eq!(t.prefill_tps(Some(1000)), Some(20000.0));
         assert_eq!(t.decode_tps(), Some(50.0));
     }
 
@@ -2307,46 +1966,33 @@ mod tests {
         assert!((t.decode_tps().unwrap() - 128.84).abs() < 0.1);
     }
 
-    /// A cache-dominated llama.cpp turn can report its prefill window with
-    /// the fresh-token count absent or zero. The evaluated-token count is
-    /// recovered from usage (prompt tokens minus cache reads) so the prefill
-    /// rate stays computable instead of collapsing to "no engine timing".
+    /// A missing or zero fresh-token field stays exact-or-absent: the parser
+    /// never recovers it from usage subtraction. Effective prefill uses the
+    /// prompt total directly against the engine-reported prompt window.
     #[test]
-    fn extract_llama_cpp_recovers_fresh_tokens_from_usage_when_cache_dominates() {
+    fn missing_fresh_tokens_are_not_reconstructed_from_usage() {
         let v = json!({
             "timings": {"cache_n": 4000, "prompt_ms": 25.0, "predicted_n": 10, "predicted_ms": 100.0},
             "usage": {"prompt_tokens": 4100, "completion_tokens": 10,
                       "prompt_tokens_details": {"cached_tokens": 4000}}
         });
         let t = extract_engine_timing(&v).expect("llama.cpp timings");
-        assert_eq!(t.prompt_tokens, Some(100));
-        assert_eq!(t.cached_tokens, Some(4000));
-        assert_eq!(t.prefill_tps(), Some(4000.0));
+        assert_eq!(t.prompt_tokens, None);
+        assert_eq!(t.prompt_ms, Some(25.0));
+        assert_eq!(t.prefill_tps(Some(4100)), Some(164000.0));
+        assert_eq!(t.prefill_tps(None), None);
 
-        // An explicit zero prompt_n takes the same recovery path.
         let v = json!({
             "timings": {"prompt_n": 0, "cache_n": 900, "prompt_ms": 10.0},
-            "usage": {"prompt_tokens": 1000,
-                      "prompt_tokens_details": {"cached_tokens": 900}}
         });
         let t = extract_engine_timing(&v).expect("llama.cpp timings");
-        assert_eq!(t.prompt_tokens, Some(100));
-        assert_eq!(t.prefill_tps(), Some(10000.0));
-
-        // A nonzero prompt_n is authoritative: usage never overrides it.
-        let v = json!({
-            "timings": {"prompt_n": 50, "cache_n": 0, "prompt_ms": 10.0},
-            "usage": {"prompt_tokens": 5000, "prompt_tokens_details": {"cached_tokens": 0}}
-        });
-        let t = extract_engine_timing(&v).expect("llama.cpp timings");
-        assert_eq!(t.prompt_tokens, Some(50));
+        assert_eq!(t.prompt_tokens, Some(0));
     }
 
-    /// The SGLang `meta_info` arm mirrors the llama.cpp recovery: a
-    /// cache-saturated turn with no fresh-token count still yields a prefill
-    /// rate from usage-derived evaluated tokens.
+    /// SGLang without a fresh-token count leaves it absent; the exact engine
+    /// window still supports effective prefill from the prompt total.
     #[test]
-    fn extract_sglang_recovers_fresh_tokens_from_usage_when_cache_dominates() {
+    fn sglang_missing_fresh_tokens_are_not_recovered_from_usage() {
         let v = json!({
             "meta_info": {
                 "prompt_tokens": 0,
@@ -2361,12 +2007,10 @@ mod tests {
                       "prompt_tokens_details": {"cached_tokens": 9000}}
         });
         let t = extract_engine_timing(&v).expect("sglang meta_info");
-        // 9200 - 9000 = 200 fresh tokens over ~100 ms of prefill (the
-        // timestamp delta carries float noise, so the rate is compared
-        // with a tolerance).
-        assert_eq!(t.prompt_tokens, Some(200));
-        let tps = t.prefill_tps().expect("prefill rate");
-        assert!((tps - 2000.0).abs() < 1.0, "prefill rate {tps}");
+        assert_eq!(t.prompt_tokens, None);
+        let ms = t.prompt_ms.expect("engine prompt window");
+        let tps = 9200.0 / (ms / 1000.0);
+        assert!((tps - 92000.0).abs() < 1.0, "effective prefill {tps}");
     }
 
     /// A plain OpenAI-compatible payload exposes usage but no engine timings;
@@ -3219,7 +2863,7 @@ data: [DONE]
 
     /// A 404 from `/messages/count_tokens` is memoized per `base_url`: the
     /// wasted probe runs at most once per process, later turns go straight to
-    /// `/tokenize` (mirrors the Seppia stats memoization).
+    /// `/tokenize` (uses the unsupported-endpoint memoization).
     #[tokio::test]
     async fn count_tokens_strata_404_is_memoized_per_base_url() {
         use std::sync::Arc;
@@ -3567,20 +3211,28 @@ data: [DONE]
     }
 
     #[test]
-    fn parse_usage_tokens_prefers_details_and_falls_back_to_top_level() {
-        let with_details = json!({
+    fn parse_usage_tokens_reads_only_exact_canonical_fields() {
+        let canonical = json!({
             "prompt_tokens": 100,
+            "prompt_tokens_details": {"cached_tokens": 80},
             "completion_tokens": 40,
             "completion_tokens_details": {"reasoning_tokens": 28}
         });
-        assert_eq!(parse_usage_tokens(&with_details).reasoning_tokens, Some(28));
+        let parsed = parse_usage_tokens(&canonical);
+        assert_eq!(parsed.prompt_tokens, Some(100));
+        assert_eq!(parsed.cached_tokens, Some(80));
+        assert_eq!(parsed.completion_tokens, Some(40));
+        assert_eq!(parsed.reasoning_tokens, Some(28));
 
-        let top_level = json!({
+        let non_canonical = json!({
             "prompt_tokens": 100,
+            "cache_read_input_tokens": 80,
             "completion_tokens": 40,
             "reasoning_tokens": 15
         });
-        assert_eq!(parse_usage_tokens(&top_level).reasoning_tokens, Some(15));
+        let parsed = parse_usage_tokens(&non_canonical);
+        assert_eq!(parsed.cached_tokens, None);
+        assert_eq!(parsed.reasoning_tokens, None);
 
         let omitted = json!({
             "prompt_tokens": 100,
@@ -3751,371 +3403,6 @@ data: [DONE]
                 );
             }
         }
-    }
-
-    /// Build an SSE stream whose frames carry a `chatcmpl-*` id, a usage
-    /// block, and NO inline timings block, so the Seppia enrichment path is
-    /// the only source of engine timing.
-    fn seppia_stream_frames(response_id: &str) -> Vec<String> {
-        vec![
-            json!({"id": response_id, "choices": [{"delta": {"content": "hello"}}]}).to_string(),
-            json!({
-                "id": response_id,
-                "choices": [{"delta": {}, "finish_reason": "stop"}],
-                "usage": {"prompt_tokens": 1200, "completion_tokens": 100}
-            })
-            .to_string(),
-            "[DONE]".to_string(),
-        ]
-    }
-
-    /// The live `/v1/logs` JSON envelope: `{"logs":[{"seq","time","level",
-    /// "msg"}, ...]}`.
-    fn seppia_logs_envelope(msgs: &[&str]) -> Value {
-        let logs: Vec<Value> = msgs
-            .iter()
-            .enumerate()
-            .map(|(i, msg)| json!({"seq": i, "time": "00:00:00.000", "level": "info", "msg": msg}))
-            .collect();
-        json!({"logs": logs})
-    }
-
-    /// SSE response built from owned, pre-serialized frames.
-    fn sse_response_frames(frames: &[String]) -> axum::response::Response {
-        let borrowed: Vec<&str> = frames.iter().map(String::as_str).collect();
-        sse_response(&borrowed)
-    }
-
-    /// `/v1/stats` exact attribution populates the exact engine timing
-    /// fields: fresh prompt tokens and prefill seconds become the prefill
-    /// pair, generated tokens and decode seconds become the decode pair.
-    #[tokio::test]
-    async fn seppia_stats_exact_match_populates_engine_timings() {
-        let stats_hit = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let logs_hit = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let stats = stats_hit.clone();
-        let logs = logs_hit.clone();
-        let app = Router::new()
-            .route(
-                "/chat/completions",
-                post(
-                    || async move { sse_response_frames(&seppia_stream_frames("chatcmpl-exact")) },
-                ),
-            )
-            .route(
-                "/stats",
-                get(move || {
-                    let stats = stats.clone();
-                    async move {
-                        stats.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        axum::Json(json!({
-                            "last_request": {
-                                "response_id": "chatcmpl-exact",
-                                "prompt_tokens": 1200,
-                                "reused_tokens": 1000,
-                                "generated_tokens": 100,
-                                "prefill_s": 0.5,
-                                "decode_s": 2.0
-                            }
-                        }))
-                    }
-                }),
-            )
-            .route(
-                "/logs",
-                get(move || {
-                    let logs = logs.clone();
-                    async move {
-                        logs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        axum::response::IntoResponse::into_response(
-                            axum::http::StatusCode::NOT_IMPLEMENTED,
-                        )
-                    }
-                }),
-            );
-        let base = start(app).await;
-        let client = EngineClient::from_config(&test_config(&base)).unwrap();
-        let out = client.chat(&[msg()], &[], true, None).await.unwrap();
-        let eng = &out.metrics.engine;
-        assert_eq!(eng.source, TimingSource::Seppia);
-        assert_eq!(eng.prompt_tokens, Some(200), "1200 - 1000 fresh tokens");
-        assert_eq!(eng.prompt_ms, Some(500.0));
-        assert_eq!(eng.decode_tokens, Some(100));
-        assert_eq!(eng.decode_ms, Some(2000.0));
-        assert_eq!(stats_hit.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(logs_hit.load(std::sync::atomic::Ordering::SeqCst), 0);
-    }
-
-    /// A `last_request` whose `response_id` does not attribute to this
-    /// completion falls back to `/v1/logs`, keyed on the streamed
-    /// `chatcmpl-*` id inside each envelope entry's `msg` field.
-    #[tokio::test]
-    async fn seppia_stats_mismatch_falls_back_to_logs_by_response_id() {
-        let app = Router::new()
-            .route(
-                "/chat/completions",
-                post(|| async move {
-                    sse_response_frames(&seppia_stream_frames("chatcmpl-fallback"))
-                }),
-            )
-            .route(
-                "/stats",
-                get(|| async move {
-                    axum::Json(json!({
-                        "last_request": {
-                            "response_id": "chatcmpl-someone-else",
-                            "prompt_tokens": 9999,
-                            "reused_tokens": 0,
-                            "generated_tokens": 9999,
-                            "prefill_s": 9.0,
-                            "decode_s": 9.0
-                        }
-                    }))
-                }),
-            )
-            .route(
-                "/logs",
-                get(|| async move {
-                    axum::Json(seppia_logs_envelope(&[
-                        "chat id=chatcmpl-old prompt=9 completion=9 finish=length queued_s=0.000 ttft_s=0.1 tok_s=10.0",
-                        "request id=chatcmpl-fallback reuse=extend reused=1000 prefilled=200 generated=100 prefill_s=0.25 decode_s=1.5",
-                        "unrelated line",
-                    ]))
-                }),
-            );
-        let base = start(app).await;
-        let client = EngineClient::from_config(&test_config(&base)).unwrap();
-        let out = client.chat(&[msg()], &[], true, None).await.unwrap();
-        let eng = &out.metrics.engine;
-        assert_eq!(eng.source, TimingSource::Seppia);
-        assert_eq!(eng.prompt_tokens, Some(200));
-        assert_eq!(eng.prompt_ms, Some(250.0));
-        assert_eq!(eng.decode_tokens, Some(100));
-        assert_eq!(eng.decode_ms, Some(1500.0));
-    }
-
-    /// Immediately after `[DONE]`, the engine can still have not committed
-    /// the completed request: `/v1/stats` keeps reporting the previous
-    /// request and `/v1/logs` its record is missing. The single fast probe
-    /// must not retry: the completion proceeds with `TimingSource::Unavailable`
-    /// rather than fabricating or double-probing engine timing.
-    #[tokio::test]
-    async fn seppia_post_done_flush_race_probes_exactly_once() {
-        let stats_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = stats_calls.clone();
-        let app = Router::new()
-            .route(
-                "/chat/completions",
-                post(|| async move { sse_response_frames(&seppia_stream_frames("chatcmpl-race")) }),
-            )
-            .route(
-                "/stats",
-                get(move || {
-                    let counter = counter.clone();
-                    async move {
-                        let call = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        if call == 0 {
-                            // Pre-commit snapshot: the previous request's slot.
-                            axum::Json(json!({
-                                "last_request": {
-                                    "response_id": "chatcmpl-previous",
-                                    "prompt_tokens": 7,
-                                    "reused_tokens": 0,
-                                    "generated_tokens": 3,
-                                    "prefill_s": 0.01,
-                                    "decode_s": 0.02
-                                }
-                            }))
-                        } else {
-                            // Committed: this completion's exact record.
-                            axum::Json(json!({
-                                "last_request": {
-                                    "response_id": "chatcmpl-race",
-                                    "prompt_tokens": 1200,
-                                    "reused_tokens": 1000,
-                                    "generated_tokens": 100,
-                                    "prefill_s": 0.5,
-                                    "decode_s": 2.0
-                                }
-                            }))
-                        }
-                    }
-                }),
-            );
-        let base = start(app).await;
-        let client = EngineClient::from_config(&test_config(&base)).unwrap();
-        let out = client.chat(&[msg()], &[], true, None).await.unwrap();
-        let eng = &out.metrics.engine;
-        assert_eq!(
-            eng.source,
-            TimingSource::Unavailable,
-            "an uncommitted record must leave the engine timing absent, not retried"
-        );
-        assert_eq!(stats_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-    }
-
-    /// A 100%-KV-cached turn (`reused == prompt`, zero fresh tokens) records
-    /// its exact decode timing under `TimingSource::Seppia`; only the prefill
-    /// pair stays empty because there is nothing to prefill.
-    #[tokio::test]
-    async fn seppia_fully_cached_turn_records_decode_timing() {
-        let app = Router::new()
-            .route(
-                "/chat/completions",
-                post(
-                    || async move { sse_response_frames(&seppia_stream_frames("chatcmpl-cached")) },
-                ),
-            )
-            .route(
-                "/stats",
-                get(|| async move {
-                    axum::Json(json!({
-                        "last_request": {
-                            "response_id": "chatcmpl-cached",
-                            "prompt_tokens": 1200,
-                            "reused_tokens": 1200,
-                            "generated_tokens": 100,
-                            "prefill_s": 0.0,
-                            "decode_s": 1.25
-                        }
-                    }))
-                }),
-            );
-        let base = start(app).await;
-        let client = EngineClient::from_config(&test_config(&base)).unwrap();
-        let out = client.chat(&[msg()], &[], true, None).await.unwrap();
-        let eng = &out.metrics.engine;
-        assert_eq!(eng.source, TimingSource::Seppia);
-        assert_eq!(eng.prompt_ms, None, "fresh == 0 leaves no prefill pair");
-        assert_eq!(eng.decode_tokens, Some(100));
-        assert_eq!(eng.decode_ms, Some(1250.0));
-    }
-
-    /// The live `/v1/logs` body is a JSON envelope; entry `msg` fields carry
-    /// the exact key=value record. Unit-check the envelope parse and the
-    /// fully-cached log record directly.
-    #[test]
-    fn seppia_log_envelope_parses_msg_records() {
-        let envelope = json!({
-            "logs": [
-                {"seq": 33961, "time": "20:00:37.287", "level": "info",
-                 "msg": "chat id=chatcmpl-a prompt=95820 completion=476 finish=tool_calls queued_s=0.000 ttft_s=0.225 tok_s=242.6"},
-                {"seq": 33962, "time": "20:00:37.287", "level": "info",
-                 "msg": "request id=chatcmpl-a reuse=parked reused=94931 prefilled=889 generated=476 prefill_s=0.225 decode_s=1.958"}
-            ]
-        });
-        let body = serde_json::to_string(&envelope).unwrap();
-        let parsed: Value = serde_json::from_str(&body).unwrap();
-        let messages: Vec<String> = parsed
-            .get("logs")
-            .and_then(Value::as_array)
-            .unwrap()
-            .iter()
-            .filter_map(|e| e.get("msg").and_then(Value::as_str))
-            .map(str::to_string)
-            .collect();
-        assert_eq!(messages.len(), 2);
-        let t = seppia_timing_from_log_msg(&messages[1]).expect("request record parses");
-        // `prefilled` + `reused` is the record's total prompt, matching the
-        // sibling `chat` line's `prompt=95820`.
-        assert_eq!(t.prompt_tokens, 889 + 94931);
-        assert_eq!(t.reused_tokens, 94931);
-        assert_eq!(t.generated_tokens, 476);
-        assert!((t.prefill_s - 0.225).abs() < 1e-9);
-        assert!((t.decode_s - 1.958).abs() < 1e-9);
-
-        // A fully-cached log record: zero fresh tokens still yields exact
-        // decode timing.
-        let cached = seppia_timing_from_log_msg(
-            "request id=chatcmpl-b reuse=extend reused=5000 prefilled=0 generated=120 prefill_s=0.0 decode_s=0.9",
-        )
-        .expect("cached record parses");
-        assert_eq!(cached.prompt_tokens, 5000);
-        assert_eq!(cached.reused_tokens, 5000);
-        assert_eq!(cached.generated_tokens, 120);
-        assert!((cached.decode_s - 0.9).abs() < 1e-9);
-    }
-
-    /// A 404 from `/stats` is memoized per `base_url`: the probe runs once
-    /// and every later completion from the same engine skips it entirely.
-    #[tokio::test]
-    async fn seppia_stats_404_is_memoized_per_base_url() {
-        let stats_hit = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = stats_hit.clone();
-        let base = {
-            let app =
-                Router::new()
-                    .route(
-                        "/chat/completions",
-                        post(|| async move {
-                            sse_response_frames(&seppia_stream_frames("chatcmpl-404"))
-                        }),
-                    )
-                    .route(
-                        "/stats",
-                        get(move || {
-                            let counter = counter.clone();
-                            async move {
-                                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                                axum::response::IntoResponse::into_response(
-                                    axum::http::StatusCode::NOT_FOUND,
-                                )
-                            }
-                        }),
-                    );
-            start(app).await
-        };
-        let client = EngineClient::from_config(&test_config(&base)).unwrap();
-        for _ in 0..3 {
-            let out = client.chat(&[msg()], &[], true, None).await.unwrap();
-            assert!(out.metrics.engine.prompt_ms.is_none());
-        }
-        assert_eq!(
-            stats_hit.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "the 404 must be memoized: exactly one /stats probe for three completions"
-        );
-    }
-
-    /// A completion whose inline `timings` block is complete never pays for
-    /// a Seppia probe: `/stats` is never contacted at all.
-    #[tokio::test]
-    async fn inline_timings_skip_the_seppia_probe() {
-        let stats_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = stats_calls.clone();
-        let app = Router::new()
-            .route(
-                "/chat/completions",
-                post(|| async {
-                    sse_response(&[
-                            r#"{"id":"chatcmpl-inline","choices":[{"delta":{"content":"hi"}}]}"#,
-                            r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5},"timings":{"prompt_n":10,"prompt_ms":50.0,"predicted_n":5,"predicted_ms":100.0}}"#,
-                            "[DONE]",
-                    ])
-                }),
-            )
-            .route(
-                "/stats",
-                get(move || {
-                    let counter = counter.clone();
-                    async move {
-                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        axum::response::IntoResponse::into_response(
-                            axum::http::StatusCode::NOT_FOUND,
-                        )
-                    }
-                }),
-            );
-        let base = start(app).await;
-        let client = EngineClient::from_config(&test_config(&base)).unwrap();
-        let out = client.chat(&[msg()], &[], true, None).await.unwrap();
-        assert_eq!(out.metrics.engine.prompt_ms, Some(50.0));
-        assert_eq!(out.metrics.engine.prompt_tokens, Some(10));
-        assert_eq!(
-            stats_calls.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "inline timings must skip the /stats probe entirely"
-        );
     }
 
     /// An engine that reports no exact `reasoning_tokens` keeps

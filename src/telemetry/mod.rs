@@ -133,16 +133,11 @@ pub struct V2CohortStats {
     /// Fastest observed per-request decode speed (tokens/second).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decode_peak_tps: Option<f64>,
-    /// Uncached (fresh) prefill throughput in tokens/second.
+    /// Effective prefill throughput in tokens/second: ALL prompt tokens
+    /// served on certified turns (cache reads included) divided by the
+    /// engine-reported prefill window. `None` when unmeasured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefill_tps: Option<f64>,
-    /// Effective prefill throughput in tokens/second: ALL prompt tokens
-    /// served on certified turns (cache reads included) divided by engine
-    /// prompt seconds. This is an ingestion measure, not hardware prefill
-    /// speed — it climbs with cache hit rate. `None` when unmeasured (no
-    /// engine prompt window), never a zero-filled estimate.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effective_prefill_tps: Option<f64>,
     /// Median time-to-first-token in milliseconds over certified turns that
     /// reported one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -289,28 +284,13 @@ pub struct Stats {
     /// turns that published engine timings. `None` when no engine did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avg_decode_tps: Option<f64>,
-    /// Engine-measured decode speed from the backfill calibration (the
-    /// current engine's measured rate, used as the headline).
+    /// Effective prefill throughput in tokens/second: ALL prompt tokens
+    /// (cache reads included) divided by the engine-reported prefill window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub headline_decode_tps: Option<f64>,
-    /// Engine-measured fresh-prefill speed from the calibration.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub headline_prefill_tps: Option<f64>,
-    /// Engine-reported uncached prefill throughput in tokens/second
-    /// (`engine_prompt_tokens / engine_prompt_ms`; both terms exclude cache
-    /// reads, so this is fresh-prefill speed only — never contamination by
-    /// cache-hit tokens).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub engine_prefill_tps: Option<f64>,
+    pub prefill_tps: Option<f64>,
     /// Mean engine-reported prefill time in milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avg_prefill_ms: Option<f64>,
-    /// Effective ingestion rate in tokens/second: ALL prompt tokens (cache
-    /// reads included) divided by engine prefill time. A prefix-cache
-    /// ingestion measure, not a hardware prefill speed — `engine_prefill_tps`
-    /// is the fresh-token prefill metric.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effective_ingestion_tps: Option<f64>,
     /// Engine-reported prefill time summed over turns (ms).
     #[serde(default)]
     pub engine_prefill_ms: f64,
@@ -397,11 +377,8 @@ impl Default for Stats {
             reasoning_ratio: None,
             edit_write_ratio: None,
             avg_decode_tps: None,
-            headline_decode_tps: None,
-            headline_prefill_tps: None,
-            engine_prefill_tps: None,
+            prefill_tps: None,
             avg_prefill_ms: None,
-            effective_ingestion_tps: None,
             engine_prefill_ms: 0.0,
             engine_decode_ms: 0.0,
             task_statuses: BTreeMap::new(),
