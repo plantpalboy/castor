@@ -198,9 +198,7 @@ pub fn resolve_deadline(spec: &JobSpec) -> Option<std::time::Duration> {
 /// `(None, None)` when `cwd` is not inside a work tree, or runs
 /// `rev-parse HEAD` and `status --porcelain --untracked-files=no -- .`
 /// concurrently with a 1500 ms wall-clock budget.
-pub async fn probe_git_provenance(
-    cwd: &std::path::Path,
-) -> (Option<String>, Option<bool>) {
+pub async fn probe_git_provenance(cwd: &std::path::Path) -> (Option<String>, Option<bool>) {
     let inside = tokio::process::Command::new("git")
         .arg("-C")
         .arg(cwd)
@@ -211,8 +209,7 @@ pub async fn probe_git_provenance(
         .await;
     match inside {
         Ok(out)
-            if out.status.success()
-                && String::from_utf8_lossy(&out.stdout).trim() == "true" => {}
+            if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true" => {}
         _ => return (None, None),
     }
 

@@ -126,10 +126,7 @@ fn repo_toplevel(cwd: &Path) -> Option<PathBuf> {
 /// malformed or hostile porcelain entry can never escape the repo root.
 fn is_safe_repo_relative(rel: &str) -> bool {
     let p = Path::new(rel);
-    !p.is_absolute()
-        && !p
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
+    !p.is_absolute() && !p.components().any(|c| matches!(c, Component::ParentDir))
 }
 
 /// Bounded unified diff of one newly created text file (`/dev/null` vs the
@@ -447,7 +444,15 @@ pub fn build_workspace_diff_section(cwd: &Path, baseline: &Baseline) -> String {
     // empty (genuinely read-only).
     let head_diff = git(
         cwd,
-        &["--no-pager", "diff", "--no-color", "--no-ext-diff", "HEAD", "--", "."],
+        &[
+            "--no-pager",
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "HEAD",
+            "--",
+            ".",
+        ],
     )
     .unwrap_or_default();
     let has_new_untracked = changed.iter().any(|l| l.starts_with("??"));
@@ -677,7 +682,10 @@ mod tests {
         std::fs::write(sub.join("new.txt"), "fn sub_new() {}\n").unwrap();
         let section = build_workspace_diff_section(&sub, &baseline);
         assert!(section.starts_with("## Workspace Diff"), "{section}");
-        assert!(section.contains("-v1") && section.contains("+v2"), "{section}");
+        assert!(
+            section.contains("-v1") && section.contains("+v2"),
+            "{section}"
+        );
         assert!(section.contains("a/b/task1/new.txt"), "{section}");
         assert!(
             section.contains("fn sub_new()"),

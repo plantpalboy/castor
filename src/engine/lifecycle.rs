@@ -900,7 +900,10 @@ impl EngineLifecycle {
     fn effective_engine_port(&self) -> u16 {
         if let Some(base) = self.config.base_url.as_deref()
             && let Ok(url) = reqwest::Url::parse(base)
-            && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "::1" | "[::1]"))
+            && matches!(
+                url.host_str(),
+                Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+            )
             && let Some(port) = url.port_or_known_default()
         {
             return port;

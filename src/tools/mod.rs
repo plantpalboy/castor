@@ -1112,7 +1112,9 @@ mod tests {
         // `../` escapes are denied for reads, lists, and writes.
         assert!(
             matches!(
-                executor.execute("read_file", r#"{"path":"../parent.txt"}"#).await,
+                executor
+                    .execute("read_file", r#"{"path":"../parent.txt"}"#)
+                    .await,
                 Err(ToolError::Execute { .. })
             ),
             "read_file(../parent.txt) must be denied"
@@ -1140,10 +1142,7 @@ mod tests {
 
         // In-cwd writes still land.
         executor
-            .execute(
-                "write_file",
-                r#"{"path":"edited.txt","content":"in-sub"}"#,
-            )
+            .execute("write_file", r#"{"path":"edited.txt","content":"in-sub"}"#)
             .await
             .expect("in-cwd write must succeed");
         assert_eq!(
