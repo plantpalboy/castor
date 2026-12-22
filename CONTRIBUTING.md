@@ -198,6 +198,7 @@ We use [Conventional Commits](https://www.conventionalcommits.org/):
 All contributions require signing the [Contributor License Agreement](https://github.com/usecastor/.github/blob/main/CLA.md).
 
 - **You keep your copyright.** The CLA is not a copyright transfer.
+- To sign, comment the exact phrase on any PR: `I have read the CLA Document and I hereby sign the CLA`. The CLA Assistant records signatures in `.github/cla-signatures.json` on `main`; comment `recheck` to re-run the check.
 - Signing grants Muhammad Abdullah Ali (@ApatheticMioz), operating as usecastor, and his successors and assigns (including any successor legal entity) a perpetual, transferable license to distribute your contributions under both AGPL-3.0-only and alternative commercial licenses. This is what keeps Castor AGPL-3.0-only for the community while making commercial licensing (see [LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md)) legally possible.
 - PRs from unsigned contributors cannot be merged.
 
