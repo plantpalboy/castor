@@ -583,7 +583,8 @@ fn find_sub(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
 
 /// Format a completed task's return: sanitized final text, then the
 /// workspace-diff and command sections when non-empty. Single formatter for
-/// both the sync `castor_coworker` completion and `castor_task(wait)`.
+/// both the sync `castor_coworker` completion and the HTTP long-poll wait
+/// endpoint.
 pub fn format_completion(final_text: &str, diff_section: &str, commands_section: &str) -> String {
     let mut out = sanitize_final_text(final_text);
     for section in [diff_section, commands_section] {

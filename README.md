@@ -76,7 +76,7 @@ Castor exposes exactly three tools over stdio:
 | Tool | Role |
 |---|---|
 | `castor_coworker` | Dispatch a bounded slice of work to the local coworker: read, write, edit, search, run commands, run tests. |
-| `castor_task` | Control background tasks with seven actions (`wait`, `status`, `list`, `stats`, `cancel`, `cancel_all`, `kill`). Every completed task returns a deterministic receipt: git diff, command ledger, and diagnostics. |
+| `castor_task` | Control background tasks with six actions (`status`, `list`, `stats`, `cancel`, `cancel_all`, `kill`). Waiting is HTTP long-poll only (`curl ... /task/{id}/wait?timeout_s=3600`). Every completed task returns a deterministic receipt: git diff, command ledger, and diagnostics. |
 | `castor_server` | Manage the serving engine lifecycle: `status`, `start`, `stop`. |
 
 The coworker is a ten-tool agent under OS-native confinement:
