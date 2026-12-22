@@ -28,7 +28,7 @@ use thiserror::Error;
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
-use super::backend::EngineProfile;
+use super::backend::{EngineProfile, effective_context_window, entry_context_window};
 use crate::config::Config;
 use crate::state::{AcquireResult, Locks, StateDir, WedgeCounter};
 
@@ -416,31 +416,26 @@ impl EngineLifecycle {
             .map_err(LifecycleError::Readiness)
     }
 
-    /// The effective context window: the config-pinned `max_context`, else
-    /// the engine-reported `max_model_len` from `/v1/models`.
+    /// The effective context window: the configured `max_context` capped by
+    /// the engine-reported window from `/v1/models`, or whichever one is
+    /// available.
     pub async fn effective_max_context(&self) -> Option<u32> {
-        if let Some(pinned) = self.config.max_context {
-            return Some(pinned);
+        let mut reported = None;
+        if let Some(base) = self.config.base_url.as_deref() {
+            let models_url = format!("{}/models", base.trim_end_matches('/'));
+            let mut request = self.client.get(&models_url);
+            if let Some(key) = &self.config.api_key {
+                request = request.bearer_auth(key);
+            }
+            if let Ok(response) = request.send().await
+                && response.status().is_success()
+                && let Ok(value) = response.json::<Value>().await
+                && let Some(data) = value.get("data").and_then(Value::as_array)
+            {
+                reported = data.iter().find_map(entry_context_window);
+            }
         }
-        let base = self.config.base_url.as_deref()?;
-        let models_url = format!("{}/models", base.trim_end_matches('/'));
-        let mut request = self.client.get(&models_url);
-        if let Some(key) = &self.config.api_key {
-            request = request.bearer_auth(key);
-        }
-        let Ok(response) = request.send().await else {
-            return None;
-        };
-        if !response.status().is_success() {
-            return None;
-        }
-        let Ok(value) = response.json::<Value>().await else {
-            return None;
-        };
-        let data = value.get("data").and_then(Value::as_array)?;
-        data.iter()
-            .find_map(|e| e.get("max_model_len").and_then(Value::as_u64))
-            .and_then(|v| u32::try_from(v).ok())
+        effective_context_window(self.config.max_context, reported)
     }
 
     /// Universal readiness probe: `/health` 200-ok (at the API prefix or the
@@ -2074,19 +2069,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn profile_keeps_pinned_context_over_engine_reported() {
+    async fn profile_clamps_pinned_context_to_engine_reported() {
         let (state, _guard) = tmp_state();
         let root = start_vllm_mock().await;
         let mut cfg = test_config(&state, None, None);
         cfg.model = Some("auto".into());
         cfg.base_url = Some(format!("{root}/v1"));
-        cfg.max_context = Some(32768);
-        let lc = EngineLifecycle::new(&cfg, &state).with_poll_interval(Duration::from_millis(20));
 
-        let profile = lc.profile().await.unwrap();
-        assert_eq!(profile.model_id, "qwen3.8-27b");
-        assert_eq!(profile.max_context, Some(32768));
-        assert_eq!(lc.effective_max_context().await, Some(32768));
+        for (pinned, effective) in [(32768, 32768), (1_000_000, 150000)] {
+            cfg.max_context = Some(pinned);
+            let lc =
+                EngineLifecycle::new(&cfg, &state).with_poll_interval(Duration::from_millis(20));
+            let profile = lc.profile().await.unwrap();
+            assert_eq!(profile.model_id, "qwen3.8-27b");
+            assert_eq!(profile.max_context, Some(effective));
+            assert_eq!(lc.effective_max_context().await, Some(effective));
+        }
     }
 
     #[tokio::test]

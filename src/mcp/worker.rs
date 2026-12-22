@@ -552,16 +552,16 @@ pub async fn run_job(spec: &JobSpec, baseline: &receipt::Baseline) -> Result<Str
         boot.canary_ms = job_start.elapsed().as_millis() as u64;
     }
 
-    // Resolve the effective configuration dynamically: when `model` or
-    // `max_context` are not pinned, adopt the values discovered from the live
-    // engine profile.
+    // Resolve the effective configuration dynamically: bind the model id when
+    // unpinned and always adopt the profile's effective context window, which
+    // caps a configured `max_context` at the engine-reported ceiling.
     let mut effective_config = config.clone();
     if let Ok(profile) = lc.profile().await {
         if effective_config.model.is_none() {
             effective_config.model = Some(profile.model_id.clone());
         }
-        if effective_config.max_context.is_none() {
-            effective_config.max_context = profile.max_context;
+        if let Some(max_context) = profile.max_context {
+            effective_config.max_context = Some(max_context);
         }
     }
 

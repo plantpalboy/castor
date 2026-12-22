@@ -158,18 +158,19 @@ fn version_candidates(config: &Config) -> Vec<String> {
 /// The dynamically detected profile of a running serving engine.
 ///
 /// Produced by [`EngineProfile::discover`]: every field is wire-observed
-/// evidence — the bound model id from `/v1/models`, the engine-reported
-/// `max_model_len`, the `/version` string when published, and KV-cache facts
-/// parsed from `/metrics` when present. The model id binds to the engine's
-/// single served model when the config requests `None`/`"auto"`, and
-/// `max_context` adopts the engine-reported `max_model_len` when the config
-/// does not pin one.
+/// evidence - the bound model id from `/v1/models`, the engine-reported
+/// context window (`max_model_len` or llama.cpp's `meta.n_ctx`), the
+/// `/version` string when published, and KV-cache facts parsed from
+/// `/metrics` when present. The model id binds to the engine's single served
+/// model when the config requests `None`/`"auto"`. A configured
+/// `max_context` is capped by the engine-reported window so the budget gates
+/// never exceed the context the engine can actually serve.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EngineProfile {
     /// The canonical model id bound to the running engine.
     pub model_id: String,
-    /// Engine-reported context window (`max_model_len`) or the
-    /// config-pinned value; `None` when neither is available.
+    /// Effective context window: the configured `max_context` capped by the
+    /// engine-reported window, or whichever one is available.
     pub max_context: Option<u32>,
     /// Engine-reported version string (`/version`), when present.
     pub engine_version: Option<String>,
@@ -238,7 +239,7 @@ impl EngineProfile {
             Some(explicit) => explicit.to_string(),
         };
 
-        let mut max_model_len: Option<u32> = None;
+        let mut reported_context: Option<u32> = None;
         if models_list.iter().any(|m| m == &model_id) {
             for entry in models_json
                 .as_ref()
@@ -247,41 +248,60 @@ impl EngineProfile {
                 .flatten()
             {
                 if entry.get("id").and_then(Value::as_str) == Some(model_id.as_str())
-                    && let Some(len) = entry
-                        .get("max_model_len")
-                        .and_then(Value::as_u64)
-                        .and_then(|v| u32::try_from(v).ok())
+                    && let Some(len) = entry_context_window(entry)
                 {
-                    max_model_len = Some(len);
+                    reported_context = Some(len);
                     break;
                 }
             }
-        } else if let Some(len) = max_model_len_from_any_entry(models_json.as_ref()) {
-            // The engine reports a single `max_model_len` without a
+        } else if let Some(len) = context_window_from_any_entry(models_json.as_ref()) {
+            // The engine reports a single context window without a
             // per-model value; adopt it.
-            max_model_len = Some(len);
+            reported_context = Some(len);
         }
 
         Ok(Self {
             model_id,
-            max_context: config.max_context.or(max_model_len),
+            max_context: effective_context_window(config.max_context, reported_context),
             engine_version: version,
             is_managed: config.effective_launch_command().is_some(),
         })
     }
 }
 
-/// Extract `max_model_len` from the first `/v1/models` entry that reports one.
-fn max_model_len_from_any_entry(models_json: Option<&Value>) -> Option<u32> {
+/// Engine-reported context window on one `/v1/models` entry: OpenAI-compatible
+/// `max_model_len`, or llama.cpp's `meta.n_ctx` / top-level `n_ctx`.
+pub(crate) fn entry_context_window(entry: &Value) -> Option<u32> {
+    fn as_u32(value: Option<&Value>) -> Option<u32> {
+        value
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+    }
+    as_u32(entry.get("max_model_len"))
+        .or_else(|| as_u32(entry.get("meta").and_then(|m| m.get("n_ctx"))))
+        .or_else(|| as_u32(entry.get("n_ctx")))
+}
+
+/// Cap a configured context budget by the engine-reported window. Either side
+/// may be absent; the configured value survives only when the engine reports
+/// nothing or reports at least as much.
+pub(crate) fn effective_context_window(
+    configured: Option<u32>,
+    reported: Option<u32>,
+) -> Option<u32> {
+    match (configured, reported) {
+        (Some(pinned), Some(observed)) => Some(pinned.min(observed)),
+        (pinned, observed) => pinned.or(observed),
+    }
+}
+
+/// Extract the context window from the first `/v1/models` entry reporting one.
+fn context_window_from_any_entry(models_json: Option<&Value>) -> Option<u32> {
     models_json?
         .get("data")
         .and_then(Value::as_array)?
         .iter()
-        .find_map(|e| {
-            e.get("max_model_len")
-                .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
-        })
+        .find_map(entry_context_window)
 }
 
 /// GET `url`, expect a successful response, and parse the JSON body.
@@ -382,6 +402,39 @@ mod tests {
             .unwrap();
         assert_eq!(profile.model_id, "qwen3.8-27b");
         assert_eq!(profile.max_context, Some(32768));
+    }
+
+    #[tokio::test]
+    async fn discover_clamps_pinned_context_to_engine_reported() {
+        let base =
+            serve(Router::new().route("/v1/models", get(|| async { Json(models_json()) }))).await;
+        let mut cfg = test_config(Some(format!("{base}/v1")), Some("qwen3.8-27b".into()));
+        cfg.max_context = Some(1_000_000);
+        let profile = EngineProfile::discover(&cfg, &reqwest::Client::new())
+            .await
+            .unwrap();
+        assert_eq!(profile.max_context, Some(150000));
+    }
+
+    #[tokio::test]
+    async fn discover_adopts_llamacpp_meta_n_ctx_context_window() {
+        let base = serve(Router::new().route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({"data": [{
+                    "id": "m1",
+                    "owned_by": "llamacpp",
+                    "meta": {"n_ctx": 524288, "n_ctx_train": 1048576}
+                }]}))
+            }),
+        ))
+        .await;
+        let mut cfg = test_config(Some(format!("{base}/v1")), Some("m1".into()));
+        cfg.max_context = Some(1_048_576);
+        let profile = EngineProfile::discover(&cfg, &reqwest::Client::new())
+            .await
+            .unwrap();
+        assert_eq!(profile.max_context, Some(524288));
     }
 
     #[tokio::test]
