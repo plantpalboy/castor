@@ -833,19 +833,18 @@ impl EngineClient {
                 let pos = cursor + rel;
                 // Only the terminating newline is CRLF; interior `\r` bytes
                 // belong to the payload and must survive verbatim.
-                let end = pos
-                    + if buf.get(pos + 1) == Some(&b'\r') {
-                        1
-                    } else {
-                        0
-                    };
+                let end = if pos > cursor && buf[pos - 1] == b'\r' {
+                    pos - 1
+                } else {
+                    pos
+                };
                 // UTF-8 decode directly instead of an unconditional
                 // lossy-conversion + owned allocation per line.
                 let line = match std::str::from_utf8(&buf[cursor..end]) {
                     Ok(s) => s.to_string(),
                     Err(_) => String::from_utf8_lossy(&buf[cursor..end]).into_owned(),
                 };
-                cursor = end + 1;
+                cursor = pos + 1;
                 if line.is_empty() {
                     // Blank line: the SSE event boundary.
                     if !sse_pending.is_empty() {
@@ -3666,6 +3665,56 @@ data: [DONE]
             Body::from_stream(stream::iter(chunks).map(Ok::<_, std::io::Error>)).into_response()
         }
         let app = Router::new().route("/chat/completions", post(multiline_handler));
+        let base = start(app).await;
+        let client = EngineClient::from_config(&test_config(&base)).unwrap();
+        let out = client.chat(&[msg()], &[], true, None).await.unwrap();
+        assert_eq!(out.content, "Hi");
+        assert_eq!(out.finish_reason.as_deref(), Some("stop"));
+    }
+
+    /// CRLF-delimited SSE frames (`\r\n`), including a chunk boundary split
+    /// between `\r` and `\n`, strip the terminating `\r\n` so `data: [DONE]`
+    /// is recognized and terminates the stream cleanly even without a
+    /// preceding `finish_reason`.
+    #[tokio::test]
+    async fn crlf_sse_done_terminates_without_finish_reason() {
+        async fn crlf_handler() -> axum::response::Response {
+            let chunks = vec![
+                axum::body::Bytes::from_static(
+                    b"data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\r",
+                ),
+                axum::body::Bytes::from_static(
+                    b"\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"world\"}}]}\r\n\r\n",
+                ),
+                axum::body::Bytes::from_static(b"data: [DONE]\r\n\r\n"),
+            ];
+            Body::from_stream(stream::iter(chunks).map(Ok::<_, std::io::Error>)).into_response()
+        }
+        let app = Router::new().route("/chat/completions", post(crlf_handler));
+        let base = start(app).await;
+        let client = EngineClient::from_config(&test_config(&base)).unwrap();
+        let out = client.chat(&[msg()], &[], true, None).await.unwrap();
+        assert_eq!(out.content, "Hello world");
+        assert_eq!(out.finish_reason, None);
+    }
+
+    /// A multi-line SSE `data:` block using CRLF line endings strips each
+    /// line's terminating `\r\n` and flushes cleanly on the blank `\r\n`
+    /// event boundary.
+    #[tokio::test]
+    async fn crlf_multiline_sse_data_block_concatenates() {
+        async fn crlf_multiline_handler() -> axum::response::Response {
+            let chunks = vec![
+                axum::body::Bytes::from_static(b"data: {\"choices\":[{\"delta\":\r\n"),
+                axum::body::Bytes::from_static(b"data: {\"content\":\"Hi\"}}]}\r\n\r\n"),
+                axum::body::Bytes::from_static(
+                    b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\r\n\r\n",
+                ),
+                axum::body::Bytes::from_static(b"data: [DONE]\r\n\r\n"),
+            ];
+            Body::from_stream(stream::iter(chunks).map(Ok::<_, std::io::Error>)).into_response()
+        }
+        let app = Router::new().route("/chat/completions", post(crlf_multiline_handler));
         let base = start(app).await;
         let client = EngineClient::from_config(&test_config(&base)).unwrap();
         let out = client.chat(&[msg()], &[], true, None).await.unwrap();

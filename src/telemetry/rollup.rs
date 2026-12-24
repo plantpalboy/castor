@@ -580,8 +580,8 @@ pub fn derive_stats(state_dir: &Path, opts: &StatsOptions) -> Stats {
         ..Stats::default()
     };
     // Derived averages / cost.
-    stats.avg_duration_ms =
-        (stats.duration_count > 0).then(|| stats.duration_sum as f64 / stats.duration_count as f64);
+    stats.avg_duration_ms = (stats.duration_count > 0)
+        .then_some(stats.duration_sum as f64 / stats.duration_count as f64);
     // Cloud list price. Cache reads inside the 5-minute TTL pay the read
     // rate; expired prefixes are re-billed as 1.25x cache writes.
     let cached = stats.total_cached_tokens.min(stats.total_prompt_tokens);
